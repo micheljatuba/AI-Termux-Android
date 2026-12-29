@@ -1472,6 +1472,77 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
   ]) {
     assert.deepEqual(findSecrets(text), [], text);
   }
+  // O endereco entre aspas termina na aspa que o fecha: o "@" de outro campo, logo depois, nao e dele. Vale para o
+  // endereco que abre logo depois da aspa, sozinho ou depois de um nome, com qualquer das aspas, escapadas ou nao.
+  for (const text of [
+    '{"url":"https://user:${DB_PASSWORD}@host","email":"alice@example.com"}',
+    '{"url":"https://host.exemplo.dev","email":"alice@example.com"}',
+    '{"url":"https://user:********@host","email":"alice@example.com"}',
+    '{"url":"https://app:${A}@${B}@host","email":"alice@example.com"}',
+    "{'url':'https://user:${DB_PASSWORD}@host','email':'alice@example.com'}",
+    'url=`https://user:${DB_PASSWORD}@host`,email=`alice@example.com`',
+    '{"url":"jdbc:postgresql://user:${DB_PASSWORD}@host","email":"alice@example.com"}',
+    '["DATABASE_URL=postgres://app:${DB_PASSWORD}@db","ADMIN=ana@empresa.dev"]',
+    '{\\"url\\":\\"https://user:${DB_PASSWORD}@host\\",\\"email\\":\\"alice@example.com\\"}',
+    '{"url":"https:\\/\\/user:${DB_PASSWORD}@host","email":"alice@example.com"}',
+    // O endereco completo termina em host, com porta ou sem, em numero ou em referencia.
+    '{"url":"https://localhost:8080","email":"alice@example.com"}',
+    '{"url":"https://${HOST}:${PORT}","email":"alice@example.com"}',
+    '{"url":"postgres://app:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}","email":"alice@example.com"}',
+    '{"url":"postgres://app:${DB_PASSWORD}@db.exemplo.dev:5432","email":"alice@example.com"}',
+    // Os separadores que podem vir depois da aspa que fecha, e a aspa com barra dentro do endereco.
+    '{"https://app:${A}@host":"alice@example.com"}',
+    '["https://app:${A}@host"],["alice@example.com"]',
+    'abrir("https://app:${A}@host");avisar("alice@example.com")',
+    'a="https://app:${A}@host";b="alice@example.com"',
+    '{"a":{"url":"https://app:${A}@host"},"email":"alice@example.com"}',
+    '<a href="https://app:${A}@host">alice@example.com</a>',
+    '{"url":"https://user:\\"${DB_PASSWORD}\\"@host","email":"alice@example.com"}',
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+  // A senha literal dentro das aspas continua contando, com um "@" ou com mais de um.
+  for (const text of [
+    '{"url":"https://user:S3cret@db","email":"alice@example.com"}',
+    '{"url":"https://user:${PREFIX}@S3cret@db","email":"alice@example.com"}',
+    '{"url":"https://user:${PREFIX}@CorrectHorseBattery1234@db.example/app","email":"alice@example.com"}',
+    '{"url":"https://ana@empresa.dev:S3cret@db","email":"alice@example.com"}',
+    '{"url":"https://host.exemplo.dev","reserva":"postgres://app:S3cret@db"}',
+    '{"url":"https://user:${DB_PASSWORD}@host","reserva":"https://user:S3cret@host2"}',
+    '{\\"url\\":\\"https://user:S3cret@db\\",\\"email\\":\\"alice@example.com\\"}',
+    // A senha pode ter aspas: a aspa com barra dentro das aspas, outra aspa que nao a que abriu o endereco, e
+    // qualquer aspa quando o endereco nao esta entre aspas.
+    '"postgres://app:Se\\"nha2024@db"',
+    '"postgres://ana@empresa.dev:Se\'nha2024@db"',
+    "'postgres://app:${A}@Se\"nha@db'",
+    'postgres://app:Se"nha2024@db',
+    "senha do banco: postgres://app:Se'nha2024@db",
+    // Aspas que colam pedacos, como no shell: o que fica dentro delas nao e um endereco completo (termina no meio
+    // do usuario ou da senha, ou sem host), e o trecho e lido inteiro.
+    'curl "https://user:"\'S3cret\'"@host"',
+    'psql "postgres://app:Se"nha2024@db',
+    'psql "postgres://app:"S3cret@db',
+    '"https://user:${A}@"S3cret"@host"',
+    '"https://user:${A}@host:"S3cret"@db"',
+    '{"url":"https://host:","senha":"S3cret@db"}',
+    // Depois da aspa vem texto, nao um separador: tambem e colagem, mesmo com um endereco completo dentro das aspas.
+    '"https://app:${A}@host"S3cret@db"',
+    '"https://app:1234"\'S3cret\'"@db"',
+    '"https://host:8080"S3cret@db"',
+    '"https://app:${A}@host""S3cret@db"',
+    // A aspa que abriu o endereco nao aparece de novo, ou so aparece no fim do trecho: nada e cortado.
+    "'postgres://app:${A}@Senha\"@db'",
+    "'postgres://:${A}@Senha\"@db'",
+    '"postgres://app:${A}@host"@db"',
+    // Sem aspa antes do endereco, o caractere que vem antes dele nao fecha nada.
+    '[a,postgres://app:${A}@db1,;"S3cret"@db2]',
+    // Dentro das aspas falta o host.
+    '{"url":"https://app:${A}@","senha":"S3cret@db"}',
+    // A aspa seguida de ":" fecha o nome do campo: o endereco, sem aspas, nao termina na proxima.
+    '{"url":postgres://app:${A}@host","senha":"S3cret@db"}',
+  ]) {
+    assert.deepEqual(findSecrets(text), ['credencial em URL'], text);
+  }
 
   // O nome: a palavra-chave vale ate o fim do nome, com prefixo e sufixo, e "api-key" aceita o hifen.
   const value = 'ExampleCredential0123456789';
@@ -1611,6 +1682,12 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     ['url: arrobas e referencias em serie', `a://b:${'${C}@'.repeat(size / 5)}c`, []],
     ['url: enderecos em serie com duas arrobas', 'a://b:${C}@${D}@e '.repeat(size / 18), []],
     ['url: marcas em serie com arroba no fim', `${'a://'.repeat(size / 4)}b:\${C}@d`, []],
+    ['url: aspas em serie colando pedacos', `"a://b:${'"x'.repeat(size / 2)}@c`, ['credencial em URL']],
+    ['url: aspas em serie depois da aspa que fecha', `"a://b","${'c"'.repeat(size / 2)}@d`, []],
+    ['url: aspas com barra em serie na senha', `"a://b:${'\\"'.repeat(size / 2)}x@c"`, ['credencial em URL']],
+    ['url: enderecos entre aspas em serie com e-mail', '"a://b:${C}@d","e@f",'.repeat(size / 21), []],
+    ['url: esquema composto longo entre aspas', `"${'a:'.repeat(size / 2)}//b:\${C}@d","e@f"`, []],
+    ['url: nomes em serie antes de cada endereco', '"a=b://c:${D}@e","f@g" '.repeat(size / 23), []],
     ['url: dois-pontos em serie', `a://${':'.repeat(size)}@c`, []],
     ['url: mascara longa', `a://b:${'*'.repeat(size)}@c`, []],
     ['outra escrita: letras sem aspas', `password=${'é'.repeat(size)}`, []],

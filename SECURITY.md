@@ -319,7 +319,20 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   primeira `/`, `?` ou `#`, como um analisador de URL le: em
   `https://app:${PREFIXO}@Senha2024@host` a senha e `${PREFIXO}@Senha2024`,
   e o texto literal dela conta. A leitura ate o primeiro `@` tambem vale,
-  porque aceita `?` e `#` na senha (`postgres://app:Senha#2024@db`);
+  porque aceita `?` e `#` na senha (`postgres://app:Senha#2024@db`). O
+  endereco entre aspas termina na aspa que o fecha: em
+  `{"url":"https://app:${SENHA}@host","email":"ana@empresa.dev"}` o `@` do
+  e-mail e de outro campo e nao conta. O corte so vale quando o endereco abre
+  logo depois da aspa, sozinho ou depois de um nome
+  (`"DATABASE_URL=postgres://..."`), o que fica dentro das aspas e um
+  endereco completo, terminado em host com porta ou sem, e depois da aspa vem
+  um separador (`,` `;` `:` `)` `]` `}` `>`). Na duvida o trecho e lido
+  inteiro: sem aspa antes do endereco uma aspa pode fazer parte da senha, e
+  aspas que colam pedacos, como no shell (`"https://app:"'Senha'"@host"`),
+  nao escondem a senha. Limites conhecidos, que seguem barrados: o endereco
+  sem aspas e sem espaco depois dele
+  (`url=https://app:${SENHA}@host,email=ana@empresa.dev`), o endereco no meio
+  de um texto entre aspas e o host IPv6 entre colchetes;
 - limites conhecidos dessa deteccao, que e uma lista de formatos e nao uma
   garantia: valor com menos de 20 caracteres, senha com espacos, nome de
   campo fora da lista (`password`, `passwd`, `senha`, `secret`, `token`,

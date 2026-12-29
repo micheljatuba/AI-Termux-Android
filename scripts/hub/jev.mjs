@@ -400,7 +400,48 @@ function assignedSecret(text) {
 //    ultimo "@" dela (em https://app:${PREFIXO}@Senha...1234@host a senha e tudo entre o ":" e o ultimo "@");
 //  - ate o primeiro "@", com "?" e "#" na senha, que enderecos de banco de dados trazem sem codificar
 //    (postgres://app:Senha#2024@db/app).
+// Nenhuma das duas atravessa a aspa que fecha o endereco (insideQuotes).
 const URL_USERINFOS = [/([^/\s?#]*)@/y, /([^/\s@]*)@/y];
+const URL_QUOTE = /["'`]/;
+// Host, com porta opcional (numero ou referencia): o que sobra de um endereco completo depois do usuario e da senha.
+const URL_HOST = /^[A-Za-z0-9._~%${}-]+(?::(?:\d+|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?))?$/;
+const URL_AFTER_QUOTE = /[,;:)\]}>]/;
+/**
+ * O trecho lido ate o "@", sem o que passa da aspa que fecha o endereco no texto em volta: em
+ * {"url":"https://app:${SENHA}@host","email":"ana@empresa.dev"} o "@" do e-mail e de outro campo.
+ * O corte so vale quando as tres coisas se confirmam; na duvida o trecho vale inteiro, como se nao houvesse aspas:
+ *  - o endereco abre logo depois de uma aspa, sozinho ou depois de um nome ("https://...", "jdbc:postgresql://...",
+ *    "DATABASE_URL=postgres://..."), e a mesma aspa aparece de novo. Sem aspa antes do endereco, a aspa pode fazer
+ *    parte da senha (postgres://app:Se"nha2024@db);
+ *  - o que fica dentro das aspas e um endereco completo: termina em host, com porta ou sem;
+ *  - depois da aspa vem um separador (",", ";", ":", ")", "]", "}" ou ">"), como entre os campos de um JSON. Se vem
+ *    texto, as aspas estao colando pedacos, como no shell ("https://app:"'S3cret'"@host", "https://app:1234"S3cret@db).
+ */
+function insideQuotes(text, scheme, read) {
+  if (!URL_QUOTE.test(read)) return read;
+  let start = scheme;
+  while (start > 0 && /[A-Za-z0-9+.:_=-]/.test(text[start - 1])) start -= 1;
+  const quote = text[start - 1] ?? '';
+  // A aspa seguida de ":" fecha o nome de um campo ({"url":postgres://...): nao e ela que abre o endereco.
+  if (!URL_QUOTE.test(quote) || text[start] === ':') return read;
+  // Aspas escapadas (\"https://...\") se fecham com a mesma aspa escapada. Dentro de aspas sem barra, a aspa com
+  // barra faz parte do texto ("postgres://app:Se\"nha2024@db").
+  let end;
+  let after;
+  if (text[start - 2] === '\\') {
+    end = read.indexOf(`\\${quote}`);
+    after = end + 2;
+  } else {
+    end = read.indexOf(quote);
+    while (end > 0 && read[end - 1] === '\\') end = read.indexOf(quote, end + 1);
+    after = end + 1;
+  }
+  if (end === -1 || !URL_AFTER_QUOTE.test(read[after] ?? '')) return read;
+  const inside = read.slice(0, end);
+  const at = inside.lastIndexOf('@');
+  if (!URL_HOST.test(inside.slice(at + 1))) return read;
+  return inside.slice(0, Math.max(0, at));
+}
 const URL_POINTER = /^(?:\$[A-Z_][A-Z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)$/;
 function urlPassword(userinfo) {
   // A senha comeca no primeiro ":" fora de ${...}: o de ${DB_USER:-app} faz parte do usuario.
@@ -430,7 +471,7 @@ function urlCredentialAfter(text, mark) {
     if (scheme < 0 || !/[A-Za-z]/.test(text[scheme])) continue;
     for (const userinfo of URL_USERINFOS) {
       userinfo.lastIndex = at + mark.length;
-      if (urlPasswordLiteral(urlPassword(userinfo.exec(text)?.[1] ?? ''))) return true;
+      if (urlPasswordLiteral(urlPassword(insideQuotes(text, scheme, userinfo.exec(text)?.[1] ?? '')))) return true;
     }
   }
   return false;
