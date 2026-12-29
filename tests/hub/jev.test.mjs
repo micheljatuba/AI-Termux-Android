@@ -218,6 +218,101 @@ test('segredos com pontuacao e escapes sao detectados, sem barrar codigo, refere
   }
 });
 
+test('referencia nao leva junto o texto literal colado nela: %VAR%, ${VAR}, {{var}}, <x>, [x] e valor padrao', () => {
+  const B = '\\';
+  const S = 'CorrectHorseBattery!1234';
+  const P = 'CorrectHorseBattery1234';
+  // ${DATABASE_PASSWORD_LEVEL_1:-${DATABASE_PASSWORD_LEVEL_2:-...}}: "inner" e o valor padrao do nivel mais interno.
+  const nested = (levels, inner) =>
+    Array.from({ length: levels - 1 }, (_, index) => `\${DATABASE_PASSWORD_LEVEL_${index + 1}:-`).join('') + inner + '}'.repeat(levels - 1);
+  for (const text of [
+    // Sem aspas: o que sobra sem as referencias %VAR% e julgado como valor.
+    `API_KEY=%v%${S}`,
+    `API_KEY=%a%%b%${P}`,
+    `password=%A%${P}%B%`,
+    // So a referencia no comeco e retirada: uma senha com dois "%" no meio continua inteira.
+    'password=Correct9%HorseBatteryStaple%x1',
+    // Sem aspas: valor padrao de ${VAR:-...} (tambem um dentro do outro) e texto colado depois de ${VAR}.
+    `password: \${PGPASS:-${P}}`,
+    `PASSWORD=\${PGPASS-${P}}`,
+    `PASSWORD=\${PGPASS:=${P}}`,
+    `PASSWORD=\${PGPASS:+${P}}`,
+    `PASSWORD=\${1:-${P}}`,
+    `PASSWORD=\${A:-\${B:-${P}}}`,
+    `PASSWORD=\${PREFIX}${P}`,
+    `PASSWORD=\${A}\${B}${P}`,
+    `<password>\${PREFIX}${P}</password>`,
+    // Entre aspas: o envoltorio de referencia nao isenta o texto literal entre duas referencias.
+    `password: "\${x}${S}\${y}"`,
+    `password: "{{a}}${S}{{b}}"`,
+    `password: "\${{a}}${S}\${{b}}"`,
+    `password: "<x>${S}<y>"`,
+    `password: "[x]${S}[y]"`,
+    `{${B}"password${B}": ${B}"\${x}${S}\${y}${B}"}`,
+    // Sem o envoltorio de referencia, colchetes e sinais no meio do valor fazem parte dele.
+    'password: "Senha9[CorrectHorseBattery]x"',
+    // Entre aspas: valor padrao, em qualquer nivel.
+    `password: "\${PGPASS:-${S}}"`,
+    `password: "\${PGPASS-${S}}"`,
+    `password: "\${PGPASS:=${S}}"`,
+    `password: "\${PGPASS:+${S}}"`,
+    `password: "\${1:-${S}}"`,
+    `password: "\${A:-\${B:-${S}}}"`,
+    `password: "\${A:-\${B:-\${C:-${S}}}}"`,
+    `password: "${nested(8, S)}"`,
+    // Alem do limite de niveis, o que sobra e julgado como valor: na duvida, e segredo.
+    `password: "${nested(9, '${DATABASE_PASSWORD_VALUE_V2}')}"`,
+  ]) {
+    assert.deepEqual(findSecrets(`rode com ${text} e me diga o erro`), ['atribuicao de segredo'], text);
+  }
+  for (const text of [
+    // So referencias, com separadores curtos entre elas.
+    'password=%DATABASE_PASSWORD_VALUE_V2%',
+    'password=%DATABASE_PASSWORD_VALUE_V2%-sufixo',
+    'password=%USER_NAME_V2%-%DOMAIN_NAME_V2%-%SUFFIX_V2%',
+    'password=%PREFIX_V2%$OTHER_PASSWORD_VALUE_V2_X',
+    // O tamanho, a letra e o digito sao os do texto que sobra, nao os do nome da variavel.
+    'password=%DATABASE_PASSWORD_VALUE%-sufixo9',
+    'password=%DATABASE_PASSWORD_VALUE%-1234567890-1234567890',
+    'password=%DATABASE_PASSWORD_VALUE_V2%-sufixo-sem-digito-longo',
+    // Qualquer numero de referencias lado a lado.
+    `password: "${Array.from({ length: 10 }, (_, index) => `\${DATABASE_PASSWORD_PART_${index + 1}}`).join('')}"`,
+    // Uma expressao dentro de ${...} nao e valor padrao: o nome da variavel tem de abrir a referencia.
+    `password: "\${config.get('db-password-production-v2-key')}"`,
+    'PASSWORD=${DB_PASSWORD_PRODUCTION_V2}',
+    'PASSWORD=${PREFIX_V2}${SUFFIX_PASSWORD_VALUE_V2}',
+    'password: "${DB_USER}:${DB_PASS}"',
+    'password: "${var.prefix}-${random_password.db.result}"',
+    'password: "{{vault_db_password_v2}}-{{environment_name_v2}}"',
+    'token: "${{secrets.GITHUB_TOKEN_RELEASE_V2}}"',
+    // Entre duas referencias, 19 caracteres: abaixo do minimo, e a referencia nao conta para o tamanho.
+    'token: "${{a}}abcdefghijklmnopq12${{b}}"',
+    // ${VAR} seguido de caminho ou campo continua sendo referencia, como $VAR/caminho.
+    'TOKEN=${HOME}/.config/app/token-2024.txt',
+    'TOKEN=${APP_CONFIG}.token_v2_file_name_long',
+    // Valor padrao curto, vazio, que e outra referencia ou um endereco; e operadores que nao trazem valor padrao.
+    'password: ${PGPASS:-postgres}',
+    'password: "${PGPASS:-postgres}"',
+    'password: "${PGPASS:-}"',
+    'password: ${PGPASS:-$OTHER_PASSWORD_VALUE_V2_X}',
+    'password: "${PGPASS:-$OTHER_PASSWORD_VALUE_V2_X}"',
+    'PASSWORD=${DATABASE_PASSWORD_V2:-${FALLBACK_DATABASE_PASSWORD_V2}}',
+    'password: "${DATABASE_PASSWORD_V2:-${FALLBACK_DATABASE_PASSWORD_V2}}"',
+    'password: "${DATABASE_PASSWORD_V2:-${FALLBACK_DATABASE_PASSWORD_V2:-${THIRD_DATABASE_PASSWORD_V2}}}"',
+    'password: "${DATABASE_URL:-postgres://localhost:5432/app_db_v2}"',
+    'password: "${PGPASS:?defina_a_senha_do_banco_v2_antes}"',
+    'password: "${GITHUB_TOKEN_FOR_RELEASES%%:*}"',
+    // Oito niveis de referencia, um dentro do outro.
+    `password: "${nested(8, '${DATABASE_PASSWORD_VALUE_V2}')}"`,
+    // Marcadores de exemplo e de valor oculto, por mais longos que sejam.
+    'password: "<your-password-with-20-chars-123>"',
+    'password: "[REDACTED-0123456789-ABCDEFGH]"',
+    'password: "<<coloque-aqui-a-senha-do-banco-v2>>"',
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+});
+
 test('atribuicao: operadores compostos, nome como indice, anotacao de tipo, seta e elemento XML', () => {
   for (const text of [
     // Operadores de atribuicao de Go, Makefile, Ruby e JavaScript.
@@ -547,10 +642,32 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     'referencia com pontos': `token=$A${'.1'.repeat(size / 2)}`,
     'referencia percentual longa': `token=%A1%${'.1'.repeat(size / 2)}`,
     'chave privada sem fim': `-----BEGIN ${'A '.repeat(size / 2)}`,
+    'referencia percentual em serie': `password=${'%a%'.repeat(size / 3)}`,
+    'percentual sem fim': `password=%${'a'.repeat(size)}`,
+    'percentuais soltos': `password=%a%${'%'.repeat(size)}`,
+    'valor padrao em serie sem aspas': `password=${'${a:-'.repeat(size / 5)}`,
+    'referencias completas em serie sem aspas': `password=${'${a}'.repeat(size / 4)}`,
+    'atribuicoes com valor padrao em serie': 'token=${a:-'.repeat(size / 11),
+    'nome longo dentro de chaves': `token=\${${'a'.repeat(size)}`,
+    'chaves duplas em serie': `password: "${'{{a}}'.repeat(size / 5)}"`,
+    'chaves duplas sem fim': `password: "${'{{'.repeat(size / 2)}"`,
+    'tags em serie no valor': `password: "${'<a>'.repeat(size / 3)}"`,
+    'tags aninhadas no valor': `password: "${'<'.repeat(size / 2)}${'>'.repeat(size / 2)}"`,
+    'colchetes aninhados no valor': `password: "${'['.repeat(size / 2)}${']'.repeat(size / 2)}"`,
   };
   for (const [name, text] of Object.entries(inputs)) {
     const started = process.hrtime.bigint();
     assert.deepEqual(findSecrets(text), [], name);
+    const ms = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.ok(ms < 2000, `${name}: ${ms.toFixed(0)} ms para ${text.length} caracteres`);
+  }
+  // Referencias aninhadas alem do limite de niveis: a busca nao recomeca a cada nivel, e o que sobra e julgado.
+  for (const [name, text] of Object.entries({
+    'valor padrao em serie entre aspas': `password: "${'${a:-'.repeat(size / 5)}"`,
+    'valor padrao aninhado e fechado': `password: "${'${a:-'.repeat(size / 6)}${'}'.repeat(size / 6)}"`,
+  })) {
+    const started = process.hrtime.bigint();
+    assert.deepEqual(findSecrets(text), ['atribuicao de segredo'], name);
     const ms = Number(process.hrtime.bigint() - started) / 1e6;
     assert.ok(ms < 2000, `${name}: ${ms.toFixed(0)} ms para ${text.length} caracteres`);
   }
@@ -563,6 +680,8 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
   assert.deepEqual(findSecrets(`Authorization: Basic ${'A_'.repeat(size / 2)}a`), ['cabecalho Authorization']);
   assert.deepEqual(findSecrets(`<token>${'a1'.repeat(size / 2)}</token>`), ['atribuicao de segredo']);
   assert.deepEqual(findSecrets(`${'token: a | '.repeat(size / 11)} token: str = "CorrectHorseBattery!1234"`), ['atribuicao de segredo']);
+  assert.deepEqual(findSecrets(`password=${'%a%'.repeat(size / 3)}CorrectHorseBattery1234`), ['atribuicao de segredo']);
+  assert.deepEqual(findSecrets(`password: "${'${a}'.repeat(size / 4)}CorrectHorseBattery!1234${'${a}'.repeat(size / 4)}"`), ['atribuicao de segredo']);
 });
 
 test('a requisicao leva tarefa, nomes de arquivos e perguntas tipadas, nunca o conteudo dos arquivos', () => {

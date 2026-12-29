@@ -286,8 +286,10 @@ export function createHub({
       const planned = orchestrator.plan({ ...spec, dir, models });
       const task = taskText({ mode: planned.options.mode, prompt: planned.prompt, steps: planned.options.steps });
       // A confirmacao fica presa ao pedido e a decisao que a pessoa viu: o Jev nao e consultado de novo (a segunda
-      // resposta poderia ser outra, nunca mostrada), e um pedido diferente exige nova decisao.
-      const requestKey = digest(JSON.stringify([spec, dir])).toString('hex');
+      // resposta poderia ser outra, nunca mostrada), e um pedido diferente exige nova decisao. Entra tambem a lista de
+      // modelos dos agentes que participam, ja normalizada: se ela mudar entre o aviso e a confirmacao, a tarefa iria
+      // para outro modelo (no OpenCode, para outro provedor) com uma confirmacao dada antes da mudanca.
+      const requestKey = digest(JSON.stringify([spec, dir, planned.options.models])).toString('hex');
       if (redeemConfirmation(confirmed, requestKey)) {
         // Segredo nao tem atalho: a pasta pode ter ganho um arquivo com segredo no nome depois da decisao mostrada.
         // A verificacao local e repetida aqui, sem nova consulta ao Jev.

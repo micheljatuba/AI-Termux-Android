@@ -1006,6 +1006,18 @@ test('painel com as protecoes reais: Jev, segredo conferido de novo na confirmac
     assert.equal(started.status, 202);
     assert.deepEqual((await env.api('GET', `/api/runs/${started.json.id}`)).json.options.models, { claude: ['opus'] });
     assert.equal(requests.length, 2, 'uma consulta por decisao mostrada');
+
+    // A lista gravada muda entre o aviso e a confirmacao: o codigo antigo nao serve, e a decisao e refeita.
+    asked = await post(spec);
+    assert.equal(asked.status, 409);
+    await writeFile(path.join(state, 'modelos.json'), '{"claude":["sonnet"]}');
+    const stale = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(stale.status, 409, 'confirmacao dada antes da mudanca da lista');
+    assert.equal(requests.length, 4, 'nova consulta ao Jev, com a lista nova em vigor');
+    const renewed = await post({ ...spec, confirmed: stale.json.confirm });
+    assert.equal(renewed.status, 202);
+    assert.deepEqual((await env.api('GET', `/api/runs/${renewed.json.id}`)).json.options.models, { claude: ['sonnet'] });
+    assert.equal(requests.length, 4);
     assert.ok(requests.every((text) => !text.includes('ghp_')), 'o nome com token nunca foi enviado');
   } finally {
     await env.cleanup();
@@ -1046,6 +1058,68 @@ test('painel: lista de modelos ilegivel interrompe antes de consultar o Jev e se
     res = await post({ ...spec, confirmed: asked.json.confirm });
     assert.equal(res.status, 202, 'refeita a lista, a confirmacao ja dada continua valendo');
     assert.deepEqual((await env.api('GET', `/api/runs/${res.json.id}`)).json.options.models, { claude: ['opus'] });
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('painel: a confirmacao vale so para a lista de modelos que estava em vigor quando a decisao foi mostrada', async () => {
+  const seen = [];
+  let policy = { claude: ['opus', 'sonnet'] };
+  const env = await setup({
+    gate: async (request) => {
+      seen.push(request);
+      return { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+    },
+    modelPolicy: async () => policy,
+  });
+  const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  const modelsOf = async (id) => (await env.api('GET', `/api/runs/${id}`)).json.options.models;
+  try {
+    // Cada mudanca na lista de um agente que participa pede nova decisao: outro modelo, outra ordem (sem escolha do
+    // coordenador vale o primeiro), lista apagada (volta o modelo padrao da conta) e lista criada onde nao havia.
+    for (const [before, after] of [
+      [{ claude: ['opus', 'sonnet'] }, { claude: ['opus', 'haiku'] }],
+      [{ claude: ['opus', 'sonnet'] }, { claude: ['sonnet', 'opus'] }],
+      [{ claude: ['opus', 'sonnet'] }, {}],
+      [{}, { claude: ['opus'] }],
+      [{ claude: ['opus'] }, { claude: ['opus'], copilot: ['gpt-5'] }],
+    ]) {
+      const label = `${JSON.stringify(before)} -> ${JSON.stringify(after)}`;
+      policy = before;
+      const asked = await post(spec);
+      assert.equal(asked.status, 409, label);
+      const consulted = seen.length;
+      const calls = env.agentCalls.length;
+      policy = after;
+      const stale = await post({ ...spec, confirmed: asked.json.confirm });
+      assert.equal(stale.status, 409, `a lista mudou depois do aviso: ${label}`);
+      assert.equal(stale.json.jev, 'confirm');
+      assert.match(stale.json.confirm, /^[0-9a-f]{32}$/);
+      assert.notEqual(stale.json.confirm, asked.json.confirm, 'a nova decisao traz outro codigo');
+      assert.equal(seen.length, consulted + 1, 'a decisao e refeita com a lista nova em vigor');
+      assert.equal(env.agentCalls.length, calls, 'nenhum agente roda com a confirmacao antiga');
+      // Voltar a lista ao que era nao ressuscita o codigo antigo: ele foi gasto na tentativa.
+      policy = before;
+      assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 409, 'o codigo antigo foi gasto');
+      // O codigo novo vale para a lista nova, e a execucao usa essa lista.
+      policy = after;
+      const fresh = await post(spec);
+      const started = await post({ ...spec, confirmed: fresh.json.confirm });
+      assert.equal(started.status, 202, `confirmacao dada com a lista nova: ${label}`);
+      assert.deepEqual(await modelsOf(started.json.id), after);
+    }
+
+    // A lista de um agente que nao participa do pedido nao muda o que sera executado: a confirmacao continua valendo.
+    policy = { claude: ['opus'] };
+    const asked = await post(spec);
+    policy = { claude: ['opus'], codex: ['gpt-5-codex'] };
+    const consulted = seen.length;
+    const started = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(started.status, 202, 'codex nao participa deste pedido');
+    assert.equal(seen.length, consulted, 'sem nova consulta ao Jev');
+    assert.deepEqual(await modelsOf(started.json.id), { claude: ['opus'] });
   } finally {
     await env.cleanup();
   }

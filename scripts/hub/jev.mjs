@@ -60,11 +60,39 @@ const QUOTED_VALUES = [
 // caracteres de sintaxe de codigo (parenteses, colchetes, chaves, virgula, dois-pontos, igual), que encerram o valor,
 // e o "&" que abre outro parametro (max_tokens=4096&temperature=0.2 sao dois valores, nao um).
 const BARE_VALUE = /(?:\\[^A-Za-z0-9\s]|[A-Za-z0-9/+_.!@#$%^*?-]|&(?![A-Za-z_][A-Za-z0-9_.-]*=))+/y;
-// Sem aspas, e uma referencia e nao a credencial: $VAR, $VAR/caminho, $objeto.campo e %VAR%. Um valor literal que so
-// comeca com "$" ou "%" ($Senha!1234..., um hash $2b$12$...) conta como credencial.
-const BARE_POINTER = /^(?:\$[A-Za-z_][A-Za-z0-9_]*(?:[/.][A-Za-z0-9_./-]*)?|%[A-Za-z_][A-Za-z0-9_]*%.*)$/;
-// Entre aspas, mas so aponta para o valor: ${VAR}, $VAR, {{ var }}, <exemplo>, [oculto], %VAR% ou um endereco.
-const POINTER = /^(?:\$\{.*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{.*\}\}|<.*>|\[.*\]|%[A-Za-z_][A-Za-z0-9_]*%|[a-z][a-z0-9+.-]*:\/\/.*)$/i;
+// Sem aspas, e uma referencia e nao a credencial: $VAR, $VAR/caminho e $objeto.campo. Um valor literal que so comeca
+// com "$" ($Senha!1234..., um hash $2b$12$...) conta como credencial.
+const BARE_POINTER = /^\$[A-Za-z_][A-Za-z0-9_]*(?:[/.][A-Za-z0-9_./-]*)?$/;
+// %VAR% tambem e referencia, mas nao leva junto o que vem colado nela: num valor que comeca com %VAR%, o texto que
+// sobra sem as referencias e julgado como valor (%VAR%-sufixo aponta para o valor; %v%Senha...1234 e a credencial).
+const PERCENT_REF = /%[A-Za-z_][A-Za-z0-9_]*%/g;
+const PERCENT_START = /^%[A-Za-z_][A-Za-z0-9_]*%/;
+// Sem aspas, o texto literal junto de ${VAR} e que e julgado: o valor padrao (${VAR:-padrao}, ${VAR-padrao}, ${1:-x},
+// tambem um dentro do outro) e o que vem colado depois da referencia (${PREFIXO}Senha...1234). ${VAR}/caminho continua
+// sendo so referencia.
+const BARE_BRACED = /(?:\$\{[A-Za-z0-9_]+(?::?[-=+]|\}(?![/.])))+/y;
+// Entre aspas, mas so aponta para o valor: $VAR, %VAR% ou um endereco.
+const POINTER = /^(?:\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|[a-z][a-z0-9+.-]*:\/\/.*)$/i;
+// Tambem aponta para o valor o texto envolto em ${...}, {{...}}, <...> ou [...] (${VAR}, {{ var }}, <exemplo>,
+// [oculto]). O envoltorio sozinho nao basta: o texto literal que sobra sem as referencias (entre duas delas, ou como
+// valor padrao em ${VAR:-padrao}) e julgado como valor.
+const WRAPPED = /^(?:\$\{.*\}|\{\{.*\}\}|<.*>|\[.*\])$/;
+const WRAPPED_PARTS = /\$?\{\{[^{}]*\}\}|\$\{([^{}]*)\}|<[^<>]*>|\[[^\[\]]*\]/g;
+const BRACED_DEFAULT = /^[A-Za-z0-9_]+:?[-=+](.*)$/;
+// Cada passada tira as referencias mais internas (${A:-${B:-${C}}} sao tres). O numero de passadas e limitado para a
+// busca nao recomecar a cada nivel de um texto montado para isso; o que sobrar alem do limite e julgado como valor.
+const WRAPPED_DEPTH = 8;
+function wrappedLiteral(value) {
+  let text = value;
+  for (let pass = 0; pass < WRAPPED_DEPTH; pass += 1) {
+    const next = text.replace(WRAPPED_PARTS, (_, inner) => (inner === undefined ? '' : (BRACED_DEFAULT.exec(inner)?.[1] ?? '')));
+    if (next === text) break;
+    text = next;
+  }
+  return text;
+}
+// Sem letra nem digito e um valor mascarado (********), nao a credencial.
+const quotedCredential = (value) => value.length >= SECRET_MIN && /[A-Za-z0-9]/.test(value) && !POINTER.test(value);
 
 /** Posicoes onde comeca o valor ligado a um nome como password, token ou api_key ("xml": o valor de um elemento). */
 function* secretAssignments(text) {
@@ -90,18 +118,20 @@ function assignedSecret(text) {
       for (const rule of QUOTED_VALUES) {
         rule.lastIndex = start;
         const value = rule.exec(text)?.[1];
-        // Sem letra nem digito e um valor mascarado (********), nao a credencial.
-        if (value && value.length >= SECRET_MIN && /[A-Za-z0-9]/.test(value) && !POINTER.test(value)) return true;
+        if (value && quotedCredential(WRAPPED.test(value) ? wrappedLiteral(value) : value)) return true;
       }
       continue;
     }
     // Crase (texto de chat: api_key: `valor`) so marca o trecho; o valor dentro dela segue a regra sem aspas.
-    BARE_VALUE.lastIndex = text[start] === '`' ? start + 1 : start;
+    BARE_BRACED.lastIndex = start;
+    BARE_VALUE.lastIndex = BARE_BRACED.test(text) ? BARE_BRACED.lastIndex : text[start] === '`' ? start + 1 : start;
+    const from = BARE_VALUE.lastIndex;
     const value = BARE_VALUE.exec(text)?.[0] ?? '';
-    if (xml && !text.startsWith('</', start + value.length)) continue;
+    if (xml && !text.startsWith('</', from + value.length)) continue;
+    const literal = PERCENT_START.test(value) ? value.replace(PERCENT_REF, '') : value;
     // Sem aspas, codigo e credencial se parecem: exige letra e digito e descarta referencias ($VAR, %VAR%), para
     // nao barrar "token = request.headers.authorization".
-    if (value.length >= SECRET_MIN && /[A-Za-z]/.test(value) && /[0-9]/.test(value) && !BARE_POINTER.test(value)) return true;
+    if (literal.length >= SECRET_MIN && /[A-Za-z]/.test(literal) && /[0-9]/.test(literal) && !BARE_POINTER.test(literal)) return true;
   }
   return false;
 }

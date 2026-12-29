@@ -163,6 +163,16 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
 - um valor sem aspas que so comeca com `$` ou `%` (`token: $Senha!1234...`,
   um hash `$2b$12$...`) conta como credencial. So fica de fora a referencia
   simples a variavel: `$NOME`, `$NOME/caminho`, `$objeto.campo` e `%NOME%`;
+- uma referencia nao leva junto o texto literal colado nela: o que sobra do
+  valor sem as referencias e julgado como qualquer outro valor. Vale para
+  `%NOME%Senha...1234`, para o texto entre duas referencias
+  (`"${A}Senha...1234${B}"`, tambem com `{{a}}`, `<a>` e `[a]`), para o texto
+  depois de `${NOME}` sem aspas e para o valor padrao de `${NOME:-padrao}`,
+  inclusive um dentro do outro (ate 8 niveis; alem disso o valor e tratado
+  como credencial). Continuam de fora o separador curto entre referencias
+  (`%USUARIO%-%DOMINIO%`, `"${A}:${B}"`), o valor padrao curto
+  (`${PGPASS:-postgres}`), o que e outra referencia ou um endereco, e
+  `${NOME}/caminho`;
 - num cabecalho `Authorization`, o que vem depois de `Bearer` ou de `Basic`
   conta como credencial mesmo so com letras, com 20 caracteres ou mais; depois
   de `Token` ou `ApiKey`, que tambem sao palavras comuns, conta com letra e
@@ -192,13 +202,23 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   isso nao e barrada), chave posta direto no
   cabecalho `Authorization`, sem esquema e sem um formato conhecido,
   credencial passada a uma funcao que monta o cabecalho
-  (`setBearerAuth("...")`, `HTTPBasicAuth("usuario", "senha")`), e senha
+  (`setBearerAuth("...")`, `HTTPBasicAuth("usuario", "senha")`), senha
   sem aspas com a forma exata de uma referencia (`$` seguido so de letras,
-  digitos e sublinhado) passam. Nao cole credenciais na tarefa;
+  digitos e sublinhado), valor escrito inteiro dentro de um marcador de
+  exemplo (`"<Senha...1234>"`, `"[Senha...1234]"`, `"{{Senha...1234}}"`) e
+  valor que comeca como endereco (`"esquema://..."`, sem usuario e senha)
+  passam. Nao cole credenciais na tarefa;
 - segredo nao tem atalho em nenhum momento: a verificacao local (tarefa e
   nomes de arquivos) e repetida na hora de executar, depois da confirmacao no
   painel ou da pergunta no terminal, sem nova consulta ao Jev. Um arquivo com
   token no nome que aparecer na pasta nesse intervalo impede a execucao;
+- no painel, a confirmacao vale so para o que foi mostrado: o mesmo pedido,
+  a mesma pasta e a mesma lista de modelos dos agentes que participam. Se a
+  lista mudar entre o aviso e a confirmacao (outro modelo, outra ordem, lista
+  apagada ou criada), o codigo antigo nao serve e a decisao e refeita: sem
+  isso a tarefa iria para um modelo, e no OpenCode para um provedor, que nao
+  estava em vigor quando a pessoa confirmou. No terminal a lista e lida uma
+  vez, antes da decisao, e e essa que a execucao usa;
 - a busca percorre o texto uma vez so, entao uma tarefa enorme colada ou
   recebida por pipe nao trava o terminal nem o painel;
 - no terminal, as opcoes de escolha manual (`-a`, `-j`, `-e`, `-c`, `-n`)
