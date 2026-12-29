@@ -49,6 +49,23 @@ while IFS= read -r line; do
 done
 `;
 
+/** Onde fica o soquete de um servidor tmux. Com o servidor no ar, ele mesmo diz; sem ele, vale o lugar padrao. */
+export function tmuxSocketPath(socket) {
+  const asked = spawnSync('tmux', ['-L', socket, 'display-message', '-p', '#{socket_path}'], { encoding: 'utf8' });
+  const answer = asked.status === 0 ? asked.stdout.trim() : '';
+  return answer || path.join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${process.getuid()}`, socket);
+}
+
+/**
+ * Encerra o servidor tmux de um teste e apaga o soquete dele. O tmux deixa o arquivo para tras quando o servidor
+ * termina, e cada execucao da suite largaria os seus na pasta de soquetes de quem a roda.
+ */
+export function stopTmux(socket) {
+  const file = tmuxSocketPath(socket);
+  spawnSync('tmux', ['-L', socket, 'kill-server'], { stdio: 'ignore' });
+  rmSync(file, { force: true });
+}
+
 export async function createStubHome(names = ['claude', 'codex']) {
   const base = await realpath(await mkdtemp(path.join(os.tmpdir(), 'hub-home-')));
   const home = path.join(base, 'home');
@@ -104,7 +121,7 @@ export function request({ port, method = 'GET', path = '/', headers = {}, body, 
   });
 }
 
-export function encodeFrame(payload, { opcode = 1, mask = true } = {}) {
+function encodeFrame(payload, { opcode = 1, mask = true } = {}) {
   const data = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload));
   const maskBit = mask ? 0x80 : 0;
   let header;
@@ -125,7 +142,7 @@ export function encodeFrame(payload, { opcode = 1, mask = true } = {}) {
   return Buffer.concat([header, key, body]);
 }
 
-export function parseFrames(buffer) {
+function parseFrames(buffer) {
   const frames = [];
   let offset = 0;
   while (buffer.length - offset >= 2) {
@@ -154,7 +171,7 @@ export function parseFrames(buffer) {
   return { frames, rest: buffer.subarray(offset) };
 }
 
-export const acceptKey = (key) => createHash('sha1').update(key + WS_GUID).digest('base64');
+const acceptKey = (key) => createHash('sha1').update(key + WS_GUID).digest('base64');
 
 // Cliente WebSocket minimo (o global do Node nao deixa escolher o Origin).
 export function connectWs({ port, path, origin, host = `127.0.0.1:${port}`, protocol = 'tty', headers = {}, allowHangup = false }) {

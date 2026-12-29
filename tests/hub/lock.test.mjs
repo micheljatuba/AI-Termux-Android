@@ -11,7 +11,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { run } from '../../scripts/hub/cli.mjs';
-import { configureJev, enableJev, forgetJev, jevPaths, loadJevConfig, saveJevConfig, saveJevKey } from '../../scripts/hub/jev.mjs';
+import { configureJev, enableJev, forgetJev, jevPaths, loadJevConfig, saveJevConfig } from '../../scripts/hub/jev.mjs';
 import { clearModelPolicy, loadModelPolicy, updateModelPolicy, withAgentModels } from '../../scripts/hub/models.mjs';
 import { withFileLock, writePrivateAtomic } from '../../scripts/hub/util.mjs';
 import { trapRealHome } from './helpers.mjs';
@@ -305,7 +305,7 @@ test('chave e configuracao do Jev: configurar, esquecer e ativar esperam a trava
     await whileLocked(() => configureJev(ws.state, OTHER_KEY), { key: null, enabled: false });
     assert.deepEqual(await jevState(ws.state), { key: OTHER_KEY, enabled: true });
 
-    await whileLocked(() => saveJevKey(ws.state, JEV_KEY), { key: OTHER_KEY, enabled: true });
+    await whileLocked(() => configureJev(ws.state, JEV_KEY), { key: OTHER_KEY, enabled: true });
     assert.deepEqual(await jevState(ws.state), { key: JEV_KEY, enabled: true });
 
     await saveJevConfig(ws.state, { enabled: false });
@@ -387,7 +387,8 @@ test('ia typesafe configurar, esquecer e ativar: a chave e a configuracao mudam 
     assert.deepEqual(await command('ativar', { TYPESAFE_API_KEY: JEV_KEY }), ['grava configuracao']);
     assert.deepEqual(await jevState(ws.state), { key: null, enabled: true });
     assert.deepEqual(await command('esquecer'), ['grava configuracao', 'apaga chave']);
-    await saveJevKey(ws.state, JEV_KEY);
+    await configureJev(ws.state, JEV_KEY);
+    await saveJevConfig(ws.state, { enabled: false });
     // A chave e conferida dentro da mesma trava que grava a ativacao.
     assert.deepEqual(await command('ativar'), ['le chave', 'grava configuracao']);
     assert.deepEqual(await jevState(ws.state), { key: JEV_KEY, enabled: true });

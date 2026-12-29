@@ -8,7 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { describeAgents, headlessCommand } from '../../scripts/hub/agents.mjs';
 import { autoPlan, run } from '../../scripts/hub/cli.mjs';
-import { saveJevConfig, saveJevKey } from '../../scripts/hub/jev.mjs';
+import { configureJev, saveJevConfig } from '../../scripts/hub/jev.mjs';
 import { loadModelPolicy, sanitizePolicy } from '../../scripts/hub/models.mjs';
 import { Orchestrator, parseMaestroPlan } from '../../scripts/hub/orchestrator.mjs';
 import { HubError } from '../../scripts/hub/util.mjs';
@@ -142,10 +142,7 @@ async function setup({ installed = ['claude', 'copilot', 'hermes'], answer, plan
     reply: (value) => {
       reply = value;
     },
-    enable: async () => {
-      await saveJevKey(state, 'ts_test_key_0123456789abcdef');
-      await saveJevConfig(state, { enabled: true });
-    },
+    enable: () => configureJev(state, 'ts_test_key_0123456789abcdef'),
     cleanup: async () => {
       await new Promise((resolve) => server.close(resolve));
       await rm(base, { recursive: true, force: true });

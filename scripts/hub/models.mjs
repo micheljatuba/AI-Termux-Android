@@ -6,7 +6,7 @@ import path from 'node:path';
 import { MODEL_NAME, supportsModel } from './agents.mjs';
 import { HubError, withFileLock, writePrivateAtomic } from './util.mjs';
 
-export const MAX_MODELS = 8;
+const MAX_MODELS = 8;
 
 const policyFile = (state) => path.join(state, 'modelos.json');
 
@@ -72,7 +72,7 @@ export async function clearModelPolicy(state, { waitMs } = {}) {
   );
 }
 
-export async function saveModelPolicy(state, policy) {
+async function saveModelPolicy(state, policy) {
   await mkdir(state, { recursive: true });
   await writePrivateAtomic(policyFile(state), `${JSON.stringify(sanitizePolicy(policy), null, 2)}\n`);
 }

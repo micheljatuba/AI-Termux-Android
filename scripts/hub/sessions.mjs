@@ -51,7 +51,7 @@ export async function readMemInfo(file = '/proc/meminfo') {
 // O tmux >= 3.4 recusa clientes de outra instancia do PRoot ("access not allowed") e ainda assim sai com codigo 0,
 // com a mensagem so em stderr: sem este teste a lista viria vazia e criar sessoes pareceria dar certo.
 const ACCESS_DENIED = /access not allowed/i;
-export const TMUX_BLOCKED_MESSAGE = 'O tmux dos agentes está em outra instância do PRoot e recusou o acesso. No Termux, rode "ia web stop" e depois "ia web".';
+const TMUX_BLOCKED_MESSAGE = 'O tmux dos agentes está em outra instância do PRoot e recusou o acesso. No Termux, rode "ia web stop" e depois "ia web".';
 
 function runTmux(bin, args, { input = null, timeoutMs = 8000, env = process.env } = {}) {
   return new Promise((resolve, reject) => {

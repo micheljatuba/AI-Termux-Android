@@ -6,7 +6,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { saveJevConfig, saveJevKey } from '../../scripts/hub/jev.mjs';
+import { configureJev, saveJevConfig } from '../../scripts/hub/jev.mjs';
 import { Orchestrator } from '../../scripts/hub/orchestrator.mjs';
 import { createHub, localGuards } from '../../scripts/hub/server.mjs';
 import { KEYS } from '../../scripts/hub/sessions.mjs';
@@ -1179,8 +1179,7 @@ test('painel com as protecoes reais: Jev, segredo conferido de novo antes de ini
     const first = await post(spec);
     assert.equal(first.status, 202, 'Jev desligado: segue');
     await waitUntil(async () => (await env.api('GET', `/api/runs/${first.json.id}`)).json.status === 'done');
-    await saveJevKey(state, 'ts_test_key_0123456789abcdef');
-    await saveJevConfig(state, { enabled: true });
+    await configureJev(state, 'ts_test_key_0123456789abcdef');
 
     let asked = await post(spec);
     assert.equal(asked.status, 409, 'o Jev pede confirmacao');

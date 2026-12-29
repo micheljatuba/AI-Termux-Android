@@ -7,12 +7,11 @@
 // conferir todos os nomes, nada segue sem confirmacao explicita (falha fechada).
 import { createHash } from 'node:crypto';
 import { appendFile, chmod, mkdir, opendir, readFile, rename, rm, stat } from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { HubError, withFileLock, writePrivateAtomic } from './util.mjs';
 
-export const DEFAULT_BASE_URL = 'https://api.typesafe.ai';
-export const DEFAULT_MODEL = 'jev-latest';
+const DEFAULT_BASE_URL = 'https://api.typesafe.ai';
+const DEFAULT_MODEL = 'jev-latest';
 const KEY_PATTERN = /^[\x21-\x7e]{16,512}$/;
 // files e depth limitam o que e enviado ao TypeSafe, e listed quantos itens sao lidos para montar essa lista; scan e
 // o teto da verificacao local dos nomes da pasta.
@@ -400,7 +399,96 @@ function assignedSecret(text) {
 //    ultimo "@" dela (em https://app:${PREFIXO}@Senha...1234@host a senha e tudo entre o ":" e o ultimo "@");
 //  - ate o primeiro "@", com "?" e "#" na senha, que enderecos de banco de dados trazem sem codificar
 //    (postgres://app:Senha#2024@db/app).
+// Nenhuma das duas atravessa a aspa que fecha o endereco (insideQuotes).
 const URL_USERINFOS = [/([^/\s?#]*)@/y, /([^/\s@]*)@/y];
+const URL_QUOTE = /["']/;
+// Referencia a variavel, com valor padrao simples ou sem: ${PORTA}, ${PORTA:-5432}, $PORTA. Completa: "${PORTA" nao e.
+const URL_REF = String.raw`\$\{[A-Za-z_][A-Za-z0-9_]*(?::?[-=?+][A-Za-z0-9._-]*)?\}|\$[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_])`;
+// Host, com porta opcional (numero ou referencia): o que sobra de um endereco completo depois do usuario e da senha.
+const URL_HOST = new RegExp(String.raw`^(?:[A-Za-z0-9._~%-]|${URL_REF})+(?::(?:\d+|${URL_REF}))?$`);
+// Separadores de dados compactos (JSON): os que podem vir antes de um texto entre aspas, e todos.
+const URL_BEFORE_VALUE = /[,:[{]/;
+const URL_SEPARATOR = /[,:[\]{}]/;
+const URL_LITERAL = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/y;
+/**
+ * Onde a aspa se fecha, a partir de `from`. Antes dela as barras contam aos pares: cada par e uma barra do texto, e a
+ * que sobra escapa a aspa, que entao e parte do texto ("C:\\" termina em barra e fecha; "a\"b" continua). Na aspa com
+ * barra (\"), de dados dentro de um texto, uma das barras e da propria aspa e cada barra do texto vem escrita com
+ * duas.
+ * Devolve -1 se o texto segue aberto ate o fim, e -2 se nao da para dizer onde ele fecha: barras em numero que nao
+ * cabe nessa escrita (a aspa sem barra, no meio de dados escritos com barra, fecha o texto de fora), ou aspa simples
+ * depois de barra, que num shell fecha o texto e em codigo e parte dele.
+ */
+function closingQuote(text, from, quote) {
+  const mark = quote.slice(-1);
+  const own = quote.length - 1;
+  for (let at = text.indexOf(mark, from); at !== -1; at = text.indexOf(mark, at + 1)) {
+    // As barras logo antes desta aspa: a contagem para na aspa que abriu o texto, ou no comeco dele.
+    let slashes = 0;
+    while (text[at - slashes - 1] === '\\') slashes += 1;
+    if ((slashes + own) % quote.length !== 0) return -2;
+    if (((slashes - own) / quote.length) % 2 === 0) return at - own;
+    if (mark === "'") return -2;
+  }
+  return -1;
+}
+/**
+ * true quando o que vem depois da aspa que fecha tem forma de dados: comeca num separador, segue com separadores,
+ * textos entre aspas completos e numeros, e termina dentro de um texto entre aspas ainda aberto, que e onde esta o "@"
+ * (,"email":"ana). Texto solto depois da aspa e colagem de shell ("https://app":S3cret, "https://app:1234",S3cret).
+ */
+function dataAfterQuote(rest, quote) {
+  let at = 0;
+  let separated = false;
+  while (at < rest.length) {
+    if (URL_SEPARATOR.test(rest[at])) {
+      separated = true;
+      at += 1;
+    } else if (!separated) {
+      return false;
+    } else if (rest.startsWith(quote, at)) {
+      const end = closingQuote(rest, at + quote.length, quote);
+      if (end < 0) return end === -1;
+      separated = false;
+      at = end + quote.length;
+    } else {
+      URL_LITERAL.lastIndex = at;
+      const literal = URL_LITERAL.exec(rest);
+      if (!literal) return false;
+      separated = false;
+      at += literal[0].length;
+    }
+  }
+  return false;
+}
+/**
+ * O trecho lido ate o "@", sem o que passa da aspa que fecha o endereco no texto em volta: em
+ * {"url":"https://app:${SENHA}@host","email":"ana@empresa.dev"} o "@" do e-mail e de outro campo.
+ * As mesmas aspas, num comando de shell, colam pedacos de um endereco so ("https://app":S3cret@db vira
+ * https://app:S3cret@db), e nada no texto diz qual das duas leituras vale. O corte so acontece quando o texto tem
+ * forma de dados compactos dos dois lados do endereco; em qualquer outro caso o trecho vale inteiro:
+ *  - o endereco abre logo depois de uma aspa, sozinho ou depois de um nome ("https://...", "jdbc:postgresql://...",
+ *    "DATABASE_URL=postgres://..."), e antes dessa aspa vem um separador de dados (":", ",", "[" ou "{"). A aspa que
+ *    fecha um nome ("url":postgres://..., "DATABASE_URL"=postgres://...) vem depois do nome, e nao abre o endereco;
+ *  - o que fica dentro das aspas e um endereco completo: termina em host, com porta ou sem, antes de "?" ou "#";
+ *  - o que vem depois da aspa que fecha tem forma de dados (dataAfterQuote).
+ */
+function insideQuotes(text, scheme, read) {
+  if (!URL_QUOTE.test(read)) return read;
+  let start = scheme;
+  while (start > 0 && /[A-Za-z0-9+.:_=-]/.test(text[start - 1])) start -= 1;
+  const mark = text[start - 1] ?? '';
+  if (!URL_QUOTE.test(mark)) return read;
+  // Aspas escapadas (\"https://...\"), de dados dentro de um texto, se fecham com a mesma aspa escapada.
+  const quote = text[start - 2] === '\\' ? `\\${mark}` : mark;
+  if (!URL_BEFORE_VALUE.test(text[start - 1 - quote.length] ?? '')) return read;
+  const end = closingQuote(read, 0, quote);
+  if (end < 0 || !dataAfterQuote(read.slice(end + quote.length), quote)) return read;
+  const inside = read.slice(0, end);
+  const at = inside.lastIndexOf('@');
+  if (!URL_HOST.test(inside.slice(at + 1).split(/[?#]/, 1)[0])) return read;
+  return inside.slice(0, Math.max(0, at));
+}
 const URL_POINTER = /^(?:\$[A-Z_][A-Z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)$/;
 function urlPassword(userinfo) {
   // A senha comeca no primeiro ":" fora de ${...}: o de ${DB_USER:-app} faz parte do usuario.
@@ -430,7 +518,7 @@ function urlCredentialAfter(text, mark) {
     if (scheme < 0 || !/[A-Za-z]/.test(text[scheme])) continue;
     for (const userinfo of URL_USERINFOS) {
       userinfo.lastIndex = at + mark.length;
-      if (urlPasswordLiteral(urlPassword(userinfo.exec(text)?.[1] ?? ''))) return true;
+      if (urlPasswordLiteral(urlPassword(insideQuotes(text, scheme, userinfo.exec(text)?.[1] ?? '')))) return true;
     }
   }
   return false;
@@ -522,7 +610,7 @@ const SENSITIVE_DIRS = new Set(['.ssh', '.aws', '.gnupg', '.claude', '.codex', '
 const SENSITIVE_NAME =
   /^(\.env(\..*)?|.*\.(pem|key|p12|pfx|jks|keystore|kdbx|sqlite3?|db)|id_(rsa|dsa|ecdsa|ed25519).*|\.netrc|_netrc|\.git-credentials|\.npmrc|\.pypirc|\.pgpass|\.htpasswd|credentials(\.json)?|auth\.json|secrets\.(json|ya?ml)|service-account.*\.json)$/i;
 
-export class JevUnavailable extends Error {}
+class JevUnavailable extends Error {}
 
 /** Nomes das regras de segredo encontradas no texto; nunca o valor. */
 export function findSecrets(text) {
@@ -536,7 +624,7 @@ const mergeRules = (found) => {
   return [...new Set(SECRET_RULES.map(([name]) => name))].filter((name) => seen.has(name));
 };
 
-export const isSensitiveName = (name) => SENSITIVE_NAME.test(name);
+const isSensitiveName = (name) => SENSITIVE_NAME.test(name);
 
 export function jevPaths(state) {
   const dir = path.join(state, 'typesafe');
@@ -638,11 +726,6 @@ function validKey(key) {
   const value = String(key ?? '').trim();
   if (!KEY_PATTERN.test(value)) throw new Error('Chave invalida: cole a chave de API criada em console.typesafe.ai');
   return value;
-}
-
-export async function saveJevKey(state, key) {
-  const value = validKey(key);
-  await jevChange(state, (files) => writePrivateAtomic(files.key, `${value}\n`));
 }
 
 /** "ia typesafe configurar": grava a chave e ativa a frente de decisao como uma alteracao so. */
@@ -941,7 +1024,7 @@ async function requestJson(config, url, init, { fetchImpl, statusErrors, unreada
   }
 }
 
-export async function askJev(config, body, { fetchImpl = fetch } = {}) {
+async function askJev(config, body, { fetchImpl = fetch } = {}) {
   if (!config.key) throw new JevUnavailable('Chave do TypeSafe ausente; configure com: ia typesafe configurar');
   const base = resolveBaseURL(config.baseURL);
   return requestJson(
@@ -1100,5 +1183,3 @@ export function taskText({ mode, prompt, steps } = {}) {
     .filter((stage) => stage.text);
   return [String(prompt ?? ''), ...stages.map((stage) => `Instrucao da etapa ${stage.index + 1}: ${stage.text}`)].join('\n\n');
 }
-
-export const defaultState = (env = process.env) => env.TERMUX_AI_HUB_STATE || path.join(os.homedir(), '.local', 'share', 'termux-ai');

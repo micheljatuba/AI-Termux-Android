@@ -10,7 +10,7 @@ import { sanitizePolicy } from './models.mjs';
 import { HubError, Semaphore, agentEnv, clampInt, randomId, stripAnsi, truncateBytes, writeJsonAtomic } from './util.mjs';
 
 export const MODES = Object.freeze(['compare', 'pipeline', 'maestro']);
-export const ROLES = Object.freeze(['plan', 'implement', 'review', 'custom']);
+const ROLES = Object.freeze(['plan', 'implement', 'review', 'custom']);
 
 const LIMITS = Object.freeze({
   task: 32 * 1024,

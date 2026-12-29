@@ -11,8 +11,6 @@ from embeddinggemma_auth import DEFAULT_TOKEN_FILE, TokenGate, load_token
 from embeddinggemma_cli import (
     MODEL_ID,
     VALID_DIMS,
-    MAX_SEARCH_FILES,
-    MAX_SEARCH_CHUNKS,
     collect_search_chunks,
     get_model as load_shared_model,
     rank_search_chunks,

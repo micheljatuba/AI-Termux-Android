@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import net from 'node:net';
 import path from 'node:path';
 import test from 'node:test';
@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { Orchestrator } from '../../scripts/hub/orchestrator.mjs';
 import { createHub } from '../../scripts/hub/server.mjs';
 import { Sessions } from '../../scripts/hub/sessions.mjs';
-import { connectWs, createStubHome, freePort, hasCommand, request, waitUntil } from './helpers.mjs';
+import { connectWs, createStubHome, freePort, hasCommand, request, stopTmux, waitUntil } from './helpers.mjs';
 
 const HUB = fileURLToPath(new URL('../../scripts/hub/', import.meta.url));
 const TOKEN = '0123456789abcdef0123456789abcdef';
@@ -64,7 +64,7 @@ async function setup() {
     async cleanup() {
       await hub.close();
       ttyd.kill('SIGKILL');
-      spawnSync('tmux', ['-L', socket, 'kill-server'], { stdio: 'ignore' });
+      stopTmux(socket);
       await stub.cleanup();
     },
   };

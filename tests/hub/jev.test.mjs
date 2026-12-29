@@ -12,6 +12,7 @@ import { panelBuild, panelOutdated, run } from '../../scripts/hub/cli.mjs';
 import {
   buildRequest,
   checkJev,
+  configureJev,
   decide,
   describeGate,
   findSecrets,
@@ -20,7 +21,6 @@ import {
   loadJevConfig,
   localSecrets,
   saveJevConfig,
-  saveJevKey,
   scanProjectNames,
   taskText,
 } from '../../scripts/hub/jev.mjs';
@@ -90,10 +90,7 @@ async function workspace() {
   return { base, state, project, cleanup: () => rm(base, { recursive: true, force: true }) };
 }
 
-async function enable(state, key = KEY) {
-  await saveJevKey(state, key);
-  await saveJevConfig(state, { enabled: true });
-}
+const enable = (state, key = KEY) => configureJev(state, key);
 
 test('nomes de arquivos: sem pastas ocultas, node_modules, credenciais e com limite de profundidade', async () => {
   const ws = await workspace();
@@ -1472,6 +1469,158 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
   ]) {
     assert.deepEqual(findSecrets(text), [], text);
   }
+  // O endereco entre aspas termina na aspa que o fecha quando o texto tem forma de dados compactos (JSON) dos dois
+  // lados dele: o "@" de outro campo, logo depois, nao e dele.
+  for (const text of [
+    '{"url":"https://user:${DB_PASSWORD}@host","email":"alice@example.com"}',
+    '{"url":"https://host.exemplo.dev","email":"alice@example.com"}',
+    '{"url":"https://user:********@host","email":"alice@example.com"}',
+    '{"url":"https://app:${A}@${B}@host","email":"alice@example.com"}',
+    "{'url':'https://user:${DB_PASSWORD}@host','email':'alice@example.com'}",
+    '{"url":"jdbc:postgresql://user:${DB_PASSWORD}@host","email":"alice@example.com"}',
+    '["DATABASE_URL=postgres://app:${DB_PASSWORD}@db","ADMIN=ana@empresa.dev"]',
+    '{\\"url\\":\\"https://user:${DB_PASSWORD}@host\\",\\"email\\":\\"alice@example.com\\"}',
+    '{"url":"https:\\/\\/user:${DB_PASSWORD}@host","email":"alice@example.com"}',
+    // O endereco completo termina em host, com porta ou sem, em numero ou em referencia, com valor padrao ou sem.
+    '{"url":"https://localhost:8080","email":"alice@example.com"}',
+    '{"url":"https://${HOST}:${PORT}","email":"alice@example.com"}',
+    '{"url":"postgres://app:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}","email":"alice@example.com"}',
+    '{"url":"postgres://app:${DB_PASSWORD}@db.exemplo.dev:5432","email":"alice@example.com"}',
+    '{"url":"postgres://app:${DB_PASSWORD}@db:${DB_PORT:-5432}","email":"a@b"}',
+    '{"url":"postgres://app:${DB_PASSWORD}@${HOST:-localhost}","email":"a@b"}',
+    '{"url":"postgres://app:${DB_PASSWORD}@$DB_HOST:$DB_PORT","email":"a@b"}',
+    // Sem usuario nem senha, o host e a porta vao ate "?" ou "#".
+    '{"url":"https://host?x=1","email":"alice@example.com"}',
+    '{"url":"https://host#top","email":"alice@example.com"}',
+    '{"url":"https://host:8080?x=1#top","email":"alice@example.com"}',
+    // O que pode vir entre a aspa que fecha e o texto do "@": separadores, textos completos e numeros.
+    '{"https://app:${A}@host":"alice@example.com"}',
+    '["https://app:${A}@host"],["alice@example.com"]',
+    '{"a":{"url":"https://app:${A}@host"},"email":"alice@example.com"}',
+    '{"url":"https://app:${A}@host","porta":5432,"ativo":true,"nota":null,"taxa":-1.5e3,"email":"alice@example.com"}',
+    '{"url":"https://app:${A}@host","nota":"a\\"b","email":"alice@example.com"}',
+    '{"url":"https://user:\\"${DB_PASSWORD}\\"@host","email":"alice@example.com"}',
+    '{"url":"https://app:${A}@host","x":{"email":"alice@example.com"}}',
+    '["a","https://app:${A}@host","alice@example.com"]',
+    // Dados dentro de um texto: a aspa escapada com mais uma barra antes e parte do texto de dentro.
+    '{\\"url\\":\\"https://user:\\\\\\"${DB_PASSWORD}\\\\\\"@host\\",\\"email\\":\\"alice@example.com\\"}',
+    '{\\"url\\":\\"https://app:${A}@host\\",\\"nota\\":\\"a\\\\\\"b\\",\\"email\\":\\"alice@example.com\\"}',
+    // Barras antes da aspa contam aos pares: o texto que termina em barra fecha na aspa seguinte.
+    '{"url":"https://host","path":"C:\\\\","email":"alice@example.com"}',
+    '{"url":"https://host?p=C:\\\\","email":"alice@example.com"}',
+    '{"url":"https://host","nota":"a\\\\\\"b","email":"alice@example.com"}',
+    '[\'https://host:8080\',\'C:\\\\\',\'alice@example.com\']',
+    '{\\"url\\":\\"https://host\\",\\"path\\":\\"C:\\\\\\\\\\",\\"email\\":\\"alice@example.com\\"}',
+    '{\\"url\\":\\"https://host\\",\\"nota\\":\\"a\\nb\\",\\"email\\":\\"alice@example.com\\"}',
+    // Em forma de dados, o texto seguinte e outro campo, mesmo que pareca o resto de uma senha.
+    '{"url":"https://app:1234","senha":"S3cret@db"}',
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+  // A senha literal dentro das aspas continua contando, com um "@" ou com mais de um.
+  for (const text of [
+    '{"url":"https://user:S3cret@db","email":"alice@example.com"}',
+    '{"url":"https://user:${PREFIX}@S3cret@db","email":"alice@example.com"}',
+    '{"url":"https://user:${PREFIX}@CorrectHorseBattery1234@db.example/app","email":"alice@example.com"}',
+    '{"url":"https://ana@empresa.dev:S3cret@db","email":"alice@example.com"}',
+    '{"url":"https://host.exemplo.dev","reserva":"postgres://app:S3cret@db"}',
+    '{"url":"https://user:${DB_PASSWORD}@host","reserva":"https://user:S3cret@host2"}',
+    '{\\"url\\":\\"https://user:S3cret@db\\",\\"email\\":\\"alice@example.com\\"}',
+    // A senha pode ter aspas: a aspa com barra dentro das aspas, outra aspa que nao a que abriu o endereco, e
+    // qualquer aspa quando o endereco nao esta entre aspas.
+    '"postgres://app:Se\\"nha2024@db"',
+    '{"url":"postgres://app:Se\\"nha2024@db","email":"alice@example.com"}',
+    '"postgres://ana@empresa.dev:Se\'nha2024@db"',
+    "'postgres://app:${A}@Se\"nha@db'",
+    "{'url':'postgres://app:${A}@Senha\"@db'}",
+    'postgres://app:Se"nha2024@db',
+    "senha do banco: postgres://app:Se'nha2024@db",
+    // No shell as aspas colam pedacos de um endereco so. Depois da aspa que fecha vem texto solto, nao um separador
+    // seguido de outro texto entre aspas: nada e cortado.
+    'curl "https://app":S3cret@db',
+    'curl "https://app:1234",S3cret@db',
+    "curl 'https://user:${PORT',S3cret@db",
+    'curl "https://user:"\'S3cret\'"@host"',
+    'psql "postgres://app:Se"nha2024@db',
+    'psql "postgres://app:"S3cret@db',
+    '{"url":"https://app":S3cret@db}',
+    '{"url":"https://app:1234",S3cret@db}',
+    '{"url":"https://app:${A}@host"S3cret@db"}',
+    '{"url":"https://app:${A}@host"@db"}',
+    // Textos colados sem separador entre eles, ou colados a um numero ou a uma palavra.
+    '{"url":"https://app:1234""S3cret@db"}',
+    '{"url":"https://app:1234","a""S3cret@db"}',
+    '{"url":"https://app:1234",5"S3cret@db"}',
+    '{"url":"https://app:1234",x"S3cret@db"}',
+    '{"url":"https://app:1234",\'S3cret@db\'}',
+    // O "@" tem de estar dentro de um texto entre aspas: depois de um texto que se fechou nao esta.
+    '{"url":"https://app:1234","S3cret"@db}',
+    '{"url":"https://app:1234"}@db',
+    // A aspa que abre o endereco vem depois de um separador de dados. Depois de espaco, de "=" ou no comeco do texto
+    // pode ser um comando, e a mesma forma e lida inteira.
+    'curl "https://app:1234","S3cret@db"',
+    'URL="https://app:1234","S3cret@db"',
+    '"https://app:1234","S3cret@db"',
+    '{"url": "https://app:1234","senha":"S3cret@db"}',
+    // A aspa que fecha um nome nao abre o endereco: nem a do campo ("url":...), nem a da variavel ("NOME"=...).
+    '{"url":postgres://app:${A}@host","senha":"S3cret@db"}',
+    'export "DATABASE_URL"=postgres://app:${A}@host",S3cret@db"',
+    '{"x":"DATABASE_URL"=postgres://app:${A}@host","senha":"S3cret@db"}',
+    // Sem aspa antes do endereco, o caractere que vem antes dele nao fecha nada. So aspas abrem e fecham.
+    '[a,postgres://app:${A}@db1,"S3cret@db2"]',
+    '{"url":|postgres://app:${A}@host|,|"S3cret@db|}',
+    // Chamada de funcao nao e dado: o parentese antes da aspa nao vale como separador.
+    'abrir("https://app:1234","S3cret@db")',
+    // Dentro das aspas nao ha um endereco completo: falta o host, a porta esta vazia ou nao e porta, a referencia
+    // esta pela metade.
+    '{"url":"https://app:${A}@","senha":"S3cret@db"}',
+    '{"url":"https://host:","senha":"S3cret@db"}',
+    '{"url":"https://app:Se","x":"nha@db"}',
+    '{"url":"https://user:${PORT","senha":"S3cret@db"}',
+    '{"url":"https://user:$PORT}","senha":"S3cret@db"}',
+    '{"url":"https://user:${PORT:-}}","senha":"S3cret@db"}',
+    '{"url":"https://${A}${","senha":"x:S3cret@db"}',
+    // Aspas escapadas se fecham com aspa escapada: a aspa sem barra no meio delas nao fecha nada.
+    '{\\"url\\":\\"https://app:1234","senha\\":\\"S3cret@db\\"}',
+    '{\\"url\\":\\"https://app:1234\\\\\\",\\"senha\\":\\"S3cret@db\\"}',
+    // Barras aos pares antes da aspa: o texto fechou ali, e o que vem colado depois e texto solto.
+    '{"u":"https://app:1234","x\\\\"S3cret@db',
+    '{"u":"https://app:1234","x\\\\\\\\"S3cret@db',
+    '[\'https://app:1234\',\'x\\\\\'S3cret@db',
+    '{\\"u\\":\\"https://app:1234\\",\\"x\\\\\\\\\\"S3cret@db',
+    // Aspa simples depois de uma barra: num shell fecha o texto, em codigo e parte dele. Sem como saber, nada e
+    // cortado.
+    '[\'https://app:1234\',\'x\\\'S3cret@db',
+    '[\'https://app:1234\',\'x\\\\\\\'S3cret@db',
+    // Dados escritos com barra: barras em numero que nao cabe nessa escrita, e a aspa sem barra, que fecha o texto
+    // de fora. O que vem depois ja nao e dado.
+    '{\\"u\\":\\"https://app:1234\\",\\"x\\\\"S3cret@db',
+    '{\\"u\\":\\"https://app:1234\\",\\"x"S3cret@db',
+    '{\\"u\\":\\"https://app:1234\\",\\"a"b\\",\\"x\\":\\"S3cret@db\\"}',
+    '{\\"u\\":\\"https://app:12"34\\",\\"x\\":\\"S3cret@db\\"}',
+    // O endereco que termina em barra nao e um endereco completo.
+    '{"u":"https://app:1234\\\\","x":"S3cret@db"}',
+  ]) {
+    assert.deepEqual(findSecrets(text), ['credencial em URL'], text);
+  }
+  // Limites conhecidos, que seguem barrados: fora da forma de dados compactos nao ha como saber onde o endereco
+  // termina, e a leitura inteira encontra o "@" do campo seguinte.
+  for (const text of [
+    'url=https://app:${SENHA}@host,email=ana@empresa.dev',
+    '{"nota":"veja https://app:${SENHA}@host","email":"ana@empresa.dev"}',
+    '{"url": "https://app:${SENHA}@host","email":"ana@empresa.dev"}',
+    '"https://app:${SENHA}@host","email":"ana@empresa.dev"',
+    'abrir("https://app:${SENHA}@host");avisar("ana@empresa.dev")',
+    'a="https://app:${SENHA}@host";b="ana@empresa.dev"',
+    '<a href="https://app:${SENHA}@host">ana@empresa.dev</a>',
+    'url=`https://app:${SENHA}@host`,email=`ana@empresa.dev`',
+    '[`https://app:${SENHA}@host`,`ana@empresa.dev`]',
+    // Aspa simples com barra antes (apostrofo em codigo): nao da para dizer onde o texto fecha.
+    '[\'https://host:8080\',\'it\\\'s\',\'alice@example.com\']',
+    '{"url":"http://[::1]:8080","email":"ana@empresa.dev"}',
+  ]) {
+    assert.deepEqual(findSecrets(text), ['credencial em URL'], text);
+  }
 
   // O nome: a palavra-chave vale ate o fim do nome, com prefixo e sufixo, e "api-key" aceita o hifen.
   const value = 'ExampleCredential0123456789';
@@ -1611,6 +1760,23 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     ['url: arrobas e referencias em serie', `a://b:${'${C}@'.repeat(size / 5)}c`, []],
     ['url: enderecos em serie com duas arrobas', 'a://b:${C}@${D}@e '.repeat(size / 18), []],
     ['url: marcas em serie com arroba no fim', `${'a://'.repeat(size / 4)}b:\${C}@d`, []],
+    ['url: aspas em serie colando pedacos', `"a://b:${'"x'.repeat(size / 2)}@c`, ['credencial em URL']],
+    ['url: textos completos em serie depois da aspa que fecha', `{"u":"a://b"${',"c"'.repeat(size / 4)},"x@d"}`, []],
+    ['url: textos em serie e texto solto no fim', `{"u":"a://b:1"${',"c"'.repeat(size / 4)},x@d}`, ['credencial em URL']],
+    ['url: separadores em serie depois da aspa que fecha', `{"u":"a://b:1"${','.repeat(size)}x@d}`, ['credencial em URL']],
+    ['url: numeros em serie depois da aspa que fecha', `{"u":"a://b"${',1'.repeat(size / 2)},"x@d"}`, []],
+    ['url: aspas com barra em serie no texto seguinte', `{"u":"a://b","${'\\"'.repeat(size / 2)}x@d"}`, []],
+    ['url: barras em serie antes da aspa que fecha o texto seguinte', `{"u":"a://b","${'\\\\'.repeat(size / 2)}","x@d"}`, []],
+    ['url: barras em serie e aspa escapada no texto seguinte', `{"u":"a://b","${'\\\\'.repeat(size / 2)}\\"x@d"}`, []],
+    ['url: textos terminados em barra em serie', `{"u":"a://b"${',"c\\\\"'.repeat(size / 6)},"x@d"}`, []],
+    ['url: aspas com barras em serie em dados escritos com barra', `{\\"u\\":\\"a://b\\",\\"${'\\\\\\"'.repeat(size / 3)}x@d\\"}`, []],
+    ['url: aspas simples com barra em serie', `['a://b:1','${"\\'".repeat(size / 2)}x@d']`, ['credencial em URL']],
+    ['url: referencias em serie no host', `{"u":"a://${'$aa'.repeat(size / 3)}!","x@d"}`, []],
+    ['url: referencias com chaves em serie no host', `{"u":"a://${'${a:-b}'.repeat(size / 7)}!","x@d"}`, []],
+    ['url: aspas com barra em serie na senha', `"a://b:${'\\"'.repeat(size / 2)}x@c"`, ['credencial em URL']],
+    ['url: enderecos entre aspas em serie com e-mail', `[${'"a://b:${C}@d","e@f",'.repeat(size / 21)}]`, []],
+    ['url: esquema composto longo entre aspas', `["${'a:'.repeat(size / 2)}//b:\${C}@d","e@f"]`, []],
+    ['url: nomes em serie antes de cada endereco', '["a=b://c:${D}@e","f@g"] '.repeat(size / 25), []],
     ['url: dois-pontos em serie', `a://${':'.repeat(size)}@c`, []],
     ['url: mascara longa', `a://b:${'*'.repeat(size)}@c`, []],
     ['outra escrita: letras sem aspas', `password=${'é'.repeat(size)}`, []],
@@ -2080,7 +2246,7 @@ test('gateTask: indisponivel em erro, chave recusada, tempo esgotado, redirecion
     assert.match(result.reason, /ia typesafe configurar/);
     assert.equal(api.requests.length, 0);
 
-    await saveJevKey(ws.state, KEY);
+    await configureJev(ws.state, KEY);
     for (const [answer, reason] of [
       [{ status: 500 }, /erro 500/],
       [{ status: 401 }, /recusada/],
@@ -2244,9 +2410,9 @@ test('gateTask: tarefa maior que o limite do Jev nao e avaliada pela metade', as
 test('chave: arquivo privado, formato validado e variavel de ambiente com prioridade', async () => {
   const ws = await workspace();
   try {
-    await assert.rejects(saveJevKey(ws.state, 'curta'), /Chave invalida/);
-    await assert.rejects(saveJevKey(ws.state, 'tem espaco no meio 123456'), /Chave invalida/);
-    await saveJevKey(ws.state, KEY);
+    await assert.rejects(configureJev(ws.state, 'curta'), /Chave invalida/);
+    await assert.rejects(configureJev(ws.state, 'tem espaco no meio 123456'), /Chave invalida/);
+    await configureJev(ws.state, KEY);
     assert.equal((await stat(path.join(ws.state, 'typesafe', 'key'))).mode & 0o777, 0o600);
     assert.equal((await stat(path.join(ws.state, 'typesafe'))).mode & 0o777, 0o700);
     assert.equal((await loadJevConfig({ state: ws.state, env: {} })).keySource, 'arquivo');
