@@ -147,6 +147,12 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   aspas (`API_KEY=...`) e cabecalhos `Bearer`, inclusive valores com pontuacao
   (`!`, `@`, `#`, `$`, `&`) e com escapes (`\"`, `\!`). Referencias como
   `${VAR}`, `<sua-chave>` e valores mascarados (`********`) nao contam;
+- o nome do campo e ligado ao valor por `:` ou `=`, pelos operadores de
+  atribuicao compostos (`:=`, `::=`, `?=`, `||=`, `??=`), pelo nome usado como
+  indice (`config['password'] = ...`), por uma anotacao de tipo
+  (`password: str = ...`, `API_KEY: &str = ...`), pela seta de PHP e Ruby
+  diante de um valor entre aspas (`'password' => '...'`) e por um elemento XML
+  (`<password>...</password>`, `<string name="api_key">...</string>`);
 - um valor sem aspas que so comeca com `$` ou `%` (`token: $Senha!1234...`,
   um hash `$2b$12$...`) conta como credencial. So fica de fora a referencia
   simples a variavel: `$NOME`, `$NOME/caminho`, `$objeto.campo` e `%NOME%`;
@@ -163,7 +169,10 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   garantia: valor com menos de 20 caracteres, senha com espacos, nome de
   campo fora da lista (`password`, `passwd`, `senha`, `secret`, `token`,
   `api_key`), senha passada como opcao de comando separada por espaco
-  (`--password valor`, `curl -u usuario:senha`), chave posta direto no
+  (`--password valor`, `curl -u usuario:senha`), valor passado como argumento
+  separado do nome (`define('DB_PASSWORD', '...')`), comparacao com um valor
+  literal (`password == "..."`, que em codigo real compara constantes e por
+  isso nao e barrada), chave posta direto no
   cabecalho `Authorization`, sem esquema e sem um formato conhecido, e senha
   sem aspas com a forma exata de uma referencia (`$` seguido so de letras,
   digitos e sublinhado) passam. Nao cole credenciais na tarefa;

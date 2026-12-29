@@ -218,6 +218,72 @@ test('segredos com pontuacao e escapes sao detectados, sem barrar codigo, refere
   }
 });
 
+test('atribuicao: operadores compostos, nome como indice, anotacao de tipo, seta e elemento XML', () => {
+  for (const text of [
+    // Operadores de atribuicao de Go, Makefile, Ruby e JavaScript.
+    'password := "CorrectHorseBattery!1234"',
+    'API_KEY ?= CorrectHorseBattery1234abc',
+    'API_KEY ::= CorrectHorseBattery1234abc',
+    'token ||= "CorrectHorseBattery!1234"',
+    "token ??= 'CorrectHorseBattery!1234'",
+    // A seta de PHP, Ruby e Perl, diante de um valor entre aspas.
+    "'password' => 'CorrectHorseBattery!1234'",
+    '"api_key" => "CorrectHorseBattery!1234",',
+    ':password=>"CorrectHorseBattery!1234"',
+    // O nome usado como indice.
+    'os.environ["API_KEY"] = "CorrectHorseBattery!1234"',
+    "config['password'] = 'CorrectHorseBattery!1234'",
+    "$_ENV['DB_PASSWORD'] = 'CorrectHorseBattery!1234';",
+    'headers["X-Api-Key"] = "CorrectHorseBattery1234abc"',
+    '{[password]: "CorrectHorseBattery!1234"}',
+    // Anotacao de tipo entre o nome e o valor.
+    'password: str = "CorrectHorseBattery!1234"',
+    "const apiKey: string | undefined = 'CorrectHorseBattery!1234';",
+    'token: Optional[str] = "CorrectHorseBattery!1234"',
+    'val senha: String? = "CorrectHorseBattery!1234"',
+    'const API_KEY: &str = "CorrectHorseBattery!1234";',
+    `static SECRET: &'static str = "CorrectHorseBattery!1234";`,
+    'password?: string = "CorrectHorseBattery!1234"',
+    'DB_PASSWORD: str = CorrectHorseBattery1234abc',
+    // Elemento XML, com o nome na tag ou num atributo.
+    '<password>CorrectHorseBattery1234</password>',
+    '<string name="api_key">CorrectHorseBattery1234</string>',
+    "<entry key='token'>CorrectHorseBattery1234</entry>",
+  ]) {
+    assert.deepEqual(findSecrets(`rode com ${text} e me diga o erro`), ['atribuicao de segredo'], text);
+  }
+  // O mesmo codigo sem uma credencial no lugar do valor nao pode ser barrado.
+  for (const text of [
+    // A seta sem aspas abre uma funcao em JavaScript.
+    'const check = token => verifyTokenV2WithJwksEndpoint(token)',
+    'items.map(token => token.value_v2_with_long_name_x)',
+    `"password" => $faker->password(20, 32),`,
+    `'token' => env('API_TOKEN_FOR_SERVICE_V2'),`,
+    // Comparacoes ficam de fora: em codigo real comparam um tipo com uma constante.
+    "if obs_local_part.token_type == 'invalid-obs-local-part':",
+    'if (tokenKind === "TemplateLiteralStartWithExpr1") {',
+    "tokens += 'long-string-constant-here-1'",
+    // Atribuicoes cujo valor e uma chamada, uma referencia ou um numero.
+    'secret := os.Getenv("APP_SECRET_KEY_V2")',
+    'api_key ||= ENV.fetch("OPENAI_API_KEY_V2")',
+    'TOKEN_FILE ?= $(HOME)/.config/app/token_v2.json',
+    'token: str = os.environ["GITHUB_TOKEN_FOR_RELEASES_V2"]',
+    'password: str = Field(min_length=20, max_length=128)',
+    'password: str = "${DB_PASSWORD_FOR_PRODUCTION}"',
+    'max_tokens: int = 4096',
+    'const tokens: string[] = text.split(/\\s+/).filter(Boolean).slice(0, 4096)',
+    'token: https://exemplo.dev/callback?state=abc123def456ghi789',
+    // XML e HTML: referencia, valor curto, texto que nao termina na tag e o ">" de comparacao ou de tipo generico.
+    '<password>${env.DB_PASSWORD_V2_PRODUCTION}</password>',
+    '<token>curto123</token>',
+    '<a href="#api-key">veja_a_secao_api_key_v2_do_guia e leia</a>',
+    'List<Token>tokensFromRequestV2HeaderValues = new ArrayList<>();',
+    'if (a.token>b.minimum_token_count_v2_value) x = 1',
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+});
+
 test('Bearer: num cabecalho Authorization a credencial vale mesmo so com letras', () => {
   const letters = 'abcdefghijklmnopqrstuvwxyzABCD';
   for (const text of [
@@ -385,6 +451,17 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     'cabecalho bearer em serie': 'Authorization: Bearer '.repeat(size / 22),
     'cabecalho bearer com marcador longo': `Authorization: Bearer ${'A_'.repeat(size / 2)}A`,
     'token em serie': 'token '.repeat(size / 6),
+    'operador composto em serie': 'token := '.repeat(size / 9),
+    'seta em serie': 'token => '.repeat(size / 9),
+    'indice em serie': 'token]='.repeat(size / 7),
+    'tipo em serie': 'token: a | '.repeat(size / 11),
+    'tipo com espacos sem fim': `token: a${' '.repeat(size)}b`,
+    'tipo longo sem igual': `token: ${'a.'.repeat(size / 2)}`,
+    'nomes pontuados depois do tipo': `token: ${'token.'.repeat(size / 6)}`,
+    'tipo com colchete sem fim': `token: a[${'b'.repeat(size)}`,
+    'dois-pontos e espacos': `token:${' '.repeat(size)}x`,
+    'tag em serie': '<token>'.repeat(size / 7),
+    'tag com valor sem fechamento': `<token>${'a1'.repeat(size / 2)}`,
     'cabecalho token em serie': 'Authorization: Token '.repeat(size / 21),
     'cabecalho basic com marcador longo': `Authorization: Basic ${'A_'.repeat(size / 2)}A`,
     'cabecalho token sem digito': `Authorization: Token ${'a'.repeat(size)}`,
@@ -407,6 +484,8 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
   assert.deepEqual(findSecrets(`token=$A${'.1'.repeat(size / 2)}!`), ['atribuicao de segredo']);
   assert.deepEqual(findSecrets(`Authorization: Bearer ${'A_'.repeat(size / 2)}a`), ['cabecalho Bearer']);
   assert.deepEqual(findSecrets(`Authorization: Basic ${'A_'.repeat(size / 2)}a`), ['cabecalho Authorization']);
+  assert.deepEqual(findSecrets(`<token>${'a1'.repeat(size / 2)}</token>`), ['atribuicao de segredo']);
+  assert.deepEqual(findSecrets(`${'token: a | '.repeat(size / 11)} token: str = "CorrectHorseBattery!1234"`), ['atribuicao de segredo']);
 });
 
 test('a requisicao leva tarefa, nomes de arquivos e perguntas tipadas, nunca o conteudo dos arquivos', () => {

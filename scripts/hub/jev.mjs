@@ -29,10 +29,24 @@ const AGENT_NOTES = Object.freeze({
 // atalho; "tarefa longa demais" tem). Por isso cada uma percorre o texto uma vez so: nada de padrao que recomeca a
 // busca a cada caractere de uma sequencia longa.
 
-// Nome com cara de segredo seguido de ":" ou "=". Aceita a chave entre aspas, como em JSON ({"api_key": ...}),
-// inclusive com as aspas escapadas (JSON dentro de uma string: {\"api_key\": ...}).
+// Nome com cara de segredo seguido do que o liga ao valor. Aceita a chave entre aspas, como em JSON
+// ({"api_key": ...}), inclusive com as aspas escapadas (JSON dentro de uma string: {\"api_key\": ...}).
 const NAME_RUN = /[A-Za-z0-9_-]+/g;
-const NAME_END = /(?:\\?["'])?\s*[:=]\s*/y;
+// As ligacoes entre o nome e o valor. Cada padrao comeca logo depois do nome:
+//  - ":" e "=", os operadores de atribuicao compostos (:=, ::=, ?=, ||=, ??=) e o nome usado como indice
+//    (config['password'] = ...);
+//  - a anotacao de tipo entre o nome e o "=" (password: str = ..., API_KEY: &str = ..., senha: String? = ...);
+//  - a seta (=>) de PHP, Ruby e Perl, so diante de um valor entre aspas: sem aspas ela abre uma funcao em JavaScript.
+// Comparacoes (==, !=) ficam de fora de proposito: em codigo real marcam mais constantes (token_type == '...') do que
+// credenciais, e este resultado nao tem atalho.
+const NAME_LINKS = [
+  /(?:\\?["'])?\]?\s*(?:\?\?=|\|\|=|::=|:=|\?=|[:=])\s*/y,
+  /\??\s*:\s*(?:&(?:'[A-Za-z_]+\s+)?)?[A-Za-z_][A-Za-z0-9_.]*(?:\[[^\]\n=]{0,40}\]|<[^>\n=]{0,40}>)?\??(?:\s*\|\s*[A-Za-z_][A-Za-z0-9_.]*){0,3}\s*=\s*/y,
+  /(?:\\?["'])?\s*=>\s*(?=\\?["'])/y,
+];
+// Elemento XML: <password>valor</password> e <string name="api_key">valor</string>. So conta com a tag de fechamento
+// logo depois do valor.
+const XML_OPEN = /(?:\\?["'])?>/y;
 const SECRET_WORD = /api_?key|secret|token|passw(?:or)?d|senha/i;
 const SECRET_MIN = 20;
 // Valor entre aspas: qualquer caractere que nao seja espaco, com escapes. Um valor com espaco e tratado como frase.
@@ -52,21 +66,26 @@ const BARE_POINTER = /^(?:\$[A-Za-z_][A-Za-z0-9_]*(?:[/.][A-Za-z0-9_./-]*)?|%[A-
 // Entre aspas, mas so aponta para o valor: ${VAR}, $VAR, {{ var }}, <exemplo>, [oculto], %VAR% ou um endereco.
 const POINTER = /^(?:\$\{.*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{.*\}\}|<.*>|\[.*\]|%[A-Za-z_][A-Za-z0-9_]*%|[a-z][a-z0-9+.-]*:\/\/.*)$/i;
 
-/** Posicoes onde comeca o valor atribuido a um nome como password, token ou api_key. */
+/** Posicoes onde comeca o valor ligado a um nome como password, token ou api_key ("xml": o valor de um elemento). */
 function* secretAssignments(text) {
   for (const match of text.matchAll(NAME_RUN)) {
-    NAME_END.lastIndex = match.index + match[0].length;
-    if (!NAME_END.test(text)) continue;
     // A palavra-chave vale ate o fim do nome, sem hifen depois dela (db_password, max_tokens); "api-key" e a excecao.
     const cut = match[0].lastIndexOf('-');
     const tail = match[0].slice(cut + 1);
-    if (SECRET_WORD.test(tail) || (/^key/i.test(tail) && /api$/i.test(match[0].slice(0, Math.max(cut, 0))))) yield NAME_END.lastIndex;
+    if (!SECRET_WORD.test(tail) && !(/^key/i.test(tail) && /api$/i.test(match[0].slice(0, Math.max(cut, 0))))) continue;
+    const end = match.index + match[0].length;
+    for (const link of NAME_LINKS) {
+      link.lastIndex = end;
+      if (link.test(text)) yield { start: link.lastIndex, xml: false };
+    }
+    XML_OPEN.lastIndex = end;
+    if (XML_OPEN.test(text)) yield { start: XML_OPEN.lastIndex, xml: true };
   }
 }
 
-/** true quando o texto atribui um valor com cara de credencial a um nome como password, token ou api_key. */
+/** true quando o texto liga um valor com cara de credencial a um nome como password, token ou api_key. */
 function assignedSecret(text) {
-  for (const start of secretAssignments(text)) {
+  for (const { start, xml } of secretAssignments(text)) {
     if (/^\\?["']/.test(text.slice(start, start + 2))) {
       for (const rule of QUOTED_VALUES) {
         rule.lastIndex = start;
@@ -79,6 +98,7 @@ function assignedSecret(text) {
     // Crase (texto de chat: api_key: `valor`) so marca o trecho; o valor dentro dela segue a regra sem aspas.
     BARE_VALUE.lastIndex = text[start] === '`' ? start + 1 : start;
     const value = BARE_VALUE.exec(text)?.[0] ?? '';
+    if (xml && !text.startsWith('</', start + value.length)) continue;
     // Sem aspas, codigo e credencial se parecem: exige letra e digito e descarta referencias ($VAR, %VAR%), para
     // nao barrar "token = request.headers.authorization".
     if (value.length >= SECRET_MIN && /[A-Za-z]/.test(value) && /[0-9]/.test(value) && !BARE_POINTER.test(value)) return true;
