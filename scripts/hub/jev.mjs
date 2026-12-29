@@ -24,6 +24,92 @@ const AGENT_NOTES = Object.freeze({
   hermes: 'Hermes Agent: generalist agent with tools and long-term memory.',
 });
 
+// As regras de segredo rodam sobre o texto inteiro da tarefa, antes de qualquer limite de tamanho (segredo nao tem
+// atalho; "tarefa longa demais" tem). Por isso cada uma percorre o texto uma vez so: nada de padrao que recomeca a
+// busca a cada caractere de uma sequencia longa.
+
+// Nome com cara de segredo seguido de ":" ou "=". Aceita a chave entre aspas, como em JSON ({"api_key": ...}),
+// inclusive com as aspas escapadas (JSON dentro de uma string: {\"api_key\": ...}).
+const NAME_RUN = /[A-Za-z0-9_-]+/g;
+const NAME_END = /(?:\\?["'])?\s*[:=]\s*/y;
+const SECRET_WORD = /api_?key|secret|token|passw(?:or)?d|senha/i;
+const SECRET_MIN = 20;
+// Valor entre aspas: qualquer caractere que nao seja espaco, com escapes. Um valor com espaco e tratado como frase.
+const QUOTED_VALUES = [
+  /"((?:\\.|[^\s"\\])*)"/y,
+  /'((?:\\.|[^\s'\\])*)'/y,
+  /\\"((?:(?!\\")\S)*)\\"/y,
+  /\\'((?:(?!\\')\S)*)\\'/y,
+];
+// Valor sem aspas: letras, digitos e a pontuacao de senhas e tokens, com escapes de shell (\!). Ficam de fora os
+// caracteres de sintaxe de codigo (parenteses, colchetes, chaves, virgula, dois-pontos, igual), que encerram o valor,
+// e o "&" que abre outro parametro (max_tokens=4096&temperature=0.2 sao dois valores, nao um).
+const BARE_VALUE = /(?:\\[^A-Za-z0-9\s]|[A-Za-z0-9/+_.!@#$%^*?-]|&(?![A-Za-z_][A-Za-z0-9_.-]*=))+/y;
+// Entre aspas, mas so aponta para o valor: ${VAR}, $VAR, {{ var }}, <exemplo>, [oculto], %VAR% ou um endereco.
+const POINTER = /^(?:\$\{.*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{.*\}\}|<.*>|\[.*\]|%[A-Za-z_][A-Za-z0-9_]*%|[a-z][a-z0-9+.-]*:\/\/.*)$/i;
+
+/** Posicoes onde comeca o valor atribuido a um nome como password, token ou api_key. */
+function* secretAssignments(text) {
+  for (const match of text.matchAll(NAME_RUN)) {
+    NAME_END.lastIndex = match.index + match[0].length;
+    if (!NAME_END.test(text)) continue;
+    // A palavra-chave vale ate o fim do nome, sem hifen depois dela (db_password, max_tokens); "api-key" e a excecao.
+    const cut = match[0].lastIndexOf('-');
+    const tail = match[0].slice(cut + 1);
+    if (SECRET_WORD.test(tail) || (/^key/i.test(tail) && /api$/i.test(match[0].slice(0, Math.max(cut, 0))))) yield NAME_END.lastIndex;
+  }
+}
+
+/** true quando o texto atribui um valor com cara de credencial a um nome como password, token ou api_key. */
+function assignedSecret(text) {
+  for (const start of secretAssignments(text)) {
+    if (/^\\?["']/.test(text.slice(start, start + 2))) {
+      for (const rule of QUOTED_VALUES) {
+        rule.lastIndex = start;
+        const value = rule.exec(text)?.[1];
+        // Sem letra nem digito e um valor mascarado (********), nao a credencial.
+        if (value && value.length >= SECRET_MIN && /[A-Za-z0-9]/.test(value) && !POINTER.test(value)) return true;
+      }
+      continue;
+    }
+    // Crase (texto de chat: api_key: `valor`) so marca o trecho; o valor dentro dela segue a regra sem aspas.
+    BARE_VALUE.lastIndex = text[start] === '`' ? start + 1 : start;
+    const value = BARE_VALUE.exec(text)?.[0] ?? '';
+    // Sem aspas, codigo e credencial se parecem: exige letra e digito e descarta referencias ($VAR, %VAR%), para
+    // nao barrar "token = request.headers.authorization".
+    if (value.length >= SECRET_MIN && /[A-Za-z]/.test(value) && /[0-9]/.test(value) && !/^[$%]/.test(value)) return true;
+  }
+  return false;
+}
+
+// esquema://usuario:senha@ : parte de cada "://" em vez de testar um esquema a cada caractere.
+const URL_USERINFO = /[^/\s:@]+:[^/\s@]+@/y;
+function urlCredential(text) {
+  for (let at = text.indexOf('://'); at !== -1; at = text.indexOf('://', at + 3)) {
+    // O esquema e [a-z][a-z0-9+.-]*: andando para tras, a primeira letra minuscula encontrada o confirma.
+    let scheme = at - 1;
+    while (scheme >= 0 && /[0-9+.-]/.test(text[scheme])) scheme -= 1;
+    if (scheme < 0 || !/[a-z]/.test(text[scheme])) continue;
+    URL_USERINFO.lastIndex = at + 3;
+    if (URL_USERINFO.test(text)) return true;
+  }
+  return false;
+}
+
+// JWT: eyJ<10+>.eyJ<10+>.<10+>. Parte de cada ".eyJ" e confere o trecho antes e depois dele.
+const JWT_TAIL = /[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/y;
+function jwt(text) {
+  for (let dot = text.indexOf('.eyJ'); dot !== -1; dot = text.indexOf('.eyJ', dot + 4)) {
+    let from = dot;
+    while (from > 0 && /[A-Za-z0-9_-]/.test(text[from - 1])) from -= 1;
+    const head = text.slice(from, dot).indexOf('eyJ');
+    if (head === -1 || dot - from - head - 3 < 10) continue;
+    JWT_TAIL.lastIndex = dot + 4;
+    if (JWT_TAIL.test(text)) return true;
+  }
+  return false;
+}
+
 const SECRET_RULES = Object.freeze([
   ['chave privada', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ['token GitHub', /gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}/],
@@ -32,15 +118,9 @@ const SECRET_RULES = Object.freeze([
   ['chave Google', /AIza[0-9A-Za-z_-]{35}/],
   ['token Slack', /xox[abprs]-[A-Za-z0-9-]{10,}/],
   ['token npm/GitLab', /npm_[A-Za-z0-9]{36}|glpat-[A-Za-z0-9_-]{20,}/],
-  ['JWT', /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/],
-  ['credencial em URL', /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/],
-  // Aceita a chave entre aspas, como em JSON: {"api_key":"..."}.
-  ['atribuicao de segredo', /(api[_-]?key|secret|token|passw(or)?d|senha)[A-Za-z0-9_]*["']?\s*[:=]\s*["'][A-Za-z0-9/+_=.-]{20,}["']/i],
-  // Valor sem aspas, como em API_KEY=...: exige letra e digito para nao barrar codigo comum (token = request.headers.authorization).
-  [
-    'atribuicao de segredo',
-    /(api[_-]?key|secret|token|passw(or)?d|senha)[A-Za-z0-9_]*["']?\s*[:=]\s*(?=[A-Za-z0-9/+_.-]*[0-9])(?=[A-Za-z0-9/+_.-]*[A-Za-z])[A-Za-z0-9/+_.-]{20,}/i,
-  ],
+  ['JWT', jwt],
+  ['credencial em URL', urlCredential],
+  ['atribuicao de segredo', assignedSecret],
   ['cabecalho Bearer', /\bBearer\s+(?=[A-Za-z0-9/+_.~-]*[0-9])(?=[A-Za-z0-9/+_.~-]*[A-Za-z])[A-Za-z0-9/+_.~-]{20,}/i],
 ]);
 
@@ -52,7 +132,8 @@ export class JevUnavailable extends Error {}
 
 /** Nomes das regras de segredo encontradas no texto; nunca o valor. */
 export function findSecrets(text) {
-  return [...new Set(SECRET_RULES.filter(([, rule]) => rule.test(text)).map(([name]) => name))];
+  const found = SECRET_RULES.filter(([, rule]) => (typeof rule === 'function' ? rule(text) : rule.test(text)));
+  return [...new Set(found.map(([name]) => name))];
 }
 
 export const isSensitiveName = (name) => SENSITIVE_NAME.test(name);

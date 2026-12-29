@@ -129,8 +129,15 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   nunca liberam uma tarefa com credencial. So o Jev desligado de proposito
   (`ia typesafe desativar`) roda sem essa verificacao;
 - a deteccao de segredos cobre tambem chaves JSON entre aspas, valores sem
-  aspas (`API_KEY=...`) e cabecalhos `Bearer`; continua sendo uma lista de
-  formatos conhecidos, nao uma garantia;
+  aspas (`API_KEY=...`) e cabecalhos `Bearer`, inclusive valores com pontuacao
+  (`!`, `@`, `#`, `$`, `&`) e com escapes (`\"`, `\!`). Referencias como
+  `${VAR}`, `<sua-chave>` e valores mascarados (`********`) nao contam;
+- limites conhecidos dessa deteccao, que e uma lista de formatos e nao uma
+  garantia: valor com menos de 20 caracteres, senha com espacos e nome de
+  campo fora da lista (`password`, `passwd`, `senha`, `secret`, `token`,
+  `api_key`) passam. Nao cole credenciais na tarefa;
+- a busca percorre o texto uma vez so, entao uma tarefa enorme colada ou
+  recebida por pipe nao trava o terminal nem o painel;
 - no painel, a avaliacao cobre a tarefa e as instrucoes das etapas
   personalizadas (o texto de uma etapa de outro tipo nao roda e nao e
   enviado), e a confirmacao e um codigo de uso unico, com validade de 5

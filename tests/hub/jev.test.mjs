@@ -140,6 +140,157 @@ test('segredos colados em JSON, em variavel de ambiente ou em cabecalho Bearer s
   assert.deepEqual(findSecrets(`API_KEY=${value} e "api_key":"${value}"`), ['atribuicao de segredo'], 'a regra aparece uma vez so');
 });
 
+test('segredos com pontuacao e escapes sao detectados, sem barrar codigo, referencias e frases', () => {
+  const B = '\\';
+  for (const text of [
+    '{"password":"CorrectHorseBattery!1234"}',
+    'API_KEY=CorrectHorseBattery!1234',
+    // Escapes dentro do valor, JSON escapado dentro de uma string e escape de shell.
+    `{"password":"Correct${B}"Horse${B}${B}Battery!1234"}`,
+    `{${B}"password${B}":${B}"CorrectHorseBattery!1234${B}"}`,
+    `{${B}'password${B}':${B}'CorrectHorseBattery!1234${B}'}`,
+    `API_KEY=CorrectHorseBattery${B}!1234`,
+    "senha: 'P@ssw0rd#Muito$Longa&Segura'",
+    'DB_PASSWORD=P@ssw0rd#Muito$Longa&Segura1',
+    'DB_PASSWORD=Abc1&continuaSenhaMuitoLonga99',
+    'client_secret = "Zx9!kQ#2mN@7pL$4vR&8tY*1"',
+    'export SECRET_TOKEN=aB3$dE6^gH9*jK2!mN5@pQ8',
+    'Authorization-Token: Zx9!kQ#2mN@7pL$4vR&8tY*1',
+    // Entre aspas o valor e literal: vale mesmo sem digito.
+    '"password": "Correct-Horse-Battery-Staple!"',
+    // Texto de chat, com o valor entre crases.
+    'defina api_key: `CorrectHorseBattery!1234` no painel',
+    'https://exemplo.dev/cb?access_token=abc123def456ghi789jkl0mno&state=xyz',
+  ]) {
+    assert.deepEqual(findSecrets(`rode com ${text} e me diga o erro`), ['atribuicao de segredo'], text);
+  }
+  // O resultado "segredo" nao tem atalho: codigo, referencias, valores mascarados e frases nao podem cair nele.
+  for (const text of [
+    // Entre aspas, mas so apontam para o valor.
+    'password: "${DB_PASSWORD_FOR_PRODUCTION}"',
+    'token: "${{secrets.GITHUB_TOKEN_RELEASE}}"',
+    'password: "$DATABASE_PASSWORD_VALUE_V2"',
+    'token: "{{secrets.github_token_release}}"',
+    '"api_key": "<coloque-sua-chave-aqui-0123>"',
+    '"password": "[REDACTED-BY-SECURITY-TEAM]"',
+    '"password": "%DATABASE_PASSWORD_VALUE_V2%"',
+    // A mesma referencia em JSON escapado: continua sendo valor entre aspas, nao um valor solto.
+    `{${B}"password${B}":${B}"$DATABASE_PASSWORD_VALUE_V2${B}"}`,
+    'token_url: "https://auth.exemplo.dev/oauth2/v2/token"',
+    '"password": "********************"',
+    'senha: "deve ter no minimo 20 caracteres e um simbolo!"',
+    // Sem aspas: referencias, comparacoes e chamadas de codigo.
+    'PASSWORD=$DATABASE_PASSWORD_VALUE_V2',
+    'password=%DATABASE_PASSWORD_VALUE_V2%',
+    'token: ${{ secrets.GITHUB_TOKEN_RELEASE_V2 }}',
+    'TOKEN=$(curl -s https://exemplo.dev/v2/token)',
+    'if (password==expected_password_hash_v2x) return;',
+    'if (token === session.tokens[0].value_v2_long_name) {',
+    'token = os.environ["GITHUB_TOKEN_FOR_RELEASES_V2"]',
+    "const apiKey = config.get('service.api_key_version2');",
+    'token = crypto.randomBytes(32).toString("hex")',
+    'password = getpass.getpass("Digite a senha do banco:")',
+    'password: z.string().min(12).max(128).regex(/[A-Z]/).regex(/[0-9]/),',
+    'o token: `request.headers.authorization` chega vazio',
+    'api_key=YOUR_API_KEY_HERE',
+    // Parametros de modelo: "tokens" aqui e contagem, e cada parametro e um valor separado.
+    'GET /v1/chat?max_tokens=4096&model=gpt-4o-mini-2024-07-18&stream=true',
+    'token_limit=128000&overlap=200&chunk_size=1024&strategy=recursive',
+    'rode com --max-tokens=8192 --temperature=0.2 --model=claude-sonnet-4-5',
+    'tokenizer=cl100k_base, total_tokens: 152340, prompt_tokens: 120000',
+    // O "&" seguido de "nome=" abre outro parametro, por mais longo que seja o nome.
+    'GET /sessao?token_ttl=3600&refresh_interval_seconds=30&x=1',
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+});
+
+test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () => {
+  const ten = 'abcdefghij';
+  for (const text of [
+    `eyJ${ten}.eyJ${ten}.${ten}`,
+    `Authorization: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop`,
+    `prefixo-eyJ${ten}.eyJ${ten}.${ten}`,
+    // O primeiro "eyJ" do trecho e o que conta, mesmo com outro mais adiante.
+    `eyJ${ten}eyJ.eyJ${ten}.${ten}`,
+  ]) {
+    assert.deepEqual(findSecrets(text), ['JWT'], text);
+  }
+  for (const text of [
+    `eyJ${ten.slice(1)}.eyJ${ten}.${ten}`, // 9 caracteres no primeiro trecho
+    `eyJ${ten}.eyJ${ten.slice(1)}.${ten}`, // 9 no segundo
+    `eyJ${ten}.eyJ${ten}.${ten.slice(1)}`, // 9 no terceiro
+    `eyJ${ten}.eyJ${ten}`, // so dois trechos
+    `eyJ${ten}.abc${ten}.${ten}`, // o segundo nao comeca com eyJ
+    `${ten}${ten}.eyJ${ten}.${ten}`, // o primeiro nao tem eyJ
+    `eyJ${ten} .eyJ${ten}.${ten}`, // espaco entre os trechos
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+
+  for (const text of [
+    'postgres://app:s3nh4@db.exemplo.dev/app',
+    'clone de https://usuario:senha@git.exemplo.dev/repo.git',
+    'redis+tls://fila:pw@10.0.0.5:6379',
+    'x1.2://a:b@c',
+  ]) {
+    assert.deepEqual(findSecrets(text), ['credencial em URL'], text);
+  }
+  for (const text of [
+    'https://exemplo.dev:8443/caminho', // porta, sem usuario
+    'https://exemplo.dev/a:b@c', // os dois-pontos vem depois da barra
+    'ssh://git@exemplo.dev/repo.git', // usuario sem senha
+    'envie para contato:vendas@exemplo.dev', // nao e endereco com esquema
+    '1://a:b@c', // esquema sem letra
+    'HTTPS://a:b@c', // o esquema e em minusculas, como antes
+    '://a:b@c',
+    'http://a b:c@d', // espaco interrompe
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+
+  // O nome: a palavra-chave vale ate o fim do nome, com prefixo e sufixo, e "api-key" aceita o hifen.
+  const value = 'ExampleCredential0123456789';
+  for (const name of ['password', 'DB_PASSWORD', 'db_password_prod', 'passwd', 'senha', 'client_secret', 'x-api-key', 'X-Api-Key', 'api_key', 'apikey', 'api-key_v2', 'my-token', 'TYPESAFE_API_KEY', 'max_tokens']) {
+    assert.deepEqual(findSecrets(`${name}=${value}`), ['atribuicao de segredo'], name);
+    assert.deepEqual(findSecrets(`"${name}": "${value}"`), ['atribuicao de segredo'], `${name} em JSON`);
+  }
+  for (const name of ['user', 'key', 'monkey', 'secret-id', 'token-type', 'password-', 'api-keys-list', 'apis-key', 'pass', 'toke']) {
+    assert.deepEqual(findSecrets(`${name}=${value}`), [], name);
+  }
+});
+
+test('a busca de segredos percorre textos longos e repetitivos sem travar', () => {
+  // A busca roda antes de qualquer limite de tamanho (segredo nao tem atalho), inclusive no que chega por pipe.
+  // Cada entrada abaixo fazia uma regra recomecar a busca a cada caractere: minutos de espera em 200 KB.
+  const B = '\\';
+  const size = 200_000;
+  const inputs = {
+    'letras minusculas': 'a'.repeat(size),
+    'nome de segredo repetido': 'token'.repeat(size / 5),
+    'nome sem valor': 'password_'.repeat(size / 9),
+    'nome com hifen no fim': `${'tokenx'.repeat(size / 6)}-`,
+    'eyJ repetido': 'eyJ'.repeat(size / 3),
+    'valor escapado sem fim': `token=${B}"${'X'.repeat(size)}`,
+    'aspas sem fim': `secret="${'A1!'.repeat(size / 3)}`,
+    'e comercial': `api_key=${'&A'.repeat(size / 2)}`,
+    'atribuicoes em serie': 'token=abcdefghij!'.repeat(size / 17),
+    'url sem arroba': `a://b:${'C'.repeat(size)}`,
+    'bearer sem digito': `Bearer ${'A'.repeat(size)}`,
+    'chave privada sem fim': `-----BEGIN ${'A '.repeat(size / 2)}`,
+  };
+  for (const [name, text] of Object.entries(inputs)) {
+    const started = process.hrtime.bigint();
+    assert.deepEqual(findSecrets(text), [], name);
+    const ms = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.ok(ms < 2000, `${name}: ${ms.toFixed(0)} ms para ${text.length} caracteres`);
+  }
+  // E um segredo no fim de um texto longo continua sendo achado.
+  assert.deepEqual(findSecrets(`${'a'.repeat(size)} API_KEY=CorrectHorseBattery!1234`), ['atribuicao de segredo']);
+  assert.deepEqual(findSecrets(`${'eyJ'.repeat(size / 3)} eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop`), ['JWT']);
+  assert.deepEqual(findSecrets(`${'x'.repeat(size)} postgres://app:s3nh4@db.exemplo.dev/app`), ['credencial em URL']);
+});
+
 test('a requisicao leva tarefa, nomes de arquivos e perguntas tipadas, nunca o conteudo dos arquivos', () => {
   const body = buildRequest({ task: 'Revise o login', files: ['src/app.js'], truncated: false, agents: ['claude', 'hermes', 'shell'], model: 'jev-latest' });
   assert.equal(body.model, 'jev-latest');
@@ -280,6 +431,11 @@ test('gateTask: segredo na tarefa ou em nome de arquivo nao gera requisicao', as
     const inTask = await gateTask({ task: `publique com ${fakeToken()}`, dir: ws.project, agents: [], state: ws.state, env });
     assert.equal(inTask.status, 'secret');
     assert.deepEqual(inTask.secrets, ['token GitHub']);
+    // Senha com pontuacao, com e sem aspas: com o Jev ativo, o texto nao pode sair do aparelho.
+    for (const task of ['use {"password":"CorrectHorseBattery!1234"} no teste', 'rode com API_KEY=CorrectHorseBattery!1234']) {
+      const result = await gateTask({ task, dir: ws.project, agents: [], state: ws.state, env });
+      assert.deepEqual(result, { status: 'secret', secrets: ['atribuicao de segredo'] }, task);
+    }
     await writeFile(path.join(ws.project, `${fakeToken()}.txt`), 'x');
     assert.equal((await gateTask({ task: 'ok', dir: ws.project, agents: [], state: ws.state, env })).status, 'secret');
     assert.equal(api.requests.length, 0);

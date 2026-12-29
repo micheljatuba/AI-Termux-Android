@@ -587,8 +587,10 @@ mostrados na tela: se a tarefa mudar, a pergunta volta.
 > nada e reiniciado sozinho: quando puder, rode `ia web stop && ia web start`.
 
 Uma tarefa com uma credencial colada (token do GitHub, chave de API,
-`API_KEY=...`, `{"api_key":"..."}`, `Authorization: Bearer ...`) nao e enviada
-ao TypeSafe e nao roda: retire o valor e tente de novo. Isso vale tambem quando
+`API_KEY=...`, `{"api_key":"..."}`, `Authorization: Bearer ...`, com ou sem
+pontuacao no valor) nao e enviada ao TypeSafe e nao roda: retire o valor e
+tente de novo. A deteccao e por formato e tem limites (por exemplo, senhas com
+menos de 20 caracteres passam), entao nao cole credenciais. Isso vale tambem quando
 o Jev esta sem decisao (por exemplo, com a configuracao ilegivel): `--sem-jev`
 e a confirmacao do painel nao liberam uma tarefa com credencial.
 
