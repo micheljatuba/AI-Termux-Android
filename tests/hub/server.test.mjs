@@ -875,6 +875,8 @@ test('painel: o Jev avalia so o que sera executado, e um pedido invalido nem e e
       { mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [...kept, { role: 'custom', agent: 'claude', prompt: '   ' }] },
       // Instrucao maior que o limite: recusada, e nao aprovada pela metade que o agente receberia.
       { mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [kept[0], { role: 'custom', agent: 'copilot', prompt: `${'x'.repeat(3990)} NAO APAGUE NADA` }] },
+      // Marcadores demais: o texto inserido nao caberia, e a instrucao nao e cortada para caber.
+      { mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [kept[0], { role: 'custom', agent: 'copilot', prompt: `${'{{anterior}}'.repeat(21)} NAO APAGUE NADA` }] },
       { mode: 'maestro', prompt: 'Explique o projeto', dir: 'app', agents: [] },
       { mode: 'inexistente', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] },
       { mode: 'compare', prompt: '   ', dir: 'app', agents: ['claude', 'copilot'] },

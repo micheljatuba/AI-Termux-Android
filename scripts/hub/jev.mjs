@@ -139,16 +139,30 @@ function jwt(text) {
   return false;
 }
 
-// Credencial num cabecalho Authorization (Authorization: Bearer ..., "Authorization": "Basic ...",
-// .set('Authorization', 'Bearer ...')). O valor e lido sem ser consumido: um esquema dentro dele (abc-Bearer <token>)
-// e conferido como outra ocorrencia. Referencias ($TOKEN, <token>, {token}) nao chegam a formar um valor, e o marcador
-// em maiusculas com sublinhado (YOUR_ACCESS_TOKEN_HERE) fica de fora.
+// Credencial num cabecalho Authorization. O valor e lido sem ser consumido: um esquema dentro dele
+// (abc-Bearer <token>) e conferido como outra ocorrencia. Referencias ($TOKEN, <token>, {token}) nao chegam a formar
+// um valor, e o marcador em maiusculas com sublinhado (YOUR_ACCESS_TOKEN_HERE) fica de fora.
 const TOKEN68 = '[A-Za-z0-9/+_.~-]{20,}';
 const BEARER = new RegExp(`\\bBearer\\s+(?=(${TOKEN68}))`, 'gi');
 const OTHER_SCHEME = new RegExp(`\\b(Basic|Token|Api-?Key)\\s+(?=(${TOKEN68}))`, 'gi');
-const AUTH_HEADER = /authorization["'`]?\s*[:=,]\s*["'`]?\s*$/i;
 const PLACEHOLDER = /^[A-Z]+(?:_[A-Z]+)+$/;
-const inAuthHeader = (text, index) => AUTH_HEADER.test(text.slice(Math.max(0, index - 40), index));
+// O esquema esta num cabecalho Authorization quando, numa janela curta antes dele:
+//  - o nome vem direto, sem aspas no valor (Authorization: Basic ..., "Authorization": Bearer ...);
+//  - ou o esquema abre um texto entre aspas e o nome esta logo antes, com qualquer ligacao entre os dois: virgula
+//    (.set('Authorization', 'Bearer ...')), indice (headers["Authorization"] = "Basic ..."), aspas escapadas de JSON
+//    ({\"Authorization\": \"Basic ...\"}), seta ('Authorization' => 'Basic ...'), diretiva (proxy_set_header
+//    Authorization "Basic ...") ou uma chamada em volta do valor (AUTHORIZATION, HeaderValue::from_static("Basic ...")).
+const AUTH_DIRECT = /authorization["'`]?\s*[:=,]\s*$/i;
+const AUTH_QUOTED = /authorization[^]{0,48}["'`]\s*$/i;
+// O nome tambem pode vir depois do valor (Swift e Objective-C): setValue("Basic ...", forHTTPHeaderField: "Authorization").
+const AUTH_AFTER = /^={0,2}\\?["'`]\s*,?\s*forHTTPHeaderField\s*:\s*@?\\?["']authorization/i;
+function inAuthHeader(text, index, end) {
+  if (AUTH_DIRECT.test(text.slice(Math.max(0, index - 40), index))) return true;
+  if (AUTH_QUOTED.test(text.slice(Math.max(0, index - 64), index))) return true;
+  return AUTH_AFTER.test(text.slice(end, end + 64));
+}
+// .NET passa o esquema e a credencial como argumentos separados: new AuthenticationHeaderValue("Basic", "...").
+const SPLIT_SCHEME = new RegExp(`AuthenticationHeaderValue\\(\\s*\\\\?["'](?:Basic|Bearer)\\\\?["']\\s*,\\s*\\\\?["'](?=(${TOKEN68}))`, 'gi');
 
 // "Bearer <token>". Solto num texto, exige letra e digito, para nao barrar uma frase. No cabecalho, o que vem depois de
 // Bearer e a credencial, mesmo so com letras.
@@ -157,7 +171,8 @@ function bearer(text) {
     const value = match[1];
     if (!/[A-Za-z]/.test(value)) continue;
     if (/[0-9]/.test(value)) return true;
-    if (!PLACEHOLDER.test(value) && inAuthHeader(text, match.index)) return true;
+    const end = match.index + match[0].length + value.length;
+    if (!PLACEHOLDER.test(value) && inAuthHeader(text, match.index, end)) return true;
   }
   return false;
 }
@@ -167,8 +182,12 @@ function bearer(text) {
 function authScheme(text) {
   for (const match of text.matchAll(OTHER_SCHEME)) {
     const value = match[2];
-    if (!/[A-Za-z]/.test(value) || PLACEHOLDER.test(value) || !inAuthHeader(text, match.index)) continue;
+    const end = match.index + match[0].length + value.length;
+    if (!/[A-Za-z]/.test(value) || PLACEHOLDER.test(value) || !inAuthHeader(text, match.index, end)) continue;
     if (/[0-9]/.test(value) || /^basic$/i.test(match[1])) return true;
+  }
+  for (const match of text.matchAll(SPLIT_SCHEME)) {
+    if (/[A-Za-z]/.test(match[1]) && !PLACEHOLDER.test(match[1])) return true;
   }
   return false;
 }

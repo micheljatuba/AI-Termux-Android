@@ -350,6 +350,76 @@ test('cabecalho Authorization com outro esquema: Basic, Token e ApiKey', () => {
   }
 });
 
+test('cabecalho Authorization: nome como indice, aspas escapadas, seta, diretiva e chamada em volta do valor', () => {
+  const basic = 'dXNlcjpzZW5oYXNlY3JldGExMjM0NTY=';
+  const letters = 'abcdefghijklmnopqrstuvwxyzABCD';
+  for (const text of [
+    // Forma direta com o nome entre aspas e o valor sem (YAML), e numa linha de CSV (nome,valor).
+    `"Authorization": Basic ${basic}`,
+    `Authorization,Basic ${basic}`,
+    // O nome usado como indice.
+    `headers["Authorization"] = "Basic ${basic}"`,
+    `request['Authorization'] = 'Basic ${basic}'`,
+    // JSON dentro de uma string, com as aspas escapadas.
+    `{\\"Authorization\\": \\"Basic ${basic}\\"}`,
+    // A seta de PHP e Ruby e o "to" de Kotlin.
+    `'Authorization' => 'Basic ${basic}'`,
+    `mapOf("Authorization" to "Basic ${basic}")`,
+    // Diretivas de nginx e Apache: so um espaco entre o nome e o valor.
+    `proxy_set_header Authorization "Basic ${basic}";`,
+    // O valor dentro de um literal ou de uma chamada.
+    `req.Header["Authorization"] = []string{"Basic ${basic}"}`,
+    `headers.insert(AUTHORIZATION, HeaderValue::from_static("Basic ${basic}"));`,
+    `{b"Authorization": b"Basic ${basic}"}`,
+    `"Authorization": "Token 9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b"`,
+    // Swift e Objective-C: o nome vem depois do valor.
+    `request.setValue("Basic ${basic}", forHTTPHeaderField: "Authorization")`,
+    `[request setValue:@"Basic ${letters}" forHTTPHeaderField:@"Authorization"];`,
+    // .NET: o esquema e a credencial sao argumentos separados.
+    `new AuthenticationHeaderValue("Basic", "${basic}")`,
+    `new AuthenticationHeaderValue("Bearer", "${letters}")`,
+    `new AuthenticationHeaderValue( 'Bearer' , 'abc123def456ghi789jkl012' )`,
+  ]) {
+    assert.deepEqual(findSecrets(`rode com ${text} e me diga o erro`), ['cabecalho Authorization'], text);
+  }
+  // As mesmas ligacoes valem para o Bearer so com letras.
+  for (const text of [
+    `headers['Authorization'] = 'Bearer ${letters}'`,
+    `{\\"Authorization\\": \\"Bearer ${letters}\\"}`,
+    `RequestHeader set Authorization "Bearer ${letters}"`,
+    `headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer ${letters}"));`,
+    `request.setValue("Bearer ${letters}", forHTTPHeaderField: "Authorization")`,
+  ]) {
+    assert.deepEqual(findSecrets(`rode com ${text} e me diga o erro`), ['cabecalho Bearer'], text);
+  }
+  for (const text of [
+    // O valor e montado em outro lugar: nao ha credencial no texto.
+    '"Authorization": "Basic " + base64(user + ":" + pass)',
+    'headers["Authorization"] = f"Bearer {access_token_from_environment}"',
+    'new AuthenticationHeaderValue("Bearer", accessTokenFromTheVaultService)',
+    'request.setValue("Bearer \\(tokenFromKeychainStorageService)", forHTTPHeaderField: "Authorization")',
+    // Marcadores.
+    'headers["Authorization"] = "Bearer YOUR_ACCESS_TOKEN_HERE"',
+    'new AuthenticationHeaderValue("Bearer", "YOUR_ACCESS_TOKEN_HERE")',
+    // O esquema nao abre o texto entre aspas: e uma frase que cita o esquema.
+    `authorization: "use Basic ${letters} como exemplo"`,
+    'raise AuthorizationError("Basic authentication is required for this endpoint")',
+    // O nome do cabecalho esta longe demais do valor (mais de 48 caracteres antes das aspas).
+    `authorization${'x'.repeat(49)}"Basic ${letters}"`,
+    // O nome depois do valor so conta na forma de Swift e Objective-C.
+    `log("Basic ${letters}", kind: "authorization")`,
+    `request.setValue("Basic ${letters}", forHTTPHeaderField: "Accept")`,
+    // Argumentos separados so contam em AuthenticationHeaderValue, e so com Basic ou Bearer.
+    `authorization_levels = ["Basic", "Administrator_Full_Access_Level"]`,
+    `new AuthenticationHeaderValue("Digest", "${letters}")`,
+    'new AuthenticationHeaderValue("Basic", "curto123")',
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+  // No limite da janela (48 caracteres entre o nome e as aspas) ainda conta.
+  assert.deepEqual(findSecrets(`authorization${'x'.repeat(48)}"Basic ${letters}"`), ['cabecalho Authorization']);
+});
+
 test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () => {
   const ten = 'abcdefghij';
   for (const text of [
@@ -463,6 +533,13 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     'tag em serie': '<token>'.repeat(size / 7),
     'tag com valor sem fechamento': `<token>${'a1'.repeat(size / 2)}`,
     'cabecalho token em serie': 'Authorization: Token '.repeat(size / 21),
+    'cabecalho entre aspas em serie': 'authorization "Basic '.repeat(size / 21),
+    'cabecalho entre aspas com marcador longo': `authorization "Basic ${'A_'.repeat(size / 2)}A"`,
+    'esquema entre aspas em serie': '"Bearer aaaaaaaaaaaaaaaaaaaaaaaa" '.repeat(size / 33),
+    'nome depois do valor em serie': '"Basic aaaaaaaaaaaaaaaaaaaaaaaa", forHTTPHeaderField: '.repeat(size / 53),
+    'argumentos separados em serie': 'AuthenticationHeaderValue("Basic", '.repeat(size / 35),
+    'argumentos separados com espacos sem fim': `AuthenticationHeaderValue(${' '.repeat(size)}"Basic"`,
+    'argumentos separados com marcador longo': `AuthenticationHeaderValue("Basic", "${'A_'.repeat(size / 2)}A")`,
     'cabecalho basic com marcador longo': `Authorization: Basic ${'A_'.repeat(size / 2)}A`,
     'cabecalho token sem digito': `Authorization: Token ${'a'.repeat(size)}`,
     'esquema fora do cabecalho': `Basic ${'a1'.repeat(size / 2)}`,

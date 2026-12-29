@@ -199,7 +199,7 @@ test('pipeline: uma etapa que falha interrompe as seguintes', async () => {
 });
 
 test('pipeline: etapa personalizada aceita {{tarefa}}, {{anterior}} e {{passo1}}', async () => {
-  const env = await setup({ claude: () => ok('PLANO'), copilot: () => ok('FEITO') });
+  const env = await setup({ claude: () => ok('PLANO'), copilot: () => ok('FEITO'), codex: () => ok('REVISTO') });
   try {
     const run = env.orchestrator.start({
       mode: 'pipeline',
@@ -208,11 +208,14 @@ test('pipeline: etapa personalizada aceita {{tarefa}}, {{anterior}} e {{passo1}}
       steps: [
         { agent: 'claude', role: 'plan' },
         { agent: 'copilot', role: 'custom', prompt: 'Resuma {{passo1}} para {{tarefa}} (anterior: {{anterior}})' },
+        // Cada {{passoN}} traz o resultado da etapa N, que nem sempre e a anterior.
+        { agent: 'codex', role: 'custom', prompt: 'P1={{passo1}} P2={{passo2}} A={{anterior}} P3={{passo3}}.' },
       ],
     });
     await env.orchestrator.wait(run.id);
     assert.equal(run.status, 'done');
     assert.ok(env.calls[1].prompt.includes('Resuma PLANO para Criar cache (anterior: PLANO)'));
+    assert.ok(env.calls[2].prompt.endsWith('P1=PLANO P2=FEITO A=FEITO P3=.'), env.calls[2].prompt.slice(-80));
   } finally {
     await env.cleanup();
   }
@@ -260,6 +263,63 @@ test('pipeline: a instrucao personalizada no limite chega inteira ao agente', as
     await env.orchestrator.wait(run.id);
     assert.equal(run.status, 'done');
     assert.ok(env.calls[1].prompt.includes(instruction), 'o agente recebe a instrucao ate o fim');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('pipeline: marcadores preenchidos nunca cortam o que o usuario escreveu; quem encolhe e o texto inserido', async () => {
+  const KB = 1024;
+  const big = 'P'.repeat(20 * KB);
+  const instruction = '{{anterior}}{{anterior}}{{anterior}} NAO APAGUE NADA';
+  const env = await setup({ claude: () => ok(big), copilot: () => ok('FEITO') });
+  try {
+    const run = env.orchestrator.start({
+      mode: 'pipeline',
+      prompt: 'tarefa',
+      dir: env.work,
+      steps: [
+        { agent: 'claude', role: 'plan' },
+        { agent: 'copilot', role: 'custom', prompt: instruction },
+      ],
+    });
+    await env.orchestrator.wait(run.id);
+    assert.equal(run.status, 'done');
+    const { prompt } = env.calls[1];
+    assert.ok(prompt.endsWith(' NAO APAGUE NADA'), 'a restricao do fim da instrucao chega ao agente');
+    const filled = prompt.slice(prompt.indexOf('## Sua etapa:')).split('\n').slice(1).join('\n');
+    // O espaco da instrucao (40 KB) e dividido entre os tres marcadores; cada copia encolhe com aviso.
+    assert.equal(Buffer.byteLength(filled), 40 * KB);
+    assert.equal(filled.split('[... truncado ...]').length - 1, 3);
+    // O resultado da etapa anterior tambem vai inteiro, na secao propria do pedido.
+    assert.ok(prompt.includes(`\n${big}\n`));
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('pipeline: com um marcador so, o texto inserido usa todo o espaco da instrucao', async () => {
+  const KB = 1024;
+  const plan = `${'P'.repeat(30 * KB - 3)}FIM`;
+  const task = `${'T'.repeat(30 * KB - 3)}FIM`;
+  const env = await setup({ claude: () => ok(plan), copilot: () => ok('FEITO'), codex: () => ok('FEITO') });
+  try {
+    const run = env.orchestrator.start({
+      mode: 'pipeline',
+      prompt: task,
+      dir: env.work,
+      steps: [
+        { agent: 'claude', role: 'plan' },
+        { agent: 'copilot', role: 'custom', prompt: 'Resuma: {{passo1}} [fim da instrucao]' },
+        { agent: 'codex', role: 'custom', prompt: 'Repita: {{tarefa}} [fim da instrucao]' },
+      ],
+    });
+    await env.orchestrator.wait(run.id);
+    assert.equal(run.status, 'done');
+    assert.ok(env.calls[1].prompt.endsWith(`Resuma: ${plan} [fim da instrucao]`), 'o resultado de 30 KB entra inteiro');
+    assert.ok(env.calls[2].prompt.endsWith(`Repita: ${task} [fim da instrucao]`), 'a tarefa de 30 KB entra inteira');
+    // E um resultado maior que o espaco e cortado com aviso, sem tocar no texto da instrucao.
+    assert.ok(Buffer.byteLength(env.calls[1].prompt) < 96 * KB);
   } finally {
     await env.cleanup();
   }
@@ -683,6 +743,17 @@ test('normalizeSpec recusa pedidos inválidos com mensagens claras', () => {
     { mode: 'pipeline', prompt: 'a', steps: [{ agent: 'claude' }, { agent: 'copilot', role: 'custom', prompt: `${'x'.repeat(3990)} NAO APAGUE NADA` }] },
     /Etapa 2: a instrução é longa demais \(máximo de 4000 caracteres\)/,
   );
+  // Marcadores demais para o texto: cada um precisa de pelo menos 2048 bytes dos 40 KB da instrucao preenchida.
+  const custom = (prompt) => ({ mode: 'pipeline', prompt: 'a', steps: [{ agent: 'claude' }, { agent: 'copilot', role: 'custom', prompt }] });
+  const tooMany = /Etapa 2: a instrução usa marcadores demais/;
+  reject(custom('{{anterior}}'.repeat(21)), tooMany);
+  reject(custom('{{tarefa}}{{passo1}}{{anterior}}'.repeat(7)), tooMany);
+  // O texto conta em bytes: 3800 caracteres de 3 bytes deixam espaco para 14 marcadores, nao para 15.
+  reject(custom(`${'€'.repeat(3800)}${'{{passo1}}'.repeat(15)}`), tooMany);
+  assert.equal(normalizeSpec(custom('{{anterior}}'.repeat(20)), ['claude', 'copilot']).options.steps[1].prompt, '{{anterior}}'.repeat(20));
+  assert.equal(normalizeSpec(custom(`${'€'.repeat(3800)}${'{{passo1}}'.repeat(14)}`), ['claude', 'copilot']).options.steps.length, 2);
+  // Sem marcador nao ha o que dividir: vale so o limite de caracteres.
+  assert.equal(normalizeSpec(custom('€'.repeat(4000)), ['claude', 'copilot']).options.steps[1].prompt.length, 4000);
   reject({ mode: 'maestro', prompt: 'a', agents: [] }, /pelo menos 1 agente/);
   reject({ mode: 'maestro', prompt: 'a', agents: ['claude'], coordinator: 'codex2' }, /Coordenador/);
 });

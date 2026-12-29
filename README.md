@@ -587,7 +587,10 @@ No painel, as instrucoes das etapas personalizadas do pipeline sao avaliadas
 junto com a tarefa, e o "seguir mesmo assim" vale so para o pedido e a decisao
 mostrados na tela: se a tarefa mudar, a pergunta volta. Cada instrucao tem ate
 4000 caracteres; acima disso o pedido e recusado em vez de cortado, para o
-agente nunca receber uma instrucao sem o final.
+agente nunca receber uma instrucao sem o final. Os marcadores `{{tarefa}}`,
+`{{anterior}}` e `{{passo1}}` inserem os textos na hora de rodar: se nao
+couberem, quem encolhe e o texto inserido (com aviso), nunca o que voce
+escreveu.
 
 > [!IMPORTANT]
 > **Reinicie o painel depois de atualizar.** Um painel que ja estava aberto

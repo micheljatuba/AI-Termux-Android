@@ -162,6 +162,16 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   digito. Fica de fora o marcador em maiusculas com sublinhado
   (`YOUR_ACCESS_TOKEN_HERE`). Fora de um cabecalho, so `Bearer` seguido de um
   valor com letra e digito e credencial, para uma frase nao ser barrada;
+- o cabecalho e reconhecido na forma direta (`Authorization: Basic ...`) e
+  quando o esquema abre um texto entre aspas com o nome logo antes, qualquer
+  que seja a ligacao: virgula (`.set('Authorization', 'Bearer ...')`), indice
+  (`headers["Authorization"] = "Basic ..."`), aspas escapadas de JSON, seta
+  (`'Authorization' => '...'`), diretiva de nginx ou Apache
+  (`proxy_set_header Authorization "Basic ..."`) ou uma chamada em volta do
+  valor. Valem tambem o nome depois do valor em Swift e Objective-C
+  (`setValue("Basic ...", forHTTPHeaderField: "Authorization")`) e o esquema
+  separado da credencial em .NET
+  (`new AuthenticationHeaderValue("Basic", "...")`);
 - credencial em endereco (`esquema://usuario:senha@host`) e detectada com o
   esquema em maiusculas ou minusculas, com o usuario vazio
   (`redis://:senha@host`) e com as barras escapadas de JSON (`https:\/\/...`);
@@ -173,7 +183,9 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   separado do nome (`define('DB_PASSWORD', '...')`), comparacao com um valor
   literal (`password == "..."`, que em codigo real compara constantes e por
   isso nao e barrada), chave posta direto no
-  cabecalho `Authorization`, sem esquema e sem um formato conhecido, e senha
+  cabecalho `Authorization`, sem esquema e sem um formato conhecido,
+  credencial passada a uma funcao que monta o cabecalho
+  (`setBearerAuth("...")`, `HTTPBasicAuth("usuario", "senha")`), e senha
   sem aspas com a forma exata de uma referencia (`$` seguido so de letras,
   digitos e sublinhado) passam. Nao cole credenciais na tarefa;
 - segredo nao tem atalho em nenhum momento: a verificacao local (tarefa e
@@ -196,8 +208,15 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
 - nenhuma instrucao e cortada em silencio: a instrucao de uma etapa
   personalizada com mais de 4000 caracteres e recusada (antes era cortada, e o
   agente nao recebia o final dela, onde costumam ficar as restricoes), e uma
-  subtarefa do coordenador acima desse limite invalida o plano. O que o Jev
-  avalia e o que o agente recebe sao o mesmo texto, ate o fim;
+  subtarefa do coordenador acima desse limite invalida o plano. O que voce
+  escreveu e o que o Jev avalia chega ao agente inteiro, ate o fim;
+- os marcadores de uma etapa personalizada (`{{tarefa}}`, `{{anterior}}`,
+  `{{passoN}}`) sao preenchidos na hora de rodar, e so o texto inserido por
+  eles pode encolher, com o aviso `[... truncado ...]`: a instrucao
+  preenchida tem 40 KB, e o espaco que sobra do seu texto e dividido em
+  partes iguais entre os marcadores. Uma instrucao com marcadores demais
+  (menos de 2 KB para cada um) e recusada antes de qualquer agente rodar. A
+  tarefa e o resultado da etapa anterior ja vao inteiros no mesmo pedido;
 - a decisao e um filtro adicional, **nao uma garantia**: a classificacao de um
   modelo pode errar. Ela nao substitui as permissoes dos agentes nem a sua
   revisao.

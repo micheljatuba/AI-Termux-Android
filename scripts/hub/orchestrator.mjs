@@ -33,6 +33,25 @@ const ROLE_PROMPTS = {
 };
 
 const withPreamble = (text) => `${READONLY_PREAMBLE}\n\n${text}`;
+
+// Marcadores da etapa personalizada e o espaco da instrucao ja preenchida. O que o usuario escreveu nunca e cortado
+// (o final costuma ser a restricao: "nao apague nada"); quem encolhe e o texto inserido pelos marcadores, que divide
+// em partes iguais o espaco que sobra e e cortado com aviso visivel. A tarefa e o resultado da etapa anterior ja vao
+// inteiros no proprio pedido, acima da instrucao.
+const MARKER = /\{\{(tarefa|anterior|passo(\d))\}\}/g;
+const INSTRUCTION_ROOM = LIMITS.included * 2;
+const MARKER_MIN_SHARE = 2048;
+
+/** Quantos bytes cabem a cada marcador da instrucao; recusa a instrucao que nao deixa o minimo para cada um. */
+function markerShare(template, label = 'A etapa personalizada') {
+  const count = template.match(MARKER)?.length ?? 0;
+  if (count === 0) return 0;
+  const share = Math.floor((INSTRUCTION_ROOM - Buffer.byteLength(template.replace(MARKER, ''))) / count);
+  if (share < MARKER_MIN_SHARE) {
+    throw new HubError(400, `${label}: a instrução usa marcadores demais ({{tarefa}}, {{anterior}}, {{passoN}}) para o texto que tem; use menos marcadores`);
+  }
+  return share;
+}
 const included = (text, limit = LIMITS.included) => truncateBytes(text, limit);
 
 // Divide o espaco do prompt entre as respostas incluidas: um unico argumento do Linux nao passa de 128 KB.
@@ -268,17 +287,19 @@ function judgePrompt(task, answers) {
   );
 }
 
-function stepPrompt(task, step, previous, results) {
+function customInstruction(template, task, previous, results) {
+  const share = markerShare(template);
   // uma unica passada: o texto inserido (tarefa, resultados) nunca e reinterpretado como marcador
-  const fill = (template) =>
-    template.replace(/\{\{(tarefa|anterior|passo(\d))\}\}/g, (_, key, number) => {
-      if (key === 'tarefa') return task;
-      if (key === 'anterior') return previous ? included(previous.output) : '';
-      return included(results[Number(number) - 1]?.output ?? '');
-    });
+  return template.replace(MARKER, (_, key, number) => {
+    const source = key === 'tarefa' ? task : key === 'anterior' ? previous?.output : results[Number(number) - 1]?.output;
+    return truncateBytes(source ?? '', share);
+  });
+}
+
+function stepPrompt(task, step, previous, results) {
   const lines = ['## Tarefa', task];
   if (previous) lines.push('', `## Resultado da etapa anterior (${previous.title})`, included(previous.output));
-  const instruction = step.role === 'custom' ? truncateBytes(fill(step.prompt || ''), LIMITS.included * 2) : ROLE_PROMPTS[step.role];
+  const instruction = step.role === 'custom' ? customInstruction(step.prompt || '', task, previous, results) : ROLE_PROMPTS[step.role];
   lines.push('', `## Sua etapa: ${step.title}`, instruction);
   return withPreamble(lines.join('\n'));
 }
@@ -388,6 +409,8 @@ export function normalizeSpec(spec, installed) {
       if (role === 'custom' && !custom) fail(`Etapa ${index + 1}: escreva a instrução da etapa personalizada`);
       // Recusa em vez de cortar: uma instrucao cortada perderia justamente o final ("nao apague nada").
       if (custom.length > LIMITS.subtaskPrompt) fail(`Etapa ${index + 1}: a instrução é longa demais (máximo de ${LIMITS.subtaskPrompt} caracteres)`);
+      // O mesmo vale depois de preenchida: se os marcadores nao deixam espaco para o texto inserido, recusa ja aqui.
+      markerShare(custom, `Etapa ${index + 1}`);
       return { agent: pick(item?.agent, `Etapa ${index + 1}`), role, prompt: custom };
     });
   } else {
