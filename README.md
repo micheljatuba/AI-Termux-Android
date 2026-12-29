@@ -579,7 +579,9 @@ mostrados na tela: se a tarefa mudar, a pergunta volta.
 
 Uma tarefa com uma credencial colada (token do GitHub, chave de API,
 `API_KEY=...`, `{"api_key":"..."}`, `Authorization: Bearer ...`) nao e enviada
-ao TypeSafe e nao roda: retire o valor e tente de novo.
+ao TypeSafe e nao roda: retire o valor e tente de novo. Isso vale tambem quando
+o Jev esta sem decisao (por exemplo, com a configuracao ilegivel): `--sem-jev`
+e a confirmacao do painel nao liberam uma tarefa com credencial.
 
 ```sh
 ia typesafe configurar      # cole a chave criada em console.typesafe.ai (nao aparece na tela)

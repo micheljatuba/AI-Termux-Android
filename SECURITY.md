@@ -121,6 +121,10 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   `ia web status` e `ia typesafe configurar` avisam, comparando o codigo
   instalado com o que o painel carregou ao subir. Ele nao e reiniciado
   sozinho, porque isso encerraria as sessoes de agente abertas;
+- a deteccao de segredos roda antes de qualquer resultado "sem decisao",
+  inclusive o de configuracao ilegivel: `--sem-jev` e a confirmacao do painel
+  nunca liberam uma tarefa com credencial. So o Jev desligado de proposito
+  (`ia typesafe desativar`) roda sem essa verificacao;
 - a deteccao de segredos cobre tambem chaves JSON entre aspas, valores sem
   aspas (`API_KEY=...`) e cabecalhos `Bearer`; continua sendo uma lista de
   formatos conhecidos, nao uma garantia;

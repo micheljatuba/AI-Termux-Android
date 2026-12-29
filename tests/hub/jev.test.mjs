@@ -366,6 +366,19 @@ test('gateTask: configuracao ilegivel nao desliga a frente de decisao em silenci
       assert.equal(config.enabled, false);
       assert.ok(config.configError);
     }
+    // Segredo continua sem atalho: "indisponivel" aceita confirmacao, entao a deteccao vem antes do erro de configuracao.
+    const leaky = (extra = {}) => gateTask({ task: `publique com ${fakeToken()}`, dir: ws.project, agents: [], state: ws.state, env, ...extra });
+    for (const content of ['{"enabled": tr', '{}', '"texto"']) {
+      await writeFile(file, content);
+      assert.deepEqual(await leaky(), { status: 'secret', secrets: ['token GitHub'] }, `conteudo ${JSON.stringify(content)}`);
+      assert.deepEqual(await leaky({ force: true }), { status: 'secret', secrets: ['token GitHub'] });
+    }
+    // Nome de arquivo com cara de segredo tambem para, mesmo com a tarefa limpa.
+    const leakyName = path.join(ws.project, `nota-${fakeToken()}.txt`);
+    await writeFile(leakyName, 'x');
+    assert.equal((await gate()).status, 'secret');
+    await rm(leakyName);
+    assert.equal((await gate()).status, 'unavailable');
     assert.equal(api.requests.length, before, 'com a configuracao ilegivel nada vai ao TypeSafe');
 
     // Uma pasta no lugar do arquivo (erro de leitura que nao e "arquivo ausente") tambem falha fechado.
@@ -384,6 +397,21 @@ test('gateTask: configuracao ilegivel nao desliga a frente de decisao em silenci
     assert.equal(res.code, 3, 'nao segue como se o Jev estivesse desligado');
     assert.equal(res.calls.length, 0);
     assert.match(res.err, /Configuracao do Jev ilegivel/);
+    // --sem-jev aceita seguir sem decisao, mas nao com um segredo na tarefa.
+    res = await cli(ws, api, ['comparar', '-a', 'claude,copilot', 'Explique o projeto', '--sem-jev']);
+    assert.equal(res.code, 0);
+    assert.ok(res.calls.length > 0, 'sem segredo, a confirmacao explicita segue');
+    for (const flags of [['--sem-jev'], ['--confirmar', '--sem-jev'], []]) {
+      res = await cli(ws, api, ['comparar', '-a', 'claude,copilot', `publique com ${fakeToken()}`, ...flags]);
+      assert.equal(res.code, 3, `flags ${flags.join(' ')}`);
+      assert.equal(res.calls.length, 0, 'tarefa com segredo nao chega aos agentes');
+      assert.match(res.err, /parece conter um segredo \(token GitHub\)/);
+      assert.doesNotMatch(res.err, /Configuracao do Jev ilegivel/);
+    }
+    res = await cli(ws, api, ['auto', `publique com ${fakeToken()}`]);
+    assert.equal(res.code, 3);
+    assert.equal(res.calls.length, 0);
+    assert.match(res.err, /parece conter um segredo/);
     res = await cli(ws, api, ['typesafe', 'ativar']);
     assert.equal(res.code, 0);
     assert.equal((await gate()).status, 'decided');
@@ -395,6 +423,8 @@ test('gateTask: configuracao ilegivel nao desliga a frente de decisao em silenci
     await writeFile(file, '{quebrado');
     assert.equal((await cli(ws, api, ['typesafe', 'desativar'])).code, 0);
     assert.deepEqual(await gate(), { status: 'disabled' });
+    // Desligado de proposito continua sem frente de decisao, como antes.
+    assert.deepEqual(await leaky(), { status: 'disabled' });
   } finally {
     await api.close();
     await ws.cleanup();

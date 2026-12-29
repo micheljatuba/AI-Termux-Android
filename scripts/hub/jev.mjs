@@ -403,12 +403,14 @@ async function logDecision(files, entry) {
  */
 export async function gateTask({ task, dir, agents, state, env = process.env, fetchImpl = fetch, now = () => new Date(), force = false }) {
   const config = await loadJevConfig({ state, env });
-  if (config.configError) return { status: 'unavailable', reason: config.configError };
-  if (!config.enabled && !force) return { status: 'disabled' };
+  // So o desligado de proposito pula a frente de decisao. Configuracao ilegivel segue adiante.
+  if (!config.configError && !config.enabled && !force) return { status: 'disabled' };
   const text = String(task ?? '');
   const { names, truncated } = await listProjectFiles(dir);
+  // Segredo vem antes de qualquer "indisponivel": indisponivel aceita confirmacao, segredo nao aceita.
   const secrets = findSecrets(`${text}\n${names.join('\n')}`);
   if (secrets.length > 0) return { status: 'secret', secrets };
+  if (config.configError) return { status: 'unavailable', reason: config.configError };
   // O Jev so avalia o que cabe no limite. Um texto maior teria um trecho executado sem avaliacao: sem decisao.
   if (text.length > LIMITS.task) {
     return { status: 'unavailable', reason: `Tarefa longa demais para o Jev avaliar (${text.length} caracteres; limite de ${LIMITS.task})` };
