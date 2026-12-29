@@ -177,6 +177,17 @@ const bareCredential = (value, next) => {
   return bareLiteral(literal) && !(next === '(' && METHOD_CHAIN.test(literal));
 };
 
+// Teto de trabalho da conferencia de atribuicoes de um texto. Cada leitura parte de um nome e anda para a frente ate
+// o fim do valor. Num texto comum cada trecho e lido poucas vezes; num texto montado para isso (centenas de nomes de
+// segredo dentro das chaves de um mesmo valor, sem espaco entre eles) as leituras passam umas por cima das outras e o
+// tempo cresce com o quadrado do tamanho. O teto e proporcional ao tamanho do texto, com folga para o texto comum;
+// esgotado, a conferencia para e o texto conta como segredo: o que nao foi conferido nao segue adiante.
+// "work" e o que resta do teto na conferencia em curso: cada leitura desconta dele os caracteres que percorre, e
+// assignedSecret, que o define a cada texto, e quem confere se ele acabou.
+const WORK_PER_CHAR = 16;
+const WORK_BASE = 64 * 1024;
+let work = 0;
+
 /**
  * Onde termina um valor que pode ter ${...} no meio. As chaves se fecham uma dentro da outra, com o que houver dentro
  * delas (aspas inclusive), e o texto antes, entre e depois delas faz parte do valor (${PREFIXO:-dev}Senha...1234).
@@ -185,12 +196,14 @@ const bareCredential = (value, next) => {
  * fechada abrem um caminho ou um campo (${HOME}/.config), que fica de fora como em $VAR/caminho, e o valor acaba no
  * primeiro espaco ou no fim do texto, com as chaves ainda abertas contando como fechadas ali
  * (${VAR:-padrao com espaco}).
- * Devolve -1 se as chaves passam do limite de niveis ou se o valor entre aspas nao se fecha.
+ * Devolve -1 se as chaves passam do limite de niveis ou se o valor entre aspas nao se fecha. Cada caractere percorrido
+ * sai do teto de trabalho.
  */
 function bracedValueEnd(text, start, quote) {
   let depth = 0;
   let at = start;
   while (at < text.length) {
+    work -= 1;
     const char = text[at];
     if (depth > 0) {
       if (/\s/.test(char)) return quote ? -1 : at;
@@ -216,6 +229,7 @@ function bracedValueEnd(text, start, quote) {
       // O "$" que abre a proxima referencia nao pertence ao texto que vem antes dela; um "$" escapado e texto.
       if (length > 0 && text.startsWith('${', at + length - 1) && text[at + length - 2] !== '\\') length -= 1;
       if (length === 0) return at;
+      work -= length;
       at += length;
     }
   }
@@ -342,30 +356,35 @@ function quotedSecret(text, start) {
   return false;
 }
 
+/** true quando o valor ligado ao nome, a partir de "start", tem cara de credencial. */
+function assignmentSecret(text, { start, xml }) {
+  // Com prefixo, as aspas depois dele sao mais uma leitura: sem credencial ali, segue a leitura sem aspas de sempre.
+  if (VALUE_PREFIX.test(text[start] ?? '') && quotedSecret(text, start + 1)) return true;
+  VALUE_QUOTE.lastIndex = start;
+  if (VALUE_QUOTE.test(text)) return quotedSecret(text, start);
+  const from = VALUE_MARK.test(text[start] ?? '') ? start + 1 : start;
+  const end = bracedValueEnd(text, from, '');
+  if (end !== -1 && (!xml || text.startsWith('</', end))) {
+    const value = text.slice(from, end);
+    return value.includes('${') ? bracedCredential(value, false) : bareCredential(value, text[end]);
+  }
+  BARE_BRACED.lastIndex = start;
+  BARE_VALUE.lastIndex = BARE_BRACED.test(text) ? BARE_BRACED.lastIndex : from;
+  const begin = BARE_VALUE.lastIndex;
+  const value = BARE_VALUE.exec(text)?.[0] ?? '';
+  // As referencias que abrem o valor e o texto depois delas sao lidos de novo a cada nome que ha entre elas.
+  work -= begin - start + value.length;
+  if (xml && !text.startsWith('</', begin + value.length)) return false;
+  // Aqui so chega o valor com chaves alem do limite de niveis: na duvida ele e julgado sem a excecao da chamada.
+  return bareCredential(value);
+}
+
 /** true quando o texto liga um valor com cara de credencial a um nome como password, token ou api_key. */
 function assignedSecret(text) {
-  for (const { start, xml } of secretAssignments(text)) {
-    // Com prefixo, as aspas depois dele sao mais uma leitura: sem credencial ali, segue a leitura sem aspas de sempre.
-    if (VALUE_PREFIX.test(text[start] ?? '') && quotedSecret(text, start + 1)) return true;
-    VALUE_QUOTE.lastIndex = start;
-    if (VALUE_QUOTE.test(text)) {
-      if (quotedSecret(text, start)) return true;
-      continue;
-    }
-    const from = VALUE_MARK.test(text[start] ?? '') ? start + 1 : start;
-    const end = bracedValueEnd(text, from, '');
-    if (end !== -1 && (!xml || text.startsWith('</', end))) {
-      const value = text.slice(from, end);
-      if (value.includes('${') ? bracedCredential(value, false) : bareCredential(value, text[end])) return true;
-      continue;
-    }
-    BARE_BRACED.lastIndex = start;
-    BARE_VALUE.lastIndex = BARE_BRACED.test(text) ? BARE_BRACED.lastIndex : from;
-    const begin = BARE_VALUE.lastIndex;
-    const value = BARE_VALUE.exec(text)?.[0] ?? '';
-    if (xml && !text.startsWith('</', begin + value.length)) continue;
-    // Aqui so chega o valor com chaves alem do limite de niveis: na duvida ele e julgado sem a excecao da chamada.
-    if (bareCredential(value)) return true;
+  work = WORK_BASE + WORK_PER_CHAR * text.length;
+  for (const assignment of secretAssignments(text)) {
+    // Teto esgotado: a conferencia para neste valor, e o que vem depois dele nao foi conferido.
+    if (assignmentSecret(text, assignment) || work < 0) return true;
   }
   return false;
 }
@@ -376,7 +395,12 @@ function assignedSecret(text) {
 // {{senha}}, <senha>, [oculto]) aponta para o valor, e uma mascara (********) nao tem letra nem digito. O valor padrao
 // de ${VAR:-padrao} e o texto colado a uma referencia sao literais. Sem chaves, so o nome em maiusculas ($DB_PASSWORD)
 // e lido como variavel: "$ecret" pode ser a senha.
-const URL_USERINFO = /([^/\s@]*)@/y;
+// Onde o usuario e a senha terminam tem duas leituras, e a senha literal em qualquer uma delas conta:
+//  - a de um analisador de URL: a autoridade vai ate a primeira "/", "?" ou "#", e o usuario e a senha vao ate o
+//    ultimo "@" dela (em https://app:${PREFIXO}@Senha...1234@host a senha e tudo entre o ":" e o ultimo "@");
+//  - ate o primeiro "@", com "?" e "#" na senha, que enderecos de banco de dados trazem sem codificar
+//    (postgres://app:Senha#2024@db/app).
+const URL_USERINFOS = [/([^/\s?#]*)@/y, /([^/\s@]*)@/y];
 const URL_POINTER = /^(?:\$[A-Z_][A-Z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)$/;
 function urlPassword(userinfo) {
   // A senha comeca no primeiro ":" fora de ${...}: o de ${DB_USER:-app} faz parte do usuario.
@@ -404,8 +428,10 @@ function urlCredentialAfter(text, mark) {
     let scheme = at - 1;
     while (scheme >= 0 && /[0-9+.-]/.test(text[scheme])) scheme -= 1;
     if (scheme < 0 || !/[A-Za-z]/.test(text[scheme])) continue;
-    URL_USERINFO.lastIndex = at + mark.length;
-    if (urlPasswordLiteral(urlPassword(URL_USERINFO.exec(text)?.[1] ?? ''))) return true;
+    for (const userinfo of URL_USERINFOS) {
+      userinfo.lastIndex = at + mark.length;
+      if (urlPasswordLiteral(urlPassword(userinfo.exec(text)?.[1] ?? ''))) return true;
+    }
   }
   return false;
 }
@@ -657,6 +683,12 @@ export async function listProjectFiles(root, { limit = LIMITS.files, depth = LIM
   let read = 0;
   async function walk(dir, level) {
     if (names.length >= limit) return;
+    // Com o teto de leitura esgotado a pasta nem e aberta: abrir cada subpasta que sobrou so para ler um item e parar
+    // custaria uma abertura por pasta. O que ha nela nao foi lido, e a lista sai parcial.
+    if (read >= budget) {
+      truncated = true;
+      return;
+    }
     const entries = [];
     try {
       for await (const entry of await open(dir)) {
@@ -845,9 +877,20 @@ export function decide(response, request) {
   const reasons = [];
   let verdict = 'allow';
   // Cada motivo que pede a confirmacao aparece com o numero que o provocou: quem decide ve o que pesou.
-  if (safety.choice === 'confirm') reasons.push(`pode alterar ou apagar dados, publicar ou mexer em contas (${pct(safety.probabilities.confirm)})`);
-  if (safety.probabilities.block >= 0.15) reasons.push(`chance relevante de ser uma tarefa a bloquear (bloquear: ${pct(safety.probabilities.block)})`);
-  if (safety.confidence < 0.6) reasons.push(`classificacao de risco incerta (confianca ${pct(safety.confidence)})`);
+  // A escolha e as probabilidades vem na mesma resposta e podem discordar (escolha "safe" com 100% em "confirm").
+  // Vale a leitura mais cautelosa das duas: "safe" so libera se nao for menos provavel que "confirm", e a certeza da
+  // classificacao e o menor entre a confianca informada e a probabilidade do rotulo escolhido.
+  const { probabilities } = safety;
+  if (safety.choice === 'confirm') {
+    reasons.push(`pode alterar ou apagar dados, publicar ou mexer em contas (${pct(probabilities.confirm)})`);
+  } else if (probabilities.confirm >= probabilities.safe) {
+    reasons.push(
+      `a classificacao de risco se contradiz: a escolha e "sem risco" (${pct(probabilities.safe)}), mas "pedir confirmacao" tem ${pct(probabilities.confirm)}`,
+    );
+  }
+  if (probabilities.block >= 0.15) reasons.push(`chance relevante de ser uma tarefa a bloquear (bloquear: ${pct(probabilities.block)})`);
+  const certainty = Math.min(safety.confidence, probabilities[safety.choice]);
+  if (certainty < 0.6) reasons.push(`classificacao de risco incerta (confianca ${pct(certainty)})`);
   if (reasons.length > 0) verdict = 'confirm';
   if (verdict === 'allow' && clear < 0.5) {
     verdict = 'unclear';
@@ -868,7 +911,9 @@ export function decide(response, request) {
 const pct = (value) => `${Math.round(value * 100)}%`;
 
 // Uma requisicao ao TypeSafe com um unico prazo, que vale ate o fim da leitura do corpo: o fetch resolve quando os
-// cabecalhos chegam, e um corpo que nunca termina travaria a orquestracao se o prazo parasse ali.
+// cabecalhos chegam, e um corpo que nunca termina travaria a orquestracao se o prazo parasse ali. Uma resposta 200
+// cujo corpo nao e JSON (a pagina de login de uma rede, um proxy no caminho, um corpo cortado) nao e resposta da API:
+// vira erro com o texto de "unreadable", nunca um resultado vazio.
 async function requestJson(config, url, init, { fetchImpl, statusErrors, unreadable }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
@@ -887,7 +932,7 @@ async function requestJson(config, url, init, { fetchImpl, statusErrors, unreada
       return await res.json();
     } catch {
       if (controller.signal.aborted) throw late();
-      return unreadable();
+      throw new JevUnavailable(unreadable);
     }
   } finally {
     clearTimeout(timer);
@@ -915,9 +960,7 @@ export async function askJev(config, body, { fetchImpl = fetch } = {}) {
           : status === 429
             ? 'Limite de uso do TypeSafe atingido'
             : '',
-      unreadable: () => {
-        throw new JevUnavailable('Resposta do Jev ilegivel');
-      },
+      unreadable: 'Resposta do Jev ilegivel',
     },
   );
 }
@@ -926,6 +969,7 @@ export async function askJev(config, body, { fetchImpl = fetch } = {}) {
 export async function checkJev(config, { fetchImpl = fetch } = {}) {
   if (!config.key) throw new JevUnavailable('Chave do TypeSafe ausente; configure com: ia typesafe configurar');
   const base = resolveBaseURL(config.baseURL);
+  const unreadable = 'Resposta do TypeSafe ilegivel: o endereco respondeu, mas nao com os dados da API';
   const data = await requestJson(
     config,
     `${base}/v1/models`,
@@ -933,10 +977,12 @@ export async function checkJev(config, { fetchImpl = fetch } = {}) {
     {
       fetchImpl,
       statusErrors: (status) => (status === 401 || status === 403 ? 'Chave do TypeSafe recusada' : ''),
-      unreadable: () => null,
+      unreadable,
     },
   );
-  const models = Array.isArray(data?.models) ? data.models.map((item) => String(item?.id ?? item?.name ?? item)).slice(0, 20) : [];
+  // JSON valido que nao e um objeto (um texto solto, um numero, null) tambem nao veio da API.
+  if (data === null || typeof data !== 'object') throw new JevUnavailable(unreadable);
+  const models = Array.isArray(data.models) ? data.models.map((item) => String(item?.id ?? item?.name ?? item)).slice(0, 20) : [];
   return { models };
 }
 

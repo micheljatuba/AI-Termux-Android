@@ -4,14 +4,42 @@ set -euo pipefail
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 setup_script="$project_root/scripts/setup-linux.sh"
 test_root="$(mktemp -d)"
+# Processos de mentira que o teste criou, como "PID:instante de inicio". O numero sozinho nao basta: depois que o
+# processo termina, o sistema pode dar o mesmo PID a outro, e a limpeza no fim mandaria SIGKILL a quem nao e do teste.
 fake_pids=()
+proc_start() {
+    local stat fields
+    { read -r stat < "/proc/$1/stat"; } 2> /dev/null || return 1
+    # O nome do processo, entre parenteses, pode ter espaco: o instante de inicio e o campo 22, o vigesimo depois dele.
+    read -r -a fields <<< "${stat##*) }"
+    printf '%s\n' "${fields[19]}"
+}
+track_fake_pid() {
+    fake_pids+=("$1:$(proc_start "$1" || true)")
+}
+# Para um processo que o teste ja encerrou e recolheu.
+forget_fake_pid() {
+    local entry kept=()
+    for entry in ${fake_pids[@]+"${fake_pids[@]}"}; do
+        [[ ${entry%%:*} == "$1" ]] || kept+=("$entry")
+    done
+    fake_pids=(${kept[@]+"${kept[@]}"})
+}
+kill_fake_pids() {
+    local entry pid started
+    for entry in ${fake_pids[@]+"${fake_pids[@]}"}; do
+        pid="${entry%%:*}"
+        started="${entry#*:}"
+        if [[ -n $started && "$(proc_start "$pid" || true)" == "$started" ]]; then
+            kill -KILL "$pid" 2> /dev/null || true
+        fi
+    done
+}
 cleanup_tests() {
     if [[ -n ${port_blocker:-} ]]; then
         kill "$port_blocker" 2> /dev/null || true
     fi
-    if ((${#fake_pids[@]} > 0)); then
-        kill -KILL "${fake_pids[@]}" 2> /dev/null || true
-    fi
+    kill_fake_pids
     if [[ -f ${panel_state:-/nonexistent}/webui.sh ]]; then
         run_panel_webui stop todos > /dev/null 2>&1 || true
     fi
@@ -638,6 +666,96 @@ run_panel_webui stop painel > /dev/null
 assert_equal "$(run_panel_webui status painel)" 'painel parado' 'reports the stopped panel'
 assert_equal "$(panel_status_code "$panel_url")" 000 'stops answering after the panel stops'
 
+# Um "ia web start" ou "ia web stop" por vez. Com a vez nas maos de outro (aqui, o proprio teste segura a trava), o
+# start espera em vez de iniciar um segundo processo ao lado do primeiro, e o "status", que so le, nao espera.
+web_lock="$panel_state/web/lock"
+lock_release="$test_root/lock-release"
+# Quem segura a trava e um processo do teste: ele entra na lista da limpeza e larga a trava sozinho depois de um minuto,
+# para um teste que falhe (ou seja morto) com a trava presa nao deixar ninguem esperando por ela, e nao escreve na
+# saida do teste, que quem a captura esperaria fechar.
+hold_web_lock() {
+    rm -f -- "$lock_release"
+    (
+        env PATH="$real_path" flock 9
+        for _ in {1..600}; do
+            [[ ! -e $lock_release ]] || break
+            sleep 0.1
+        done
+    ) 9> "$web_lock" > /dev/null 2>&1 &
+    lock_holder=$!
+    track_fake_pid "$lock_holder"
+    for _ in {1..100}; do
+        env PATH="$real_path" flock -n "$web_lock" true 2> /dev/null || return 0
+        sleep 0.05
+    done
+    fail_test 'the test could not hold the start/stop lock'
+}
+release_web_lock() {
+    : > "$lock_release"
+    wait "$lock_holder"
+    forget_fake_pid "$lock_holder"
+}
+hold_web_lock
+# Com um segundo de prazo, um "status" que esperasse a vez desistiria com erro em vez de responder.
+assert_equal "$(TERMUX_AI_WEB_LOCK_WAIT=1 run_panel_webui status painel 2>&1)" 'painel parado' \
+    'status does not wait for a start or stop in progress'
+run_panel_webui start painel > "$test_root/lock-start.log" 2>&1 &
+lock_start=$!
+sleep 1.5
+if compgen -G "$panel_state/web/*.pid" > /dev/null; then
+    fail_test 'a start did not wait for another start or stop to finish'
+fi
+kill -0 "$lock_start" 2> /dev/null || fail_test "a start gave up instead of waiting its turn: $(< "$test_root/lock-start.log")"
+release_web_lock
+wait "$lock_start" || fail_test "the start that waited its turn failed: $(< "$test_root/lock-start.log")"
+grep -Fq "painel iniciado em 127.0.0.1:$panel_port" "$test_root/lock-start.log" \
+    || fail_test "the start that waited its turn did not start the panel: $(< "$test_root/lock-start.log")"
+# Os servicos seguem ativos depois do script e nao ficam com a trava: o proximo start ou stop nao espera por eles.
+env PATH="$real_path" flock -n "$web_lock" true || fail_test 'a running service kept the start/stop lock'
+# Quem nao consegue a vez no prazo desiste com um erro claro, sem mexer em nada.
+hold_web_lock
+TERMUX_AI_WEB_LOCK_WAIT=1 expect_failure 'a stop ignored a start or stop still in progress' run_panel_webui stop painel
+grep -Fq 'ainda esta em andamento' "$test_root/expected-failure.log" \
+    || fail_test "the stop that gave up did not say why: $(< "$test_root/expected-failure.log")"
+kill -0 "$(< "$panel_state/web/painel.pid")" 2> /dev/null || fail_test 'a stop that did not get its turn stopped the panel anyway'
+release_web_lock
+run_panel_webui stop painel > /dev/null
+
+# Onde o flock nao funciona nao ha trava, e outro "ia web start painel" pode iniciar o painel entre a conferencia e a
+# subida desta chamada. Se uma atualizacao troca um arquivo logo depois, a identidade lida por esta chamada e a do
+# codigo novo, que o processo (iniciado pela outra) nao carregou. So quem iniciou o processo grava a identidade.
+solo_bin="$test_root/solo-bin"
+solo_done="$test_root/solo-done"
+real_cat="$(PATH="$real_path" command -v cat)"
+mkdir -p "$solo_bin"
+printf '%s\n' '#!/usr/bin/env bash' 'exit 1' > "$solo_bin/flock"
+# A outra chamada entra quando esta le os arquivos do painel para calcular a identidade, ja depois de ter visto o
+# painel parado; a atualizacao vem logo em seguida, antes da leitura.
+cat > "$solo_bin/cat" <<EOF
+#!/usr/bin/env bash
+if [[ ! -e "$solo_done" && "\$*" == *server.mjs* ]]; then
+    : > "$solo_done"
+    (cd "$panel_work" && env HOME="$panel_home" PATH="$real_path" TERMUX_AI_PANEL_PORT="$panel_port" \\
+        TERMUX_AI_PANEL_TTYD_PORT="$panel_ttyd_port" bash "$panel_state/webui.sh" start painel) > "$test_root/solo-other.log" 2>&1
+    printf '\n<!-- atualizacao logo depois da subida -->\n' >> "$panel_state/hub/index.html"
+fi
+exec "$real_cat" "\$@"
+EOF
+chmod +x "$solo_bin/flock" "$solo_bin/cat"
+solo_out="$(cd "$panel_work" && env HOME="$panel_home" PATH="$solo_bin:$real_path" TERMUX_AI_PANEL_PORT="$panel_port" \
+    TERMUX_AI_PANEL_TTYD_PORT="$panel_ttyd_port" bash "$panel_state/webui.sh" start painel)"
+[[ -e $solo_done ]] || fail_test 'the other start during a panel start was not simulated'
+grep -Fq "painel iniciado em 127.0.0.1:$panel_port" "$test_root/solo-other.log" \
+    || fail_test "the other start did not start the panel: $(< "$test_root/solo-other.log")"
+grep -Fq 'painel ja esta ativo' <<< "$solo_out" || fail_test "the start found no panel started by the other one: $solo_out"
+assert_equal "$(< "$panel_state/web/painel.build")" "$panel_build_js" 'keeps the build recorded by the start that created the panel'
+grep -Fq "$panel_notice" <<< "$solo_out" || fail_test "a start over a panel created by another start did not warn about the update: $solo_out"
+grep -Fxq "Painel: $panel_url" <<< "$solo_out" || fail_test 'the start over a panel created by another start lost its link'
+# O registro e o do codigo que o processo carregou: com os arquivos de volta ao que eram, o aviso some.
+update_out="$(HOME="$panel_home" PATH="$real_path" bash "$setup_script" install-assets "$project_root")"
+[[ -z $update_out ]] || fail_test "the panel created by the other start was still reported as outdated: $update_out"
+run_panel_webui stop painel > /dev/null
+
 env PATH="$real_path" node -e 'require("node:net").createServer().listen(Number(process.argv[1]), "127.0.0.1");' "$panel_port" &
 port_blocker=$!
 for _ in {1..40}; do
@@ -716,7 +834,7 @@ run_panel_webui stop terminal > /dev/null
 # PID reaproveitado: o arquivo aponta para um processo vivo que nao e o servico. Ele nao conta como ativo nem e encerrado.
 env PATH="$real_path" sleep 300 &
 unrelated_pid=$!
-fake_pids+=("$unrelated_pid")
+track_fake_pid "$unrelated_pid"
 printf '%s\n' "$unrelated_pid" > "$panel_state/web/terminal.pid"
 status_out="$(run_panel_webui status terminal)"
 grep -Fxq 'terminal parado' <<< "$status_out" || fail_test "a foreign process counted as the terminal: $status_out"
@@ -724,6 +842,8 @@ terminal_out="$(run_panel_webui stop terminal)"
 grep -Fxq 'terminal nao esta ativo.' <<< "$terminal_out" || fail_test "stop acted on a foreign process: $terminal_out"
 kill -0 "$unrelated_pid" 2> /dev/null || fail_test 'stop killed a process that is not the terminal'
 kill "$unrelated_pid" 2> /dev/null || true
+wait "$unrelated_pid" 2> /dev/null || true
+forget_fake_pid "$unrelated_pid"
 (
     cd "$panel_work"
     env HOME="$panel_home" PATH="$real_path" nohup bash "$panel_home/.local/bin/ttyd" -i lo -p 7680 -W -O -m 1 \
@@ -779,7 +899,7 @@ fake_process() {
     done
     [[ -s $pid_file ]] || fail_test "the stand-in process did not start: $name"
     fake_pid="$(< "$pid_file")"
-    fake_pids+=("$fake_pid")
+    track_fake_pid "$fake_pid"
     for _ in {1..50}; do
         cmdline="$(tr '\0' ' ' < "/proc/$fake_pid/cmdline" 2> /dev/null || true)"
         if [[ $cmdline == "$name "* ]]; then

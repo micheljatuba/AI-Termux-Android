@@ -90,7 +90,16 @@ alcanca `127.0.0.1`. Por isso:
 - o painel confere `Host` e `Origin`, e o EmbeddingGemma confere `Host`, contra
   DNS rebinding; requisicoes com corpo que nao seja JSON sao recusadas;
 - um servico de versao anterior que ainda rode sem token e encerrado e reiniciado
-  com token no proximo `ia web start`.
+  com token no proximo `ia web start`;
+- um `ia web start` ou `ia web stop` roda por vez (trava `flock` em
+  `~/.local/share/termux-ai/web/lock`). Dois ao mesmo tempo viam ambos o
+  servico parado e iniciavam dois processos: o que perdia a porta encerrava, e
+  o arquivo de PID podia ficar com o PID dele, deixando o outro ativo e fora do
+  alcance do `ia web stop`. Quem nao consegue a vez em 2 minutos desiste com
+  um erro, sem mexer em nada. Onde o `flock` nao funcionar o comando segue sem
+  a trava, como antes dela; nesse caso so a chamada que iniciou o processo do
+  painel grava com que codigo ele subiu, para o aviso de painel desatualizado
+  nao sumir por engano.
 
 Quem tiver o link com token controla os agentes e os terminais: trate-o como uma
 senha. O historico do navegador guarda o link; para trocar o token, siga a secao
@@ -108,7 +117,8 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   alem da profundidade ou pasta que nao pode ser lida), isso e dito ao Jev.
   Para montar essa lista sao lidos no maximo 5 mil itens, somando todas as
   pastas: uma pasta com dezenas de milhares de arquivos nao e carregada na
-  memoria para dela sairem 300 nomes, e a lista sai marcada como parcial;
+  memoria para dela sairem 300 nomes, e a lista sai marcada como parcial.
+  Atingido esse numero, as pastas que sobraram nem sao abertas;
 - o pedido escolhido a mao (comparar, pipeline, maestro) e conferido antes
   da consulta ao Jev: agente desconhecido ou nao instalado, comparacao com um
   agente so ou etapa invalida param ali, sem enviar a tarefa nem os nomes de
@@ -117,6 +127,13 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
 - cada motivo de um pedido de confirmacao aparece com o numero que o
   provocou. Uma tarefa com 20% de chance de ser das que devem ser bloqueadas
   mostra esses 20%, e nao so a confianca alta da classificacao;
+- a resposta de risco traz a escolha e a probabilidade de cada rotulo, e as
+  duas podem discordar (escolha "sem risco" com 100% em "pedir
+  confirmacao"). Vale a leitura mais cautelosa: a escolha "sem risco" so
+  libera quando ela nao e menos provavel que "pedir confirmacao", e a
+  certeza usada e a menor entre a confianca informada e a probabilidade do
+  rotulo escolhido. Uma resposta que se contradiz pede confirmacao e mostra
+  os dois numeros; o bloqueio continua vindo antes de tudo;
 - a verificacao de segredos nos nomes nao usa esses limites de envio: ela
   confere o nome de tudo o que aparece na pasta (arquivos, pastas, itens
   ocultos, arquivos de credencial e atalhos), em qualquer profundidade, ate
@@ -297,7 +314,12 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   colado a uma referencia (`${DB_PASSWORD}S3cret`) e o valor padrao
   (`${DB_PASSWORD:-postgres}`) contam, e a senha comeca no primeiro `:` fora
   de `${...}` (o de `${DB_USER:-app}` faz parte do usuario). Sem chaves, so o
-  nome em maiusculas e lido como variavel: `$ecret` pode ser a senha e conta;
+  nome em maiusculas e lido como variavel: `$ecret` pode ser a senha e conta.
+  Com mais de um `@`, o usuario e a senha vao ate o ultimo `@` antes da
+  primeira `/`, `?` ou `#`, como um analisador de URL le: em
+  `https://app:${PREFIXO}@Senha2024@host` a senha e `${PREFIXO}@Senha2024`,
+  e o texto literal dela conta. A leitura ate o primeiro `@` tambem vale,
+  porque aceita `?` e `#` na senha (`postgres://app:Senha#2024@db`);
 - limites conhecidos dessa deteccao, que e uma lista de formatos e nao uma
   garantia: valor com menos de 20 caracteres, senha com espacos, nome de
   campo fora da lista (`password`, `passwd`, `senha`, `secret`, `token`,
@@ -370,17 +392,34 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   Limites: isso
   nao foi validado com um Hermes de verdade (a leitura foi do codigo-fonte
   da versao 1.0.6); uma pasta de trabalho configurada no proprio Hermes
-  (`terminal.cwd`) continua valendo; e os outros agentes leem o projeto por
-  desenho, com as ferramentas de rede que a CLI de cada um tiver;
+  (`terminal.cwd`) continua valendo; os outros agentes leem o projeto por
+  desenho, com as ferramentas de rede que a CLI de cada um tiver; e tudo isso
+  vale para a orquestracao (`ia orquestrar` e a aba Orquestrar do painel). A
+  sessao interativa do Hermes (`ia hermes`, a opcao do menu ou um cartao do
+  painel) abre na pasta escolhida, com as ferramentas dele;
 - no painel, a confirmacao vale so para o que foi mostrado: o mesmo pedido,
   a mesma pasta e a mesma lista de modelos dos agentes que participam. Se a
   lista mudar entre o aviso e a confirmacao (outro modelo, outra ordem, lista
   apagada ou criada), o codigo antigo nao serve e a decisao e refeita: sem
   isso a tarefa iria para um modelo, e no OpenCode para um provedor, que nao
-  estava em vigor quando a pessoa confirmou. No terminal a lista e lida uma
-  vez, antes da decisao, e e essa que a execucao usa;
-- a busca percorre o texto uma vez so, entao uma tarefa enorme colada ou
-  recebida por pipe nao trava o terminal nem o painel;
+  estava em vigor quando a pessoa confirmou. Isso vale tambem quando a
+  decisao refeita libera o pedido: uma confirmacao que nao vale mais (vencida,
+  ja usada, ou de outro pedido ou outra lista) nunca inicia uma execucao. O
+  pedido volta com a decisao nova para confirmar ou, se ela libera, com o
+  aviso para enviar de novo. No terminal a lista e lida uma vez, antes da
+  decisao, e e essa que a execucao usa;
+- a busca de segredos tem trabalho limitado, entao uma tarefa enorme colada ou
+  recebida por pipe nao trava o terminal nem o painel. No terminal, a entrada
+  padrao e lida ate 1 MB e a tarefa acima de 32 KB para antes da busca, em
+  todos os comandos (no painel o pedido ja era validado antes). As regras
+  percorrem o texto uma vez; a que le o valor ligado a um nome de segredo
+  parte de cada nome e anda ate o fim do valor, e num texto montado para isso
+  (centenas de nomes de segredo dentro das chaves de um mesmo valor, sem
+  espaco) essas leituras passariam umas por cima das outras, com o tempo
+  crescendo com o quadrado do tamanho. Elas tem um teto de trabalho
+  proporcional ao tamanho do texto, com folga de mais de dez vezes sobre o que
+  um texto comum gasta. Esgotado o teto, a busca para e o texto conta como
+  segredo: o que nao foi conferido nao segue;
 - no terminal, as opcoes de escolha manual (`-a`, `-j`, `-e`, `-c`, `-n`)
   valem so no modo a que pertencem. Em outro modo, inclusive no auto, o
   comando para antes de consultar o Jev em vez de ignora-las: quem passa

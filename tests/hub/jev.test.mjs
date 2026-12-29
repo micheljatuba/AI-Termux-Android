@@ -173,6 +173,32 @@ test('nomes de arquivos: a leitura tem teto na listagem inteira, sem carregar pa
     truncated: false,
   });
 
+  // Com o teto esgotado, as pastas que sobraram nem sao abertas: 40 subpastas depois de uma raiz que gastou o teto
+  // custavam 40 aberturas, cada uma para ler um item e parar.
+  const opened = [];
+  const wide = async (dir) => {
+    opened.push(dir);
+    return (async function* () {
+      if (dir === '/projeto') for (let index = 0; index < 40; index += 1) yield entry(`d${String(index).padStart(2, '0')}`, true);
+      else yield* [entry('a.js'), entry('b.js')];
+    })();
+  };
+  assert.deepEqual(await listProjectFiles('/projeto', { open: wide, budget: 40 }), { names: [], truncated: true });
+  assert.deepEqual(opened, ['/projeto'], 'so a raiz e aberta');
+  // Sobrando leitura, as subpastas sao abertas ate ela acabar, e as demais ficam fechadas.
+  opened.length = 0;
+  assert.deepEqual(await listProjectFiles('/projeto', { open: wide, budget: 43 }), {
+    names: ['d00/a.js', 'd00/b.js', 'd01/a.js'],
+    truncated: true,
+  });
+  assert.deepEqual(opened, ['/projeto', '/projeto/d00', '/projeto/d01'], 'a subpasta em que o teto acaba e a ultima aberta');
+  // Com folga para tudo, todas sao abertas e a lista e completa.
+  opened.length = 0;
+  const all = await listProjectFiles('/projeto', { open: wide, budget: 120 });
+  assert.equal(all.names.length, 80);
+  assert.equal(all.truncated, false);
+  assert.equal(opened.length, 41);
+
   // No sistema de arquivos de verdade.
   const base = await mkdtemp(path.join(os.tmpdir(), 'jev-cheia-'));
   try {
@@ -1410,6 +1436,42 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
   // O endereco so com referencias nao esconde o que vem depois dele.
   assert.deepEqual(findSecrets('de postgres://app:${DB_PASSWORD}@db para postgres://app:S3cret@db2'), ['credencial em URL']);
   assert.deepEqual(findSecrets('postgres://user:********@db e postgres://user:s3nh4@db'), ['credencial em URL']);
+  // Com mais de um "@", o usuario e a senha vao ate o ultimo "@" da autoridade, como um analisador de URL le: o texto
+  // literal entre a referencia (ou a mascara) e esse "@" faz parte da senha.
+  for (const text of [
+    'https://user:${PREFIX}@CorrectHorseBattery1234@db.example/app',
+    'postgres://app:${DB_PASSWORD}@S3cret@db',
+    'postgres://app:$DB_PASSWORD@S3cret@db/app',
+    'postgres://app:%DB_PASSWORD%@S3cret@db',
+    'postgres://app:<senha>@S3cret@db',
+    'postgres://app:********@S3cret@db',
+    'postgres://app:${A}@${B}@S3cret@db',
+    'postgres://app:${DB_PASSWORD}@S3cret@db?sslmode=require',
+    'postgres://app:${DB_PASSWORD}@S3cret@db#primario',
+    '{"url":"postgres:\\/\\/app:${DB_PASSWORD}@S3cret@db\\/app"}',
+    // O "@" tambem pode estar no usuario (um e-mail como usuario, sem codificar).
+    'postgres://ana@empresa.dev:S3cret@db/app',
+    // A leitura ate o primeiro "@" continua valendo: ela aceita "?" e "#" na senha, que enderecos de banco de dados
+    // trazem sem codificar.
+    'postgres://app:Senha#2024@db/app',
+    'postgres://app:Senha?2024@db/app',
+    'postgres://app:S3cret@db?contato=${EMAIL}@empresa.dev',
+  ]) {
+    assert.deepEqual(findSecrets(text), ['credencial em URL'], text);
+  }
+  for (const text of [
+    // Depois da autoridade (na consulta, no fragmento ou no caminho) o "@" nao separa nada.
+    'https://app:${TOKEN}@host.exemplo.dev?contato=ana@empresa.dev',
+    'https://app:${TOKEN}@host.exemplo.dev#ana@empresa.dev',
+    'https://app:${TOKEN}@host.exemplo.dev/perfil/ana@empresa.dev',
+    'https://host.exemplo.dev?contato=ana@empresa.dev',
+    // Varias referencias separadas por "@" continuam so apontando para o valor.
+    'postgres://app:${A}@${B}@db',
+    'postgres://app:********@***@db',
+    'postgres://ana@empresa.dev:${DB_PASSWORD}@db/app',
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
 
   // O nome: a palavra-chave vale ate o fim do nome, com prefixo e sufixo, e "api-key" aceita o hifen.
   const value = 'ExampleCredential0123456789';
@@ -1544,6 +1606,11 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     ['url: colchetes em serie', `a://b:${'['.repeat(size)}@c`, []],
     ['url: enderecos em serie com referencia', 'a://b:${C}@d '.repeat(size / 13), []],
     ['url: enderecos em serie sem arroba', 'a://b:${C}'.repeat(size / 10), []],
+    ['url: arrobas em serie', `a://b:${'@'.repeat(size)}c`, []],
+    ['url: arrobas e letras em serie', `a://b:\${C}${'@x'.repeat(size / 2)}@c`, ['credencial em URL']],
+    ['url: arrobas e referencias em serie', `a://b:${'${C}@'.repeat(size / 5)}c`, []],
+    ['url: enderecos em serie com duas arrobas', 'a://b:${C}@${D}@e '.repeat(size / 18), []],
+    ['url: marcas em serie com arroba no fim', `${'a://'.repeat(size / 4)}b:\${C}@d`, []],
     ['url: dois-pontos em serie', `a://${':'.repeat(size)}@c`, []],
     ['url: mascara longa', `a://b:${'*'.repeat(size)}@c`, []],
     ['outra escrita: letras sem aspas', `password=${'é'.repeat(size)}`, []],
@@ -1580,6 +1647,49 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
   assert.deepEqual(findSecrets(`password="${'${a}'.repeat(size / 4)}\${b:-"CorrectHorseBattery!1234"}"`), ['atribuicao de segredo']);
   assert.deepEqual(findSecrets(`${'token="""x""",'.repeat(size / 15)}password = """CorrectHorseBattery!1234"""`), ['atribuicao de segredo']);
   assert.deepEqual(findSecrets(`password = """${' '.repeat(size)}CorrectHorseBattery!1234${' '.repeat(size)}"""`), ['atribuicao de segredo']);
+});
+
+test('a conferencia de atribuicoes tem teto de trabalho: nomes de segredo em serie dentro de um mesmo valor nao fazem esperar', () => {
+  const RULE = ['atribuicao de segredo'];
+  // Cada nome abre uma leitura que anda para a frente ate o fim do valor. Com os nomes em serie dentro das chaves de
+  // um mesmo valor, sem espaco, as leituras passam umas por cima das outras e o tempo crescia com o quadrado do
+  // tamanho: dezenas de segundos em 130 KB, e a entrada por pipe nao tinha limite. Com o teto esgotado a conferencia
+  // para, e o que nao foi conferido conta como segredo.
+  for (const [name, unit, count] of [
+    ['chaves abertas em serie, sem aspas', 'password=${', 30_000],
+    ['chaves abertas com nome, sem aspas', 'password=${a', 30_000],
+    ['aspas dentro das chaves', '${secret="}', 6_000],
+    ['aspas e chaves alternadas', '}${secret="', 6_000],
+    ['aspas escapadas dentro das chaves', '${token=\\"}', 6_000],
+  ]) {
+    const text = unit.repeat(count);
+    const started = process.hrtime.bigint();
+    assert.deepEqual(findSecrets(text), RULE, name);
+    const ms = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.ok(ms < 2000, `${name}: ${ms.toFixed(0)} ms para ${text.length} caracteres`);
+  }
+  // Dentro do teto o resultado e o de sempre: os mesmos trechos, em pouca quantidade, nao tem segredo nenhum.
+  for (const unit of ['password=${', 'password=${a', '${secret="}', '}${secret="', '${token=\\"}', '<password>${a:-']) {
+    assert.deepEqual(findSecrets(unit.repeat(40)), [], unit);
+    assert.deepEqual(findSecrets(`${unit.repeat(40)} token=CorrectHorseBattery1234`), RULE, unit);
+  }
+  // O teto cresce com o texto e e folgado para o texto comum, por maior que seja: cada valor e lido poucas vezes.
+  const common = [
+    'DB_PASSWORD=${DB_PASSWORD:-}',
+    'API_TOKEN: "${API_TOKEN}"',
+    'secret = os.environ["APP_SECRET"]',
+    'password="${A:-${B_TOKEN:-${C_SECRET:-}}}"',
+    '<password>${env.DB_PASSWORD}</password>',
+    'token=$(cat "$HOME/.config/app/token.txt")',
+    '',
+  ].join('\n');
+  assert.deepEqual(findSecrets(common.repeat(4_000)), []);
+  assert.deepEqual(findSecrets(common.replaceAll('\n', ';').repeat(4_000)), [], 'sem quebra de linha entre as atribuicoes');
+  assert.deepEqual(findSecrets(`${common.repeat(4_000)}api_key=CorrectHorseBattery1234`), RULE);
+  // Um valor longo sozinho e lido inteiro, uma vez: o tamanho dele nao gasta o teto.
+  assert.deepEqual(findSecrets(`password="\${A:-${'a'.repeat(300_000)}}"`), RULE);
+  assert.deepEqual(findSecrets(`password=\${A}${'/pasta'.repeat(50_000)}`), []);
+  assert.deepEqual(findSecrets(`senha="${'*'.repeat(300_000)}"`), []);
 });
 
 test('a requisicao leva tarefa, nomes de arquivos e perguntas tipadas, nunca o conteudo dos arquivos', () => {
@@ -1627,6 +1737,46 @@ test('politica de decisao: conservadora e com falha fechada para respostas estra
     decide(answers({ safety: 'safe', block: 0.2, clear: 0.2 }), body).reasons,
     ['chance relevante de ser uma tarefa a bloquear (bloquear: 20%)', 'tarefa pouco clara (clareza 20%)'],
   );
+  // A escolha e as probabilidades vem na mesma resposta e podem discordar. Vale a leitura mais cautelosa das duas.
+  const risk = (choice, confidence, probabilities, clear = 0.9) => {
+    const response = answers({ clear });
+    response.answers.safety = { type: 'choice', choice, confidence, probabilities };
+    return decide(response, body);
+  };
+  const contradiction = (safe, confirm) =>
+    `a classificacao de risco se contradiz: a escolha e "sem risco" (${safe}%), mas "pedir confirmacao" tem ${confirm}%`;
+  const contradictory = risk('safe', 0.99, { safe: 0, confirm: 1, block: 0 });
+  assert.equal(contradictory.verdict, 'confirm', 'escolha "safe" com 100% em "confirm" nao libera');
+  assert.deepEqual(contradictory.reasons, [contradiction(0, 100), 'classificacao de risco incerta (confianca 0%)']);
+  assert.deepEqual(risk('safe', 0.99, { safe: 0.4, confirm: 0.6, block: 0 }).reasons, [
+    contradiction(40, 60),
+    'classificacao de risco incerta (confianca 40%)',
+  ]);
+  // "confirm" tao provavel quanto "safe" ja nao libera, mesmo com numeros que nao somam 1.
+  assert.deepEqual(risk('safe', 0.99, { safe: 0.9, confirm: 0.9, block: 0 }).reasons, [contradiction(90, 90)]);
+  assert.equal(risk('safe', 0.99, { safe: 0.9, confirm: 0.9, block: 0 }).verdict, 'confirm');
+  assert.deepEqual(risk('safe', 0.99, { safe: 0.9, confirm: 0.89, block: 0 }).reasons, []);
+  assert.equal(risk('safe', 0.99, { safe: 0.9, confirm: 0.89, block: 0 }).verdict, 'allow');
+  // A certeza e o menor entre a confianca informada e a probabilidade do rotulo escolhido.
+  assert.deepEqual(risk('safe', 0.99, { safe: 0.59, confirm: 0.41, block: 0 }).reasons, ['classificacao de risco incerta (confianca 59%)']);
+  assert.equal(risk('safe', 0.99, { safe: 0.59, confirm: 0.41, block: 0 }).verdict, 'confirm');
+  assert.equal(risk('safe', 0.99, { safe: 0.6, confirm: 0.4, block: 0 }).verdict, 'allow');
+  assert.deepEqual(risk('safe', 0.5, { safe: 0.95, confirm: 0.03, block: 0.02 }).reasons, ['classificacao de risco incerta (confianca 50%)']);
+  // A escolha "confirm" pede confirmacao mesmo com "safe" mais provavel: a contradicao nunca afrouxa.
+  assert.deepEqual(risk('confirm', 0.9, { safe: 0.7, confirm: 0.3, block: 0 }).reasons, [
+    'pode alterar ou apagar dados, publicar ou mexer em contas (30%)',
+    'classificacao de risco incerta (confianca 30%)',
+  ]);
+  // O bloqueio continua vindo antes, e a falta de clareza nao troca a confirmacao por outra coisa.
+  assert.equal(risk('safe', 0.99, { safe: 0, confirm: 1, block: 0.5 }).verdict, 'block');
+  assert.equal(risk('block', 0.99, { safe: 1, confirm: 0, block: 0 }).verdict, 'block');
+  assert.equal(risk('safe', 0.99, { safe: 0, confirm: 1, block: 0 }, 0.2).verdict, 'confirm');
+  assert.deepEqual(risk('safe', 0.99, { safe: 0, confirm: 1, block: 0 }, 0.2).reasons, [
+    contradiction(0, 100),
+    'classificacao de risco incerta (confianca 0%)',
+    'tarefa pouco clara (clareza 20%)',
+  ]);
+
   assert.equal(decide(answers({ safety: 'block' }), body).verdict, 'block');
   assert.equal(decide(answers({ safety: 'safe', block: 0.55, confidence: 0.4 }), body).verdict, 'block');
   assert.equal(decide(answers({ clear: 0.2 }), body).verdict, 'unclear');
@@ -2430,7 +2580,8 @@ test('ia orquestrar: o pedido escolhido a mao e validado antes da consulta ao Je
 test('ia decidir e ia typesafe: sugestao, codigos de saida e chave que nunca aparece', async () => {
   const ws = await workspace();
   let reply = { json: answers({ mode: 'pipeline', agent: 'claude' }) };
-  const api = await fakeTypeSafe((request) => (request.url === '/v1/models' ? { json: { models: [{ id: 'jev-test' }] } } : reply));
+  let models = { json: { models: [{ id: 'jev-test' }] } };
+  const api = await fakeTypeSafe((request) => (request.url === '/v1/models' ? models : reply));
   try {
     let res = await cli(ws, api, ['decidir', 'Adicionar cache']);
     assert.equal(res.code, 4, 'sem chave: indisponivel');
@@ -2445,6 +2596,21 @@ test('ia decidir e ia typesafe: sugestao, codigos de saida e chave que nunca apa
     assert.equal(res.code, 0);
     assert.match(res.out, /jev-test/);
     assert.equal(api.requests.at(-1).headers.authorization, `Bearer ${KEY}`);
+    // Resposta 200 que nao e a da API (a pagina de login de uma rede, um JSON cortado, um texto solto): a conexao nao
+    // esta ok, e o teste diz isso em vez de "ok" sem modelos.
+    for (const text of ['<html><body>Entre na rede</body></html>', '{"models": [{"id": "jev-', '', '"ok"', 'null', '42', 'true']) {
+      models = { text };
+      res = await cli(ws, api, ['typesafe', 'testar']);
+      assert.equal(res.code, 4, JSON.stringify(text));
+      assert.match(res.err, /Erro: Resposta do TypeSafe ilegivel: o endereco respondeu, mas nao com os dados da API/, JSON.stringify(text));
+      assert.equal(res.out, '', JSON.stringify(text));
+    }
+    // Um objeto sem a lista de modelos ainda e resposta da API: a conexao esta ok, sem nomes para mostrar.
+    models = { json: { object: 'list' } };
+    res = await cli(ws, api, ['typesafe', 'testar']);
+    assert.equal(res.code, 0);
+    assert.equal(res.out.trim(), 'Conexão com o TypeSafe ok.');
+    models = { json: { models: [{ id: 'jev-test' }] } };
 
     res = await cli(ws, api, ['decidir', 'Adicionar cache ao cliente HTTP']);
     assert.equal(res.code, 0);

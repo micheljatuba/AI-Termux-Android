@@ -585,6 +585,10 @@ pedem a sua confirmacao:
 - uma resposta do Jev fora do formato esperado, incluindo uma avaliacao de risco
   sem a probabilidade de cada rotulo.
 
+Uma avaliacao de risco que se contradiz (a escolha diz "sem risco" e as
+probabilidades da mesma resposta dizem "pedir confirmacao") pede confirmacao e
+mostra os dois numeros: vale sempre a leitura mais cautelosa.
+
 No painel, as instrucoes das etapas personalizadas do pipeline sao avaliadas
 junto com a tarefa, e o "seguir mesmo assim" vale so para o pedido e a decisao
 mostrados na tela: se a tarefa mudar, a pergunta volta. Cada instrucao tem ate
@@ -658,8 +662,12 @@ oficial do Hermes no Linux; se ele ja estiver instalado, usa `hermes update`.
 o Hermes nao responde. `ia hermes` abre o agente na pasta atual, assim como a
 opcao `10` do menu; sem a instalacao, o comando apenas avisa como instalar.
 
-No painel e na orquestracao, o Hermes usa so as ferramentas `web` e `search`
-e roda numa pasta vazia, fora do projeto: ele nao le nem altera os arquivos.
+Na orquestracao (`ia orquestrar` e a aba **Orquestrar** do painel), o Hermes
+usa so as ferramentas `web` e `search` e roda numa pasta vazia, fora do
+projeto: ele nao le nem altera os arquivos. Isso nao vale para a sessao
+interativa: `ia hermes`, a opcao `10` do menu e um cartao do Hermes no painel
+abrem o agente na pasta escolhida, com as ferramentas dele, como os outros
+agentes.
 Quando o pedido traz respostas de outros agentes (juiz de uma comparacao,
 integracao do maestro, etapas seguintes de um pipeline) ou uma subtarefa
 escrita por um coordenador que le arquivos, ele roda sem nenhuma ferramenta

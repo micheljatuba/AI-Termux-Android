@@ -98,7 +98,12 @@ function decorate(session, now) {
   return { ...session, idleSec, state };
 }
 
+// Um pedido que traz uma confirmacao que nao vale (vencida, ja usada, ou dada para outro pedido ou outra lista de
+// modelos) nunca inicia uma execucao: quem confirma acha que esta aceitando a decisao que viu, e o que rodaria ja e
+// outra coisa. Ele recebe a decisao nova para confirmar, quando ha uma, ou o pedido para enviar de novo.
 const STALE_CONFIRMATION =
+  'A confirmação não vale mais (venceu, já foi usada ou o pedido mudou, o que inclui a lista de modelos). Nada foi executado; envie o pedido de novo.';
+const STALE_JEV_OFF =
   'A confirmação não vale mais (venceu, já foi usada ou o pedido mudou) e o Jev foi desligado nesse meio tempo. Nada foi executado; envie o pedido de novo.';
 
 export function createHub({
@@ -298,6 +303,7 @@ export function createHub({
       // So o Jev desligado de proposito roda sem a verificacao local de segredo. Uma confirmacao so existe para uma
       // decisao tomada com o Jev ativo: desliga-lo durante a espera nao dispensa a verificacao.
       let jevActive = true;
+      const offered = confirmed != null && confirmed !== false;
       const confirmation = redeemConfirmation(confirmed, requestKey);
       if (!confirmation) {
         const verdict = await gate({ task, dir, agents });
@@ -305,7 +311,7 @@ export function createHub({
           // O pedido trouxe uma confirmacao que nao vale (vencida, ja usada ou de outro pedido), entao houve um aviso
           // de uma decisao tomada com o Jev ativo, e a pessoa acha que esta confirmando aquela decisao. Tratar isso
           // como pedido novo com o Jev desligado iniciaria a execucao sem a verificacao local de segredos.
-          if (confirmed != null && confirmed !== false) return sendJson(res, 409, { error: STALE_CONFIRMATION, jev: 'stale' });
+          if (offered) return sendJson(res, 409, { error: STALE_JEV_OFF, jev: 'stale' });
           jevActive = false;
         } else {
           const message = describeGate(verdict);
@@ -315,6 +321,10 @@ export function createHub({
           if (needsConfirmation) {
             return sendJson(res, 409, { error: message, jev: 'confirm', confirm: issueConfirmation(requestKey, verdict.unverifiedId ?? '') });
           }
+          // A decisao nova libera o pedido, mas ele chegou como confirmacao de um aviso que ja nao vale. Se a lista de
+          // modelos mudou depois do aviso, a tarefa iria para outro modelo (no OpenCode, outro provedor) sem que a
+          // pessoa visse: o pedido volta, e enviado de novo, sem confirmacao, segue pela decisao em vigor.
+          if (offered) return sendJson(res, 409, { error: STALE_CONFIRMATION, jev: 'stale' });
         }
       }
       if (jevActive) {

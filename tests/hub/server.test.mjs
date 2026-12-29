@@ -1321,10 +1321,12 @@ test('painel: lista de modelos ilegivel interrompe antes de consultar o Jev e se
 test('painel: a confirmacao vale so para a lista de modelos que estava em vigor quando a decisao foi mostrada', async () => {
   const seen = [];
   let policy = { claude: ['opus', 'sonnet'] };
+  let verdict = { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+  const allowed = { status: 'decided', decision: { verdict: 'allow', route: {}, reasons: [] } };
   const env = await setup({
     gate: async (request) => {
       seen.push(request);
-      return { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+      return verdict;
     },
     modelPolicy: async () => policy,
   });
@@ -1365,6 +1367,42 @@ test('painel: a confirmacao vale so para a lista de modelos que estava em vigor 
       assert.equal(started.status, 202, `confirmacao dada com a lista nova: ${label}`);
       assert.deepEqual(await modelsOf(started.json.id), after);
     }
+
+    // A lista muda depois do aviso e a decisao nova libera o pedido: a confirmacao antiga nao inicia a execucao com a
+    // lista que a pessoa nao viu. Nada roda; o pedido enviado de novo, sem confirmacao, segue pela decisao em vigor.
+    for (const stale of ['asked', 'codigo-inventado', true, 0, '']) {
+      policy = { claude: ['opus', 'sonnet'] };
+      verdict = { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+      const warned = await post(spec);
+      assert.equal(warned.status, 409);
+      policy = { claude: ['haiku'] };
+      verdict = allowed;
+      const consulted = seen.length;
+      const calls = env.agentCalls.length;
+      const runs = (await env.api('GET', '/api/runs')).json.runs.length;
+      const refused = await post({ ...spec, confirmed: stale === 'asked' ? warned.json.confirm : stale });
+      assert.equal(refused.status, 409, `liberado agora, com uma confirmacao que nao vale: ${JSON.stringify(stale)}`);
+      assert.equal(refused.json.jev, 'stale');
+      assert.equal(refused.json.confirm, undefined, 'sem codigo novo: nao ha decisao a confirmar');
+      assert.match(refused.json.error, /confirmação não vale mais.*lista de modelos.*Nada foi executado; envie o pedido de novo/);
+      assert.doesNotMatch(refused.json.error, /Jev foi desligado/);
+      assert.equal(seen.length, consulted + 1, 'a decisao e refeita com a lista nova');
+      assert.equal(env.agentCalls.length, calls, 'nenhum agente roda');
+      assert.equal((await env.api('GET', '/api/runs')).json.runs.length, runs, 'nenhuma execucao e criada');
+      // O codigo antigo foi gasto na tentativa, e continua sem valer mesmo com a lista de volta ao que era.
+      if (stale === 'asked') {
+        policy = { claude: ['opus', 'sonnet'] };
+        assert.equal((await post({ ...spec, confirmed: warned.json.confirm })).status, 409);
+      }
+      // Enviado de novo, sem confirmacao: a decisao em vigor libera, e a execucao usa a lista em vigor.
+      policy = { claude: ['haiku'] };
+      for (const none of [undefined, null, false]) {
+        const started = await post(none === undefined ? spec : { ...spec, confirmed: none });
+        assert.equal(started.status, 202, JSON.stringify(none));
+        assert.deepEqual(await modelsOf(started.json.id), { claude: ['haiku'] });
+      }
+    }
+    verdict = { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
 
     // A lista de um agente que nao participa do pedido nao muda o que sera executado: a confirmacao continua valendo.
     policy = { claude: ['opus'] };

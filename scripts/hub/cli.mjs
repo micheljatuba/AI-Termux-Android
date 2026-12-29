@@ -21,7 +21,7 @@ import {
   saveJevConfig,
 } from './jev.mjs';
 import { clearModelPolicy, loadModelPolicy, updateModelPolicy, withAgentModels } from './models.mjs';
-import { Orchestrator } from './orchestrator.mjs';
+import { Orchestrator, TASK_BYTES, TASK_TOO_LARGE } from './orchestrator.mjs';
 import { HubError, clampInt } from './util.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -146,10 +146,19 @@ const OPTIONS = {
   help: { type: 'boolean' },
 };
 
-async function readStdin() {
+// A entrada padrao e lida ate um teto: um arquivo enorme mandado por engano (ia orquestrar ... < dump.sql) nao e
+// carregado inteiro na memoria. O teto fica bem acima do limite da tarefa, que e conferido depois, sem os espacos das
+// pontas.
+const STDIN_BYTES = 1024 * 1024;
+export async function readStdin(input = process.stdin, limit = STDIN_BYTES) {
   const chunks = [];
-  for await (const chunk of process.stdin) chunks.push(chunk);
-  return Buffer.concat(chunks).toString('utf8');
+  let size = 0;
+  for await (const chunk of input) {
+    size += chunk.length;
+    if (size > limit) throw new HubError(413, `A entrada padrão é grande demais (máximo ${Math.round(limit / 1024)} KB)`);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks.map((chunk) => (typeof chunk === 'string' ? Buffer.from(chunk) : chunk))).toString('utf8');
 }
 
 async function askYesNo(question) {
@@ -602,6 +611,9 @@ export async function run(
       warn('Erro: informe a tarefa (argumentos ou entrada padrão com "-").');
       return 2;
     }
+    // Antes da verificacao de segredos e da consulta ao Jev, em todos os comandos (o modo auto e o "decidir" nao
+    // montam o pedido antes): uma tarefa acima do limite nao rodaria, e conferir um texto enorme so faria esperar.
+    if (Buffer.byteLength(prompt) > TASK_BYTES) throw new HubError(400, TASK_TOO_LARGE);
 
     const dir = path.resolve(cwd, values.pasta ?? '.');
     if (!(await stat(dir).then((info) => info.isDirectory(), () => false))) {

@@ -407,6 +407,11 @@ function integrationPrompt(task, tasks) {
   );
 }
 
+// Limite de tamanho da tarefa. Quem recebe o texto de fora (a linha de comando, pela entrada padrao) confere antes de
+// qualquer outra leitura dele: a verificacao de segredos percorre o texto inteiro.
+export const TASK_BYTES = LIMITS.task;
+export const TASK_TOO_LARGE = 'A tarefa é grande demais (máximo 32 KB)';
+
 // Valida e normaliza o pedido de uma execucao.
 export function normalizeSpec(spec, installed) {
   const fail = (message) => {
@@ -417,7 +422,7 @@ export function normalizeSpec(spec, installed) {
   if (!MODES.includes(mode)) fail('Modo inválido: use comparar, pipeline ou maestro');
   const prompt = typeof spec.prompt === 'string' ? spec.prompt.trim() : '';
   if (!prompt) fail('Escreva a tarefa para os agentes');
-  if (Buffer.byteLength(prompt) > LIMITS.task) fail('A tarefa é grande demais (máximo 32 KB)');
+  if (Buffer.byteLength(prompt) > LIMITS.task) fail(TASK_TOO_LARGE);
 
   const ready = new Set(installed);
   const pick = (id, label) => {

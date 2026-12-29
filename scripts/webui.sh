@@ -39,21 +39,43 @@ service_pid() {
     printf '%s\n' "$pid"
 }
 
+# Um "ia web start" ou "ia web stop" por vez. Dois ao mesmo tempo liam ambos "servico parado" e cada um iniciava um
+# processo: o que perdia a porta encerrava, e o arquivo de PID podia ficar com o PID dele, deixando o outro ativo e
+# fora do alcance do "ia web stop". A trava e do kernel (flock): cai sozinha quando este script termina, mesmo morto a
+# forca, e nao e herdada pelos servicos, que seguem ativos depois dele (start_service fecha o descritor 9 para eles).
+# Onde o flock nao existe ou nao funciona, o script segue sem a trava, como antes dela.
+web_lock_wait="${TERMUX_AI_WEB_LOCK_WAIT:-120}"
+hold_web_lock() {
+    local status=0
+    command -v flock >/dev/null 2>&1 || return 0
+    { exec 9> "$web_dir/lock"; } 2>/dev/null || return 0
+    flock -w "$web_lock_wait" -E 75 9 2>/dev/null || status=$?
+    (( status != 0 )) || return 0
+    exec 9>&-
+    # 75 e o prazo esgotado; qualquer outro erro e um flock que nao serve neste sistema.
+    (( status == 75 )) || return 0
+    fail 'outro "ia web start" ou "ia web stop" ainda esta em andamento; espere ele terminar e tente de novo.'
+}
+
+# service_started diz se o processo ativo foi iniciado por esta chamada (1) ou se ja estava la (0).
+service_started=0
 start_service() {
     local name="$1" expected="$2" port="$3" log_file="$web_dir/$1.log" pid_file="$web_dir/$1.pid"
     shift 3
     local pid=''
+    service_started=0
     if pid="$(service_pid "$name" "$expected")"; then
         printf '%s ja esta ativo (PID %s, porta %s).\n' "$name" "$pid" "$port"
         return 0
     fi
     rm -f -- "$pid_file"
-    nohup "$@" </dev/null >"$log_file" 2>&1 &
+    nohup "$@" </dev/null >"$log_file" 2>&1 9>&- &
     pid=$!
     printf '%s\n' "$pid" > "$pid_file.next"
     mv -f -- "$pid_file.next" "$pid_file"
     for _ in {1..30}; do
         if service_pid "$name" "$expected" >/dev/null; then
+            service_started=1
             printf '%s iniciado em 127.0.0.1:%s (PID %s).\n' "$name" "$port" "$pid"
             return 0
         fi
@@ -280,6 +302,12 @@ start_panel() {
         drop_panel_ttyd
         return 1
     fi
+    # Sem a trava (flock indisponivel), outro "ia web start" pode ter iniciado o painel depois da conferencia la em
+    # cima. O processo ativo nao e o desta chamada, e a identidade lida aqui pode ser a de um codigo que ele nao
+    # carregou: nada e gravado, e o painel e tratado como um que ja estava ativo.
+    if (( ! service_started )); then
+        was_active=1
+    fi
     if ! panel_ready "$token"; then
         if service_pid painel "$panel_pattern" >/dev/null; then
             printf '%s\n' 'O painel esta ativo, mas nao respondeu com o token atual; se o token foi trocado, execute: ia web stop' >&2
@@ -411,6 +439,10 @@ case "$action" in
         ;;
     *) fail 'Uso interno: webui.sh {start|stop|status} [padrao|painel|terminal|embedding|todos]' ;;
 esac
+# So o que inicia ou encerra servicos espera a vez; "status" apenas le.
+if [[ $action != status ]]; then
+    hold_web_lock
+fi
 
 case "$action:$target" in
     start:padrao|start:todos) start_default "$target" ;;
