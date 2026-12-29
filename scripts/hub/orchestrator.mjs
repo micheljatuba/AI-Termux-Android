@@ -502,9 +502,15 @@ export class Orchestrator extends EventEmitter {
     return run;
   }
 
-  start(spec) {
-    const { prompt, options } = normalizeSpec(spec, this.installedAgents());
+  /** O que seria executado: valida o pedido como o "start" e devolve a tarefa e as opcoes normalizadas, sem iniciar nada. */
+  plan(spec) {
+    const planned = normalizeSpec(spec, this.installedAgents());
     if (!spec.dir || typeof spec.dir !== 'string') throw new HubError(400, 'Pasta de trabalho ausente');
+    return planned;
+  }
+
+  start(spec) {
+    const { prompt, options } = this.plan(spec);
     const run = {
       id: randomId(),
       rev: 0,

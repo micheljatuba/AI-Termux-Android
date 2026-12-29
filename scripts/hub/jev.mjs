@@ -82,16 +82,20 @@ function assignedSecret(text) {
   return false;
 }
 
-// esquema://usuario:senha@ : parte de cada "://" em vez de testar um esquema a cada caractere.
-const URL_USERINFO = /[^/\s:@]+:[^/\s@]+@/y;
+// esquema://usuario:senha@ : parte de cada "://" em vez de testar um esquema a cada caractere. O usuario pode ser
+// vazio (redis://:senha@host) e as barras podem vir escapadas, como em JSON (https:\/\/usuario:senha@host).
+const URL_USERINFO = /[^/\s:@]*:[^/\s@]+@/y;
 function urlCredential(text) {
-  for (let at = text.indexOf('://'); at !== -1; at = text.indexOf('://', at + 3)) {
+  return urlCredentialAfter(text, '://') || urlCredentialAfter(text, ':\\/\\/');
+}
+function urlCredentialAfter(text, mark) {
+  for (let at = text.indexOf(mark); at !== -1; at = text.indexOf(mark, at + mark.length)) {
     // O esquema e letra seguida de letras, digitos, "+", "." ou "-", em maiusculas ou minusculas (HTTPS:// e o mesmo
     // endereco que https://): andando para tras, a primeira letra encontrada o confirma.
     let scheme = at - 1;
     while (scheme >= 0 && /[0-9+.-]/.test(text[scheme])) scheme -= 1;
     if (scheme < 0 || !/[A-Za-z]/.test(text[scheme])) continue;
-    URL_USERINFO.lastIndex = at + 3;
+    URL_USERINFO.lastIndex = at + mark.length;
     if (URL_USERINFO.test(text)) return true;
   }
   return false;
@@ -479,6 +483,26 @@ async function logDecision(files, entry) {
   }
 }
 
+async function scanSecrets(text, dir) {
+  const { names, truncated } = await listProjectFiles(dir);
+  return { names, truncated, secrets: findSecrets(`${text}\n${names.join('\n')}`) };
+}
+
+/**
+ * So a verificacao local de segredos (tarefa e nomes de arquivos), sem consultar o Jev. Serve para conferir de novo
+ * na hora de executar: entre a decisao e a execucao ha uma espera (confirmacao, plano) em que a pasta pode ter ganho
+ * um arquivo com segredo no nome, e segredo nao tem atalho. Vazio com o Jev desligado de proposito, como no gateTask.
+ */
+export async function localSecrets({ task, dir, state, env = process.env }) {
+  const config = await loadJevConfig({ state, env });
+  if (!config.configError && !config.enabled) return [];
+  return (await scanSecrets(String(task ?? ''), dir)).secrets;
+}
+
+/** Texto para quando a nova verificacao acha um segredo que nao estava la na hora da decisao. */
+export const describeLateSecret = (secrets) =>
+  `Depois da decisão do Jev, a tarefa ou um nome de arquivo da pasta passou a conter algo que parece um segredo (${secrets.join(', ')}). Nada foi executado; remova-o e tente de novo.`;
+
 /**
  * Decide se uma tarefa segue para os agentes.
  * status: disabled | secret | unavailable | decided (com decision.verdict allow/confirm/unclear/block)
@@ -488,9 +512,8 @@ export async function gateTask({ task, dir, agents, state, env = process.env, fe
   // So o desligado de proposito pula a frente de decisao. Configuracao ilegivel segue adiante.
   if (!config.configError && !config.enabled && !force) return { status: 'disabled' };
   const text = String(task ?? '');
-  const { names, truncated } = await listProjectFiles(dir);
   // Segredo vem antes de qualquer "indisponivel": indisponivel aceita confirmacao, segredo nao aceita.
-  const secrets = findSecrets(`${text}\n${names.join('\n')}`);
+  const { names, truncated, secrets } = await scanSecrets(text, dir);
   if (secrets.length > 0) return { status: 'secret', secrets };
   if (config.configError) return { status: 'unavailable', reason: config.configError };
   // O Jev so avalia o que cabe no limite. Um texto maior teria um trecho executado sem avaliacao: sem decisao.
@@ -537,11 +560,12 @@ export function describeGate(result) {
 
 /**
  * Todo o texto que os agentes vao executar: a tarefa e as instrucoes das etapas personalizadas do pipeline.
- * E isso que a frente de decisao avalia, nao so a tarefa principal. So a etapa "custom" executa a propria instrucao;
- * um texto que sobrou numa etapa de outro tipo nao roda e por isso nao sai do aparelho.
+ * E isso que a frente de decisao avalia, nao so a tarefa principal. So a etapa "custom" de um pipeline executa a
+ * propria instrucao; um texto que sobrou numa etapa de outro tipo, ou etapas que sobraram num pedido de outro modo,
+ * nao rodam e por isso nao saem do aparelho.
  */
-export function taskText({ prompt, steps } = {}) {
-  const stages = (Array.isArray(steps) ? steps : [])
+export function taskText({ mode, prompt, steps } = {}) {
+  const stages = (mode === 'pipeline' && Array.isArray(steps) ? steps : [])
     .map((step, index) => ({ index, text: step?.role === 'custom' && typeof step.prompt === 'string' ? step.prompt.trim() : '' }))
     .filter((stage) => stage.text);
   return [String(prompt ?? ''), ...stages.map((stage) => `Instrucao da etapa ${stage.index + 1}: ${stage.text}`)].join('\n\n');

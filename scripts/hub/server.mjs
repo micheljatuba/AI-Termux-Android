@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describeAgents, findExecutable } from './agents.mjs';
-import { describeGate, gateTask, taskText } from './jev.mjs';
+import { describeGate, describeLateSecret, gateTask, localSecrets, taskText } from './jev.mjs';
 import { loadModelPolicy } from './models.mjs';
 import { Orchestrator } from './orchestrator.mjs';
 import { SESSION_NAME, Sessions, readMemInfo } from './sessions.mjs';
@@ -110,6 +110,7 @@ export function createHub({
   now = () => Math.floor(Date.now() / 1000),
   memInfo = readMemInfo,
   gate = async () => ({ status: 'disabled' }),
+  secretCheck = async () => [],
   modelPolicy = async () => ({}),
 }) {
   if (!/^[0-9a-f]{32,128}$/.test(token ?? '')) throw new Error('Token invalido: use de 32 a 128 caracteres hexadecimais');
@@ -279,12 +280,21 @@ export function createHub({
       // Modelos permitidos vem so da configuracao local, nunca do navegador. Lidos antes da consulta ao Jev e do uso
       // do codigo de confirmacao: com a lista ilegivel a execucao para aqui, sem enviar a tarefa nem gastar o codigo.
       const models = await modelPolicy();
+      // A frente de decisao avalia o que sera executado de fato. O pedido e validado antes (um pedido invalido para
+      // aqui, sem envio) e o texto vem do pedido normalizado: etapas que sobraram de outro modo nao rodam e por isso
+      // nao saem do aparelho.
+      const planned = orchestrator.plan({ ...spec, dir, models });
+      const task = taskText({ mode: planned.options.mode, prompt: planned.prompt, steps: planned.options.steps });
       // A confirmacao fica presa ao pedido e a decisao que a pessoa viu: o Jev nao e consultado de novo (a segunda
       // resposta poderia ser outra, nunca mostrada), e um pedido diferente exige nova decisao.
       const requestKey = digest(JSON.stringify([spec, dir])).toString('hex');
-      if (!redeemConfirmation(confirmed, requestKey)) {
-        // Avalia tudo o que os agentes vao executar: a tarefa e as instrucoes das etapas personalizadas.
-        const verdict = await gate({ task: taskText(body), dir, agents });
+      if (redeemConfirmation(confirmed, requestKey)) {
+        // Segredo nao tem atalho: a pasta pode ter ganho um arquivo com segredo no nome depois da decisao mostrada.
+        // A verificacao local e repetida aqui, sem nova consulta ao Jev.
+        const secrets = await secretCheck({ task, dir });
+        if (secrets.length > 0) return sendJson(res, 403, { error: describeLateSecret(secrets), jev: 'blocked' });
+      } else {
+        const verdict = await gate({ task, dir, agents });
         if (verdict.status !== 'disabled') {
           const message = describeGate(verdict);
           const blocked = verdict.status === 'secret' || (verdict.status === 'decided' && verdict.decision.verdict === 'block');
@@ -460,6 +470,7 @@ async function main() {
     html: await readFile(path.join(HERE, 'index.html'), 'utf8'),
     version: env.TERMUX_AI_VERSION || 'dev',
     gate: (request) => gateTask({ ...request, state, env }),
+    secretCheck: (request) => localSecrets({ ...request, state, env }),
     modelPolicy: () => loadModelPolicy(state),
   });
   await new Promise((resolve, reject) => {

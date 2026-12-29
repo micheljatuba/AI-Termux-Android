@@ -490,8 +490,12 @@ Aceitam modelo: Claude Code
 provedor/modelo`). O modo auto exige o Jev ativo e segue em **somente leitura**:
 os agentes propoem, voce aplica.
 
-Dois limites do modo auto:
+Tres limites do modo auto:
 
+- **O plano e do Jev e do coordenador.** As opcoes de escolha manual (`-a`,
+  `-j`, `-e`, `-c`, `-n`) nao valem no auto: o comando para em vez de ignora-las,
+  para a tarefa nao ir a um agente que voce quis deixar de fora. Para escolher
+  os agentes, use `comparar`, `pipeline` ou `maestro`.
 - **Sem decisao do Jev, nao ha plano.** Se o Jev estiver fora do ar ou a chave
   for recusada, o modo auto para, mesmo com `--sem-jev`. Escolha o modo voce
   mesmo (`comparar`, `pipeline` ou `maestro`) ou tente de novo.

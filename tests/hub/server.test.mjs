@@ -74,7 +74,7 @@ function fakeSessions() {
   };
 }
 
-async function setup({ ttydPort = 1, runAgent, gate, modelPolicy } = {}) {
+async function setup({ ttydPort = 1, runAgent, gate, modelPolicy, secretCheck } = {}) {
   const base = await realpath(await mkdtemp(path.join(os.tmpdir(), 'hub-srv-')));
   const root = path.join(base, 'projetos');
   await mkdir(path.join(root, 'app', 'src'), { recursive: true });
@@ -108,6 +108,7 @@ async function setup({ ttydPort = 1, runAgent, gate, modelPolicy } = {}) {
     ttydPort,
     ...(gate ? { gate } : {}),
     ...(modelPolicy ? { modelPolicy } : {}),
+    ...(secretCheck ? { secretCheck } : {}),
   });
   await new Promise((resolve) => hub.server.listen(0, '127.0.0.1', resolve));
   const port = hub.server.address().port;
@@ -828,6 +829,106 @@ test('frente de decisao (Jev) no servidor: bloqueio recusa, confirmacao vale so 
 
     answer = decided('allow');
     assert.equal((await env.api('POST', '/api/runs', { body: spec })).status, 202);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('painel: o Jev avalia so o que sera executado, e um pedido invalido nem e enviado', async () => {
+  const seen = [];
+  const env = await setup({
+    gate: async (request) => {
+      seen.push(request);
+      return { status: 'disabled' };
+    },
+  });
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  // A tela guardava as etapas do pipeline anterior e as manda junto com um pedido de outro modo.
+  const steps = [
+    { role: 'plan', agent: 'claude' },
+    { role: 'custom', agent: 'copilot', prompt: 'instrucao privada de um pipeline antigo' },
+  ];
+  try {
+    for (const body of [
+      { mode: 'compare', prompt: '  Explique o projeto  ', dir: 'app', agents: ['claude', 'copilot'], steps },
+      { mode: 'maestro', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'], coordinator: 'claude', steps },
+    ]) {
+      assert.equal((await post(body)).status, 202, body.mode);
+      assert.equal(seen.at(-1).task, 'Explique o projeto', `${body.mode}: etapas que nao rodam nao saem do aparelho`);
+    }
+    // No pipeline a instrucao personalizada roda, entao e avaliada; a de outro tipo de etapa, nao.
+    const kept = [
+      { role: 'plan', agent: 'claude', prompt: 'texto que sobrou numa etapa de planejamento' },
+      { role: 'custom', agent: 'copilot', prompt: '  liste os riscos  ' },
+    ];
+    assert.equal((await post({ mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: kept })).status, 202);
+    assert.equal(seen.at(-1).task, 'Explique o projeto\n\nInstrucao da etapa 2: liste os riscos');
+
+    // Um pedido que nao pode rodar para na validacao, antes de qualquer envio.
+    const consulted = seen.length;
+    for (const body of [
+      { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude'] },
+      { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'agy'] },
+      { mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [{ role: 'custom', agent: 'claude', prompt: 'so uma etapa' }] },
+      { mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [...kept, { role: 'custom', agent: 'claude', prompt: '   ' }] },
+      { mode: 'maestro', prompt: 'Explique o projeto', dir: 'app', agents: [] },
+      { mode: 'inexistente', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] },
+      { mode: 'compare', prompt: '   ', dir: 'app', agents: ['claude', 'copilot'] },
+    ]) {
+      assert.equal((await post(body)).status, 400, JSON.stringify(body));
+    }
+    assert.equal(seen.length, consulted, 'pedido invalido: o Jev nao e consultado');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('painel: a confirmacao nao libera um segredo que apareceu depois da decisao', async () => {
+  const seen = [];
+  const checked = [];
+  let late = [];
+  let answer = { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+  const env = await setup({
+    gate: async (request) => {
+      seen.push(request);
+      return answer;
+    },
+    secretCheck: async (request) => {
+      checked.push(request);
+      return late;
+    },
+  });
+  const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  try {
+    let asked = await post(spec);
+    assert.equal(asked.status, 409);
+    assert.equal(checked.length, 0, 'na primeira avaliacao a verificacao ja e a do Jev');
+    // Entre o aviso e o "seguir mesmo assim", um arquivo com token no nome aparece na pasta.
+    late = ['token GitHub'];
+    const consulted = seen.length;
+    const blocked = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(blocked.status, 403, 'segredo nao tem atalho, nem com a confirmacao ja dada');
+    assert.equal(blocked.json.jev, 'blocked');
+    assert.match(blocked.json.error, /Depois da decisão do Jev/);
+    assert.match(blocked.json.error, /token GitHub/);
+    assert.match(blocked.json.error, /Nada foi executado/);
+    assert.deepEqual(checked.at(-1), { task: 'Explique o projeto', dir: path.join(env.root, 'app') }, 'confere a mesma tarefa e a mesma pasta');
+    assert.equal(seen.length, consulted, 'sem nova consulta ao Jev');
+    assert.equal(env.agentCalls.length, 0);
+    assert.deepEqual((await env.api('GET', '/api/runs')).json.runs, []);
+
+    // Removido o arquivo, a confirmacao antiga ja foi gasta: pede outra, e ela segue.
+    late = [];
+    assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 409);
+    asked = await post(spec);
+    assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 202);
+
+    // Tarefa liberada sem confirmacao: so a verificacao do Jev, uma vez.
+    answer = { status: 'disabled' };
+    const verified = checked.length;
+    assert.equal((await post(spec)).status, 202);
+    assert.equal(checked.length, verified);
   } finally {
     await env.cleanup();
   }

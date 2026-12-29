@@ -483,3 +483,86 @@ test('lista de modelos ilegivel: nada roda nem sai do aparelho ate ela ser refei
     await env.cleanup();
   }
 });
+
+test('opcoes de escolha manual fora do seu modo sao recusadas, nao ignoradas', async () => {
+  const env = await setup({ answer: jev({ mode: 'maestro', agent: 'claude' }) });
+  let fetched = 0;
+  const fetchImpl = async () => {
+    fetched += 1;
+    throw new Error('a tarefa nao deveria sair do aparelho');
+  };
+  try {
+    await env.enable();
+    // "auto -a claude" seguia com todos os agentes instalados: a tarefa ia a provedores que a pessoa tentou excluir.
+    const refused = [
+      [['auto', '-a', 'claude', '--sim', 'Revisar o login'], /-a\/--agentes não vale em "auto" e não seria respeitada/],
+      [['auto', '-j', 'claude', '--sim', 'x'], /-j\/--juiz não vale em "auto"/],
+      [['auto', '-c', 'claude', '--sim', 'x'], /-c\/--coordenador não vale em "auto"/],
+      [['auto', '-e', 'planejar:claude', '--sim', 'x'], /-e\/--etapas não vale em "auto"/],
+      [['auto', '-n', '2', '--sim', 'x'], /-n\/--max-tarefas não vale em "auto"/],
+      [['auto', '-a', 'claude', '-n', '2', '--sim', 'x'], /-a\/--agentes, -n\/--max-tarefas não valem em "auto" e não seriam respeitadas/],
+      [['pipeline', '-a', 'claude', 'x'], /-a\/--agentes não vale em "pipeline"/],
+      [['pipeline', '-j', 'claude', 'x'], /-j\/--juiz não vale em "pipeline"/],
+      [['pipeline', '-c', 'claude', 'x'], /-c\/--coordenador não vale em "pipeline"/],
+      [['comparar', '-a', 'claude,copilot', '-c', 'claude', 'x'], /-c\/--coordenador não vale em "comparar"/],
+      [['comparar', '-e', 'planejar:claude', 'x'], /-e\/--etapas não vale em "comparar"/],
+      [['comparar', '-n', '2', 'x'], /-n\/--max-tarefas não vale em "comparar"/],
+      [['maestro', '-a', 'claude', '-j', 'claude', 'x'], /-j\/--juiz não vale em "maestro"/],
+      [['maestro', '-e', 'planejar:claude', 'x'], /-e\/--etapas não vale em "maestro"/],
+      [['decidir', '-a', 'claude', 'x'], /-a\/--agentes não vale em "decidir"/],
+    ];
+    for (const [argv, message] of refused) {
+      const res = await env.call(argv, { fetchImpl });
+      assert.equal(res.code, 2, argv.join(' '));
+      assert.match(res.err, message, argv.join(' '));
+      assert.match(res.err, /nada foi executado/, argv.join(' '));
+      assert.equal(res.calls.length, 0, argv.join(' '));
+    }
+    assert.match((await env.call(['auto', '-a', 'claude', '--sim', 'x'], { fetchImpl })).err, /use comparar, pipeline ou maestro/);
+    assert.equal(fetched, 0, 'recusado antes de consultar o Jev: a tarefa nao sai do aparelho');
+
+    // As opcoes do proprio modo continuam valendo, e so os agentes escolhidos recebem a tarefa.
+    const agentsOf = (res) => [...new Set(res.calls.map((request) => request.agent))].sort();
+    let res = await env.call(['maestro', '-a', 'claude', '-c', 'claude', '-n', '1', 'Mapear o projeto']);
+    assert.equal(res.code, 0);
+    assert.deepEqual(agentsOf(res), ['claude']);
+    res = await env.call(['pipeline', '-e', 'planejar:claude,revisar:claude', 'Adicionar cache']);
+    assert.equal(res.code, 0);
+    assert.deepEqual(agentsOf(res), ['claude']);
+    res = await env.call(['comparar', '-a', 'claude,copilot', '-j', 'claude', 'Qual abordagem?']);
+    assert.equal(res.code, 0);
+    assert.deepEqual(agentsOf(res), ['claude', 'copilot']);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('segredo que aparece na pasta entre a decisao do Jev e a execucao impede a execucao', async () => {
+  const env = await setup({ answer: jev({ mode: 'maestro', agent: 'claude', safety: 'confirm' }) });
+  const leaked = path.join(path.dirname(env.state), 'work', `ghp_${'a'.repeat(36)}.txt`);
+  // A pessoa le o aviso do Jev e responde; nesse meio tempo, um arquivo com token no nome aparece na pasta.
+  const answering = { stdinIsTTY: true, ask: async () => (await writeFile(leaked, 'x'), true) };
+  try {
+    await env.enable();
+    for (const argv of [['comparar', 'Explique o projeto'], ['auto', 'Explique o projeto']]) {
+      const res = await env.call(argv, answering);
+      assert.equal(res.code, 3, argv[0]);
+      assert.match(res.err, /Depois da decisão do Jev/, argv[0]);
+      assert.match(res.err, /token GitHub/, argv[0]);
+      assert.match(res.err, /Nada foi executado/, argv[0]);
+      assert.equal(res.calls.length, 0, `${argv[0]}: nenhum agente roda`);
+      await rm(leaked);
+    }
+    // Sem o arquivo, a mesma resposta segue.
+    let res = await env.call(['comparar', 'Explique o projeto'], { stdinIsTTY: true, ask: async () => true });
+    assert.equal(res.code, 0);
+    assert.ok(res.calls.length > 0);
+    // So o Jev desligado de proposito roda sem essa verificacao.
+    await writeFile(leaked, 'x');
+    await saveJevConfig(env.state, { enabled: false });
+    res = await env.call(['comparar', 'Explique o projeto']);
+    assert.equal(res.code, 0);
+  } finally {
+    await env.cleanup();
+  }
+});

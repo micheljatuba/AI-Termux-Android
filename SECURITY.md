@@ -139,15 +139,29 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   aspas (`API_KEY=...`) e cabecalhos `Bearer`, inclusive valores com pontuacao
   (`!`, `@`, `#`, `$`, `&`) e com escapes (`\"`, `\!`). Referencias como
   `${VAR}`, `<sua-chave>` e valores mascarados (`********`) nao contam;
+- credencial em endereco (`esquema://usuario:senha@host`) e detectada com o
+  esquema em maiusculas ou minusculas, com o usuario vazio
+  (`redis://:senha@host`) e com as barras escapadas de JSON (`https:\/\/...`);
 - limites conhecidos dessa deteccao, que e uma lista de formatos e nao uma
-  garantia: valor com menos de 20 caracteres, senha com espacos e nome de
+  garantia: valor com menos de 20 caracteres, senha com espacos, nome de
   campo fora da lista (`password`, `passwd`, `senha`, `secret`, `token`,
-  `api_key`) passam. Nao cole credenciais na tarefa;
+  `api_key`) e senha passada como opcao de comando separada por espaco
+  (`--password valor`) passam. Nao cole credenciais na tarefa;
+- segredo nao tem atalho em nenhum momento: a verificacao local (tarefa e
+  nomes de arquivos) e repetida na hora de executar, depois da confirmacao no
+  painel ou da pergunta no terminal, sem nova consulta ao Jev. Um arquivo com
+  token no nome que aparecer na pasta nesse intervalo impede a execucao;
 - a busca percorre o texto uma vez so, entao uma tarefa enorme colada ou
   recebida por pipe nao trava o terminal nem o painel;
-- no painel, a avaliacao cobre a tarefa e as instrucoes das etapas
-  personalizadas (o texto de uma etapa de outro tipo nao roda e nao e
-  enviado), e a confirmacao e um codigo de uso unico, com validade de 5
+- no terminal, as opcoes de escolha manual (`-a`, `-j`, `-e`, `-c`, `-n`)
+  valem so no modo a que pertencem. Em outro modo, inclusive no auto, o
+  comando para antes de consultar o Jev em vez de ignora-las: quem passa
+  `-a claude` nao tem a tarefa enviada a outros provedores;
+- no painel, o Jev avalia exatamente o que sera executado: o pedido e
+  validado antes do envio (um pedido invalido nao sai do aparelho) e so entram
+  a tarefa e as instrucoes das etapas personalizadas de um pipeline. O texto
+  de uma etapa de outro tipo, ou etapas que sobraram num pedido de outro
+  modo, nao rodam e nao sao enviados. A confirmacao e um codigo de uso unico, com validade de 5
   minutos, preso ao pedido e a decisao mostrados: o servidor nao aceita um
   "confirmado" generico nem reaproveita o codigo em outro pedido;
 - a decisao e um filtro adicional, **nao uma garantia**: a classificacao de um

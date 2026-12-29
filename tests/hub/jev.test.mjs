@@ -17,6 +17,7 @@ import {
   gateTask,
   listProjectFiles,
   loadJevConfig,
+  localSecrets,
   saveJevConfig,
   saveJevKey,
   taskText,
@@ -239,6 +240,12 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
     'Postgres://app:s3nh4@db.exemplo.dev/app',
     'Git+SSH://deploy:pw@git.exemplo.dev/repo.git',
     'X1.2://a:b@c',
+    // Usuario vazio, como nos enderecos de conexao do Redis.
+    'redis://:CorrectHorseBattery!1234@localhost:6379',
+    'amqp://:pw@fila.exemplo.dev',
+    // Barras escapadas, como em JSON gerado por outras ferramentas.
+    String.raw`{"url":"https:\/\/usuario:senha@git.exemplo.dev\/repo.git"}`,
+    String.raw`REDIS:\/\/:pw@localhost`,
   ]) {
     assert.deepEqual(findSecrets(text), ['credencial em URL'], text);
   }
@@ -251,6 +258,11 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
     'HTTPS://EXEMPLO.DEV:8443/CAMINHO', // em maiusculas, porta continua nao sendo senha
     '://a:b@c',
     'http://a b:c@d', // espaco interrompe
+    'redis://:@localhost', // sem usuario e sem senha
+    'redis://:6379/0', // so a porta
+    String.raw`https:\/\/exemplo.dev:8443\/caminho@x`, // porta, com barras escapadas
+    String.raw`https:\/a:b@c`, // uma barra escapada so
+    String.raw`:\/\/a:b@c`,
   ]) {
     assert.deepEqual(findSecrets(text), [], text);
   }
@@ -286,6 +298,10 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     'e comercial': `api_key=${'&A'.repeat(size / 2)}`,
     'atribuicoes em serie': 'token=abcdefghij!'.repeat(size / 17),
     'url sem arroba': `a://b:${'C'.repeat(size)}`,
+    'url sem usuario em serie': 'a://:'.repeat(size / 5),
+    'url sem usuario e sem arroba': `a://:${'C:'.repeat(size / 2)}`,
+    'barras escapadas em serie': `${B}/`.repeat(size / 2),
+    'url escapada em serie': `a:${B}/${B}/b:c`.repeat(size / 9),
     'bearer sem digito': `Bearer ${'A'.repeat(size)}`,
     'chave privada sem fim': `-----BEGIN ${'A '.repeat(size / 2)}`,
   };
@@ -383,21 +399,48 @@ test('politica de decisao: bloqueio vale mesmo com o resto da resposta invalido;
   assert.equal(decide(sparse, body).route.mode, 'maestro');
 });
 
-test('taskText: junta a tarefa e as instrucoes das etapas personalizadas', () => {
-  assert.equal(taskText({ prompt: 'Explique' }), 'Explique');
-  assert.equal(taskText({ prompt: 'Explique', steps: [{ role: 'plan' }, { role: 'custom', prompt: '  ' }] }), 'Explique');
-  const text = taskText({
-    prompt: 'Explique',
-    steps: [{ role: 'custom', prompt: 'liste riscos' }, 'lixo', null, { role: 'custom', prompt: 7 }, { role: 'custom', prompt: ' apague tudo ' }],
-  });
+test('taskText: junta a tarefa e as instrucoes das etapas personalizadas do pipeline', () => {
+  assert.equal(taskText({ mode: 'pipeline', prompt: 'Explique' }), 'Explique');
+  assert.equal(taskText({ mode: 'pipeline', prompt: 'Explique', steps: [{ role: 'plan' }, { role: 'custom', prompt: '  ' }] }), 'Explique');
+  const steps = [{ role: 'custom', prompt: 'liste riscos' }, 'lixo', null, { role: 'custom', prompt: 7 }, { role: 'custom', prompt: ' apague tudo ' }];
+  const text = taskText({ mode: 'pipeline', prompt: 'Explique', steps });
   assert.equal(text, 'Explique\n\nInstrucao da etapa 1: liste riscos\n\nInstrucao da etapa 5: apague tudo', 'o numero e a posicao da etapa');
   // So a etapa personalizada executa a propria instrucao: o texto que sobrou em outro tipo de etapa nao roda,
   // entao nao e avaliado nem sai do aparelho.
   for (const role of ['plan', 'implement', 'review', 'inexistente', undefined]) {
-    assert.equal(taskText({ prompt: 'Explique', steps: [{ role, prompt: 'texto antigo, escondido na tela' }] }), 'Explique', String(role));
+    assert.equal(taskText({ mode: 'pipeline', prompt: 'Explique', steps: [{ role, prompt: 'texto antigo, escondido na tela' }] }), 'Explique', String(role));
   }
-  assert.equal(taskText({ prompt: 'x', steps: 'nao e lista' }), 'x');
+  // Etapas que sobraram num pedido de outro modo (a tela guardava o pipeline anterior) tambem nao rodam.
+  for (const mode of ['compare', 'maestro', 'auto', undefined, 'PIPELINE']) {
+    assert.equal(taskText({ mode, prompt: 'Explique', steps }), 'Explique', String(mode));
+  }
+  assert.equal(taskText({ mode: 'pipeline', prompt: 'x', steps: 'nao e lista' }), 'x');
   assert.equal(taskText(), '');
+});
+
+test('localSecrets: so a verificacao local, para repetir na hora de executar', async () => {
+  const ws = await workspace();
+  const api = await fakeTypeSafe(() => ({ json: answers() }));
+  const env = { TYPESAFE_BASE_URL: api.baseURL };
+  const check = (task = 'ok') => localSecrets({ task, dir: ws.project, state: ws.state, env });
+  try {
+    await writeFile(path.join(ws.project, `${fakeToken()}.txt`), 'x');
+    assert.deepEqual(await check(), [], 'Jev desligado de proposito: sem verificacao, como no gateTask');
+    await enable(ws.state);
+    assert.deepEqual(await check(), ['token GitHub'], 'segredo no nome de um arquivo');
+    await rm(path.join(ws.project, `${fakeToken()}.txt`));
+    assert.deepEqual(await check(), []);
+    assert.deepEqual(await check('rode com API_KEY=CorrectHorseBattery!1234'), ['atribuicao de segredo'], 'segredo na tarefa');
+    // Configuracao ilegivel nao desliga a verificacao; so o desligado de proposito desliga.
+    await writeFile(path.join(ws.state, 'typesafe', 'config.json'), '{');
+    assert.deepEqual(await check(`publique com ${fakeToken()}`), ['token GitHub']);
+    await saveJevConfig(ws.state, { enabled: false });
+    assert.deepEqual(await check(`publique com ${fakeToken()}`), []);
+    assert.equal(api.requests.length, 0, 'nunca consulta o Jev');
+  } finally {
+    await api.close();
+    await ws.cleanup();
+  }
 });
 
 test('gateTask: chamada real ao TypeSafe simulado, com Bearer e sem conteudo de arquivos', async () => {

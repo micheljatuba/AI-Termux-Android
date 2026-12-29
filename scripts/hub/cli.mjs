@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { describeAgents, getAgent, supportsModel } from './agents.mjs';
-import { checkJev, describeGate, forgetJevKey, gateTask, loadJevConfig, saveJevConfig, saveJevKey } from './jev.mjs';
+import { checkJev, describeGate, describeLateSecret, forgetJevKey, gateTask, loadJevConfig, localSecrets, saveJevConfig, saveJevKey } from './jev.mjs';
 import { clearModelPolicy, loadModelPolicy, saveModelPolicy, withAgentModels } from './models.mjs';
 import { Orchestrator } from './orchestrator.mjs';
 import { HubError, clampInt } from './util.mjs';
@@ -18,6 +18,23 @@ const PANEL_CODE = ['util.mjs', 'agents.mjs', 'jev.mjs', 'models.mjs', 'orchestr
 const PREFERENCE = ['claude', 'copilot', 'codex', 'agy', 'opencode', 'hermes'];
 const MODE_ALIASES = { comparar: 'compare', compare: 'compare', pipeline: 'pipeline', maestro: 'maestro', auto: 'auto' };
 const MODE_NAMES = { compare: 'comparar', pipeline: 'pipeline', maestro: 'maestro' };
+// As opcoes de escolha manual que cada modo usa. Uma opcao de outro modo e recusada, nao ignorada: quem passa
+// "-a claude" quer so o Claude, e seguir com os outros agentes mandaria a tarefa a provedores que a pessoa excluiu.
+const MANUAL_OPTIONS = { agentes: '-a', juiz: '-j', etapas: '-e', coordenador: '-c', 'max-tarefas': '-n' };
+const MODE_OPTIONS = {
+  compare: ['agentes', 'juiz'],
+  pipeline: ['etapas'],
+  maestro: ['agentes', 'coordenador', 'max-tarefas'],
+  auto: [],
+  decide: [],
+};
+const MODE_HINT = {
+  compare: 'O comparar aceita -a (agentes) e -j (juiz).',
+  pipeline: 'O pipeline aceita -e (etapas, com o agente de cada uma: planejar:claude,revisar:codex).',
+  maestro: 'O maestro aceita -a (agentes), -c (coordenador) e -n (máximo de subtarefas).',
+  auto: 'No modo auto o Jev e o coordenador escolhem agentes e etapas; para escolher você mesmo, use comparar, pipeline ou maestro.',
+  decide: 'O "decidir" só consulta o Jev e não executa agentes.',
+};
 const ROLE_ALIASES = {
   planejar: 'plan',
   plan: 'plan',
@@ -75,6 +92,8 @@ tarefa impedem o envio.
 
 Opções:
   -a, --agentes LISTA       Agentes separados por vírgula (comparar e maestro)
+                            As opções -a, -j, -e, -c e -n valem só no modo indicado;
+                            em outro modo (ou no auto) o comando para, em vez de ignorá-las
   -j, --juiz AGENTE         Juiz do comparar ("auto" escolhe o melhor disponível)
   -e, --etapas LISTA        Etapas do pipeline, ex.: planejar:claude,implementar:copilot,revisar:codex
   -c, --coordenador AGENTE  Coordenador do maestro
@@ -436,6 +455,7 @@ export async function run(
     describe = describeAgents,
     signals = process,
     gate = gateTask,
+    recheck = localSecrets,
     ask = askYesNo,
     readSecret = readSecretInput,
     fetchImpl = fetch,
@@ -538,6 +558,14 @@ export async function run(
       warn('Use comparar, pipeline, maestro, agentes, historico ou ver. Veja "ia orquestrar --ajuda".');
       return 2;
     }
+    // Antes de ler a tarefa e de consultar o Jev: com uma opcao que nao vale no modo, nada sai do aparelho.
+    const stray = Object.keys(MANUAL_OPTIONS).filter((name) => values[name] !== undefined && !MODE_OPTIONS[mode].includes(name));
+    if (stray.length > 0) {
+      const flags = stray.map((name) => `${MANUAL_OPTIONS[name]}/--${name}`).join(', ');
+      warn(`Erro: ${flags} não ${stray.length > 1 ? 'valem' : 'vale'} em "${command}" e não ${stray.length > 1 ? 'seriam respeitadas' : 'seria respeitada'}; nada foi executado.`);
+      warn(MODE_HINT[mode]);
+      return 2;
+    }
 
     let prompt = rest.join(' ').trim();
     let fromStdin = false;
@@ -628,6 +656,15 @@ export async function run(
       if (!getAgent(agent)) throw new HubError(400, `Agente desconhecido: ${agent}`);
     }
 
+    // Entre a decisao e a execucao houve espera (pergunta, plano): a pasta pode ter ganho um arquivo com segredo no
+    // nome. Segredo nao tem atalho, entao a verificacao local e repetida aqui, sem nova consulta ao Jev.
+    if (verdict.status !== 'disabled') {
+      const late = await recheck({ task: prompt, dir, state, env });
+      if (late.length > 0) {
+        warn(describeLateSecret(late));
+        return 3;
+      }
+    }
     const run = orch.start(spec);
     const started = Date.now();
     const seen = new Map();
