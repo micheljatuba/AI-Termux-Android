@@ -199,6 +199,72 @@ test('ia orquestrar auto: precisa do Jev, mostra o plano e so executa com confir
     res = await env.call(['auto', 'Qual abordagem e melhor?', '--sim']);
     assert.equal(res.code, 0, res.err);
     assert.match(res.err, /Plano do Jev: comparar · Claude Code, GitHub Copilot · juiz Hermes Agent/);
+
+    // No pipeline nao ha coordenador nem escolha de modelo, e o plano mostrado diz isso.
+    env.reply({ json: jev({ mode: 'pipeline' }) });
+    res = await env.call(['auto', 'Adicionar cache', '--sim']);
+    assert.equal(res.code, 0, res.err);
+    assert.match(res.err, /Plano do Jev: pipeline · planejar: .* · sem coordenador; cada etapa usa o modelo padrão da conta/);
+    assert.ok(res.calls.length > 0);
+    assert.ok(res.calls.every((request) => request.agent !== 'hermes' && !request.model), 'pipeline: sem Hermes e sem modelo escolhido');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('ia orquestrar auto: sem decisao do Jev nao ha plano, nem com --sem-jev, --sim ou confirmacao no terminal', async () => {
+  const env = await setup({ answer: jev() });
+  try {
+    await env.enable();
+    for (const reply of [{ status: 503 }, { status: 401 }, { json: { answers: {} } }]) {
+      env.reply(reply);
+      for (const [flags, extra] of [
+        [['--sem-jev', '--sim'], {}],
+        [['--sem-jev', '--sim', '--confirmar'], {}],
+        [['--sim'], {}],
+        [[], { stdinIsTTY: true, answer: true }],
+        [['--sem-jev'], { stdinIsTTY: true, answer: true }],
+      ]) {
+        const res = await env.call(['auto', 'Revisar o login', ...flags], extra);
+        assert.equal(res.code, 3, `${JSON.stringify(reply)} ${flags.join(' ')}`);
+        assert.equal(res.calls.length, 0, 'nenhum agente roda sem a decisao do Jev');
+        assert.deepEqual(res.asked, [], 'nem pergunta: nao ha plano para confirmar');
+        assert.match(res.err, /o modo auto depende da decisão do Jev/);
+        assert.doesNotMatch(res.err, /Plano do Jev/);
+      }
+    }
+    // Nos modos escolhidos a mao o --sem-jev continua valendo: a pessoa definiu o plano.
+    env.reply({ status: 503 });
+    const manual = await env.call(['maestro', 'Revisar o login', '--sem-jev']);
+    assert.equal(manual.code, 0, manual.err);
+    assert.ok(manual.calls.length > 0);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('ia orquestrar maestro: o coordenador recebe a lista de modelos permitidos tambem fora do modo auto', async () => {
+  const env = await setup({ answer: jev() });
+  try {
+    let res = await env.call(['maestro', '-c', 'hermes', 'Revisar o login']);
+    assert.equal(res.code, 0, res.err);
+    assert.doesNotMatch(res.calls[0].prompt, /modelos permitidos/, 'sem lista salva nao ha modelos a oferecer');
+    assert.ok(res.calls.every((request) => !request.model));
+
+    assert.equal((await env.call(['modelos', 'claude', 'opus,sonnet'])).code, 0);
+    res = await env.call(['maestro', '-c', 'hermes', 'Revisar o login']);
+    assert.equal(res.code, 0, res.err);
+    assert.equal(res.calls[0].agent, 'hermes');
+    assert.match(res.calls[0].prompt, /modelos permitidos: opus, sonnet/);
+    const worker = res.calls.find((request) => request.prompt.includes('faca a parte 1'));
+    assert.equal(worker.agent, 'claude');
+    assert.equal(worker.model, 'opus', 'o modelo escolhido pelo coordenador chega a execucao');
+
+    // Fora da lista, o modelo pedido pelo coordenador e descartado.
+    assert.equal((await env.call(['modelos', 'claude', 'sonnet'])).code, 0);
+    res = await env.call(['maestro', '-c', 'hermes', 'Revisar o login']);
+    assert.equal(res.code, 0, res.err);
+    assert.ok(!res.calls.find((request) => request.prompt.includes('faca a parte 1')).model, 'opus saiu da lista');
   } finally {
     await env.cleanup();
   }

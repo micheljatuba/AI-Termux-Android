@@ -45,7 +45,8 @@ Modos:
   maestro      Um coordenador divide a tarefa, os agentes trabalham em paralelo
                e o coordenador integra os resultados
   auto         O Jev decide (risco, clareza e modo); o Hermes, se instalado,
-               coordena e escolhe o agente e o modelo de cada subtarefa.
+               coordena e escolhe o agente e o modelo de cada subtarefa
+               (no pipeline as etapas são fixas, sem coordenador).
                Mostra o plano e pede confirmação (--sim sem terminal)
 
 Outros comandos:
@@ -72,7 +73,8 @@ Opções:
   -d, --pasta DIR           Pasta de trabalho (padrão: a pasta atual)
   -t, --tempo SEGUNDOS      Tempo limite por etapa (30 a 1800, padrão 600)
       --confirmar           Segue quando o Jev pede confirmação ou mais detalhes
-      --sem-jev             Segue quando o Jev está indisponível (nunca ignora um bloqueio)
+      --sem-jev             Segue quando o Jev está indisponível (nunca ignora um bloqueio;
+                            não vale no modo auto, que depende da decisão do Jev)
       --sim                 Com "auto": executa o plano sem perguntar
       --json                Imprime a execução completa em JSON
       --tudo                Com "ver": inclui a saída de cada etapa
@@ -231,7 +233,8 @@ export function autoPlan({ route, installed, readers, policy }) {
     text = `comparar · ${spec.agents.map(label).join(', ')} · juiz ${label(coordinator)}`;
   } else if (route.mode === 'pipeline') {
     spec = { mode: 'pipeline', steps: ROLE_ORDER.map((role, index) => ({ role, agent: order[index % order.length] })) };
-    text = `pipeline · ${spec.steps.map((step) => `${step.role === 'plan' ? 'planejar' : step.role === 'implement' ? 'implementar' : 'revisar'}: ${label(step.agent)}`).join(' → ')}`;
+    // O pipeline segue em etapas fixas: nao ha coordenador nem escolha de modelo, e o resumo diz isso.
+    text = `pipeline · ${spec.steps.map((step) => `${step.role === 'plan' ? 'planejar' : step.role === 'implement' ? 'implementar' : 'revisar'}: ${label(step.agent)}`).join(' → ')} · sem coordenador; cada etapa usa o modelo padrão da conta`;
   } else {
     const maxTasks = route.mode === 'direct' ? 1 : 4;
     spec = { mode: 'maestro', agents: order, coordinator, maxTasks, models: allowed };
@@ -258,6 +261,21 @@ async function modelsCommand(rest, { state, say }) {
   await saveModelPolicy(state, next);
   say(next[id] ? `${id}: ${next[id].join(', ')}` : `${id}: padrão da conta`);
   return 0;
+}
+
+// Comando que executa a sugestao do Jev. Cada modo escolhe o agente por uma opcao diferente: -a troca a equipe
+// inteira (e um unico agente nao compara nem executa por todos), entao o agente sugerido entra como juiz ou coordenador.
+function followUp(route) {
+  switch (route.mode) {
+    case 'direct':
+      return `ia ${route.agent ?? 'claude'}`;
+    case 'compare':
+      return `ia orquestrar comparar${route.agent ? ` -j ${route.agent}` : ''} "<tarefa>"`;
+    case 'pipeline':
+      return 'ia orquestrar pipeline "<tarefa>"';
+    default:
+      return `ia orquestrar maestro${route.agent ? ` -c ${route.agent}` : ''} "<tarefa>"`;
+  }
 }
 
 // Frente de decisao: true quando a tarefa pode seguir para os agentes.
@@ -292,6 +310,7 @@ async function typesafeCommand(action = 'status', { state, env, say, warn, readS
     say(`TypeSafe Jev: ${config.enabled ? 'ativo (toda orquestração passa antes pelo Jev)' : 'desativado'}`);
     say(`Chave: ${{ arquivo: 'salva em arquivo privado', ambiente: 'da variável TYPESAFE_API_KEY', invalida: 'inválida', ausente: 'não configurada' }[config.keySource]}`);
     say(`Modelo: ${config.model}`);
+    if (config.configError) say(`Atenção: ${config.configError}. Até lá, toda orquestração pede confirmação.`);
     if (!config.key) say('Crie uma chave em https://console.typesafe.ai e execute: ia typesafe configurar');
     return 0;
   }
@@ -475,11 +494,7 @@ export async function run(
       if (result.status === 'decided') {
         const { route, verdict } = result.decision;
         if (verdict !== 'block') {
-          say(
-            route.mode === 'direct'
-              ? `Para seguir: ia ${route.agent ?? 'claude'}`
-              : `Para seguir: ia orquestrar ${MODE_NAMES[route.mode]}${route.agent ? ` -a ${route.agent}` : ''} "<tarefa>"`,
-          );
+          say(`Para seguir: ${followUp(route)}`);
           say('Ou deixe o Jev decidir e o coordenador conduzir: ia orquestrar auto "<tarefa>"');
         }
         return { allow: 0, confirm: 1, unclear: 1, block: 3 }[verdict];
@@ -493,6 +508,12 @@ export async function run(
       warn('O modo auto precisa do Jev como decisor. Ative com: ia typesafe configurar');
       return 2;
     }
+    if (mode === 'auto' && verdict.status === 'unavailable') {
+      // Sem decisao nao ha plano do Jev: o modo auto nao inventa um. --sem-jev vale so para os modos escolhidos a mao.
+      warn(describeGate(verdict));
+      warn('Parado: o modo auto depende da decisão do Jev. Tente de novo ou escolha o modo: comparar, pipeline ou maestro.');
+      return 3;
+    }
     if (!(await passGate({ result: verdict, values, canAsk, ask, warn }))) return 3;
 
     const defaults = readableAgents(installed);
@@ -501,8 +522,7 @@ export async function run(
     }
     let spec = { mode, prompt, dir, timeoutSec: clampInt(values.tempo, 30, 1800, 600) };
     if (mode === 'auto') {
-      const route = verdict.status === 'decided' ? verdict.decision.route : { mode: 'maestro', agent: null };
-      const plan = autoPlan({ route, installed, readers: defaults, policy: await loadModelPolicy(state) });
+      const plan = autoPlan({ route: verdict.decision.route, installed, readers: defaults, policy: await loadModelPolicy(state) });
       spec = { ...plan.spec, prompt, dir, timeoutSec: spec.timeoutSec };
       warn(plan.summary);
       if (!values.sim) {
@@ -522,6 +542,8 @@ export async function run(
       if (values.juiz) spec.judge = values.juiz.toLowerCase() === 'auto' ? defaults[0] : values.juiz.toLowerCase();
     } else if (mode === 'maestro') {
       spec.agents = chosen;
+      // Mesma regra do painel e do modo auto: o coordenador so escolhe modelos da lista permitida.
+      spec.models = await loadModelPolicy(state);
       if (values.coordenador) spec.coordinator = values.coordenador.toLowerCase();
       if (values['max-tarefas']) spec.maxTasks = clampInt(values['max-tarefas'], 1, 6, 4);
     } else {

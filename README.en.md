@@ -98,13 +98,18 @@ TypeSafe Jev rates the risk (dangerous tasks are **blocked**, risky ones need
 confirmation), checks that the task is clear, and suggests the agent (Hermes
 included) and the mode. Only the task text and up to 300 file **names** leave
 the device, never file contents; tasks containing known secrets are never sent.
-If Jev is unreachable, nothing runs without your explicit confirmation.
+If Jev is unreachable, nothing runs without your explicit confirmation; the
+same applies to tasks longer than 8,192 characters (Jev does not rate longer
+text), to an unreadable Jev config file and to malformed answers. A block is
+never bypassed.
 
 `ia orquestrar auto "task"` puts it together: Jev decides, Hermes (when
 installed) coordinates and picks the agent and model for each subtask
 (Claude for one part, Codex for another) from the models you allow with
 `ia orquestrar modelos claude opus,sonnet`. You confirm the plan; agents stay
-read-only and propose, you apply.
+read-only and propose, you apply. Auto mode stops when there is no Jev decision
+(`--sem-jev` only applies to the modes you pick yourself), and when Jev picks
+`pipeline` the stages are fixed, with no coordinator or model choice.
 
 ## Compatibility and security
 

@@ -108,8 +108,17 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   exibida, e so vai no cabecalho `Authorization` para o endereco HTTPS
   configurado; redirecionamentos sao recusados;
 - falha fechada: sem decisao valida do Jev, nada segue sem confirmacao
-  explicita; um bloqueio nao tem atalho para ignorar; a verificacao do painel e
-  feita no servidor, nao so na interface;
+  explicita; um bloqueio nao tem atalho para ignorar, mesmo que o resto da
+  resposta do Jev venha malformado; a verificacao do painel e feita no servidor,
+  nao so na interface;
+- contam como "sem decisao valida": configuracao do Jev ilegivel (so a ausencia
+  do arquivo significa desligado), tarefa acima de 8.192 caracteres (nada e
+  avaliado pela metade), probabilidade fora de 0 a 1 e resposta que nao chega
+  inteira dentro do prazo; o modo auto nao roda sem decisao;
+- no painel, a avaliacao cobre a tarefa e as instrucoes das etapas
+  personalizadas, e a confirmacao e um codigo de uso unico, com validade de 5
+  minutos, preso ao pedido e a decisao mostrados: o servidor nao aceita um
+  "confirmado" generico nem reaproveita o codigo em outro pedido;
 - a decisao e um filtro adicional, **nao uma garantia**: a classificacao de um
   modelo pode errar. Ela nao substitui as permissoes dos agentes nem a sua
   revisao.

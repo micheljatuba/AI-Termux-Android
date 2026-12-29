@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describeAgents, findExecutable } from './agents.mjs';
-import { describeGate, gateTask } from './jev.mjs';
+import { describeGate, gateTask, taskText } from './jev.mjs';
 import { loadModelPolicy } from './models.mjs';
 import { Orchestrator } from './orchestrator.mjs';
 import { SESSION_NAME, Sessions, readMemInfo } from './sessions.mjs';
@@ -19,6 +19,9 @@ const BODY_LIMIT = 64 * 1024;
 const DRAIN_LIMIT = 1024 * 1024;
 const HOST_PATTERN = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
 const WORKING_WINDOW_SEC = 4;
+// Confirmacoes pedidas pela frente de decisao: valem uma vez, por pouco tempo e so para o mesmo pedido.
+const CONFIRM_TTL_MS = 5 * 60 * 1000;
+const CONFIRM_LIMIT = 32;
 
 const digest = (value) => createHash('sha256').update(String(value)).digest();
 
@@ -111,6 +114,27 @@ export function createHub({
 }) {
   if (!/^[0-9a-f]{32,128}$/.test(token ?? '')) throw new Error('Token invalido: use de 32 a 128 caracteres hexadecimais');
   const sockets = new Set();
+  const confirmations = new Map();
+
+  // Guarda a decisao que pede confirmacao e devolve o codigo que a interface reenvia depois do "seguir mesmo assim".
+  function issueConfirmation(requestKey) {
+    const expires = Date.now() + CONFIRM_TTL_MS;
+    for (const [id, pending] of confirmations) {
+      if (pending.expires <= Date.now() || confirmations.size >= CONFIRM_LIMIT) confirmations.delete(id);
+    }
+    const id = randomBytes(16).toString('hex');
+    confirmations.set(id, { requestKey, expires });
+    return id;
+  }
+
+  // O codigo so vale para o pedido que gerou a decisao mostrada, uma unica vez e dentro do prazo.
+  function redeemConfirmation(id, requestKey) {
+    if (typeof id !== 'string') return false;
+    const pending = confirmations.get(id);
+    if (!pending) return false;
+    confirmations.delete(id);
+    return pending.expires > Date.now() && pending.requestKey === requestKey;
+  }
 
   async function state() {
     let tmuxError = null;
@@ -251,15 +275,21 @@ export function createHub({
       const agents = describeAgents(sessions.searchPath)
         .filter((agent) => agent.installed && agent.orchestrable)
         .map((agent) => agent.id);
-      const verdict = await gate({ task: String(body.prompt ?? ''), dir, agents });
-      if (verdict.status !== 'disabled') {
-        const message = describeGate(verdict);
-        const blocked = verdict.status === 'secret' || (verdict.status === 'decided' && verdict.decision.verdict === 'block');
-        if (blocked) return sendJson(res, 403, { error: message, jev: 'blocked' });
-        const needsConfirmation = verdict.status === 'unavailable' || verdict.decision.verdict !== 'allow';
-        if (needsConfirmation && body.confirmed !== true) return sendJson(res, 409, { error: message, jev: 'confirm' });
+      const { confirmed, models: _models, ...spec } = body;
+      // A confirmacao fica presa ao pedido e a decisao que a pessoa viu: o Jev nao e consultado de novo (a segunda
+      // resposta poderia ser outra, nunca mostrada), e um pedido diferente exige nova decisao.
+      const requestKey = digest(JSON.stringify([spec, dir])).toString('hex');
+      if (!redeemConfirmation(confirmed, requestKey)) {
+        // Avalia tudo o que os agentes vao executar: a tarefa e as instrucoes das etapas personalizadas.
+        const verdict = await gate({ task: taskText(body), dir, agents });
+        if (verdict.status !== 'disabled') {
+          const message = describeGate(verdict);
+          const blocked = verdict.status === 'secret' || (verdict.status === 'decided' && verdict.decision.verdict === 'block');
+          if (blocked) return sendJson(res, 403, { error: message, jev: 'blocked' });
+          const needsConfirmation = verdict.status === 'unavailable' || verdict.decision.verdict !== 'allow';
+          if (needsConfirmation) return sendJson(res, 409, { error: message, jev: 'confirm', confirm: issueConfirmation(requestKey) });
+        }
       }
-      const { confirmed: _confirmed, models: _models, ...spec } = body;
       // Modelos permitidos vem so da configuracao local, nunca do navegador.
       const models = await modelPolicy();
       return sendJson(res, 202, { ...orchestrator.start({ ...spec, dir, models }), serverTime: Date.now() });

@@ -477,10 +477,21 @@ ia orquestrar auto "Revisar a seguranca do login e propor correcoes"
 4. Claude, Codex, Copilot, OpenCode e Antigravity executam as partes em paralelo; o Hermes integra a resposta final.
 
 O Hermes so escolhe modelos da lista que voce definir com `ia orquestrar modelos`;
-sem lista, cada agente usa o modelo padrao da sua conta. Aceitam modelo: Claude
-Code (`--model`), Codex (`-m`), Copilot (`--model`) e OpenCode (`-m
+sem lista, cada agente usa o modelo padrao da sua conta. A mesma lista vale para
+`ia orquestrar maestro` e para o painel. Aceitam modelo: Claude Code
+(`--model`), Codex (`-m`), Copilot (`--model`) e OpenCode (`-m
 provedor/modelo`). O modo auto exige o Jev ativo e segue em **somente leitura**:
 os agentes propoem, voce aplica.
+
+Dois limites do modo auto:
+
+- **Sem decisao do Jev, nao ha plano.** Se o Jev estiver fora do ar ou a chave
+  for recusada, o modo auto para, mesmo com `--sem-jev`. Escolha o modo voce
+  mesmo (`comparar`, `pipeline` ou `maestro`) ou tente de novo.
+- **No pipeline nao ha coordenador.** Quando o Jev escolhe `pipeline`, as etapas
+  planejar, implementar e revisar sao fixas e cada uma usa o modelo padrao da
+  conta; o Hermes e a lista de modelos entram no `maestro` e, como juiz, no
+  `comparar`. O plano mostrado antes da confirmacao diz qual e o caso.
 
 > [!NOTE]
 > **Somente leitura, sempre.** Na orquestracao os agentes leem e analisam o
@@ -542,7 +553,18 @@ tambem e aplicada:
 
 Se o Jev estiver indisponivel (sem internet, sem chave, fora do ar), nada segue
 sem a sua confirmacao: no terminal ele pergunta; sem terminal, repita com
-`--sem-jev`. Um bloqueio nunca e ignorado.
+`--sem-jev`. Um bloqueio nunca e ignorado. Contam como "sem decisao", e tambem
+pedem a sua confirmacao:
+
+- uma tarefa com mais de 8.192 caracteres (o Jev nao avalia textos maiores, e
+  avaliar so o comeco deixaria o resto passar sem analise);
+- um arquivo de configuracao do Jev ilegivel ou corrompido (ele nao desliga a
+  frente de decisao em silencio; refaca com `ia typesafe ativar`);
+- uma resposta do Jev fora do formato esperado.
+
+No painel, as instrucoes das etapas personalizadas do pipeline sao avaliadas
+junto com a tarefa, e o "seguir mesmo assim" vale so para o pedido e a decisao
+mostrados na tela: se a tarefa mudar, a pergunta volta.
 
 ```sh
 ia typesafe configurar      # cole a chave criada em console.typesafe.ai (nao aparece na tela)

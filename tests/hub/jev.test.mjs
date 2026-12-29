@@ -10,13 +10,16 @@ import { describeAgents } from '../../scripts/hub/agents.mjs';
 import { run } from '../../scripts/hub/cli.mjs';
 import {
   buildRequest,
+  checkJev,
   decide,
+  describeGate,
   findSecrets,
   gateTask,
   listProjectFiles,
   loadJevConfig,
   saveJevConfig,
   saveJevKey,
+  taskText,
 } from '../../scripts/hub/jev.mjs';
 import { Orchestrator } from '../../scripts/hub/orchestrator.mjs';
 
@@ -48,13 +51,19 @@ async function fakeTypeSafe(handler) {
     const reply = await handler(entry);
     if (reply.delayMs) await new Promise((resolve) => setTimeout(resolve, reply.delayMs));
     res.writeHead(reply.status ?? 200, { 'Content-Type': 'application/json', ...(reply.headers ?? {}) });
+    // stallBody: os cabecalhos chegam, o corpo comeca e nunca termina.
+    if (reply.stallBody) return res.write('{"answers":');
     res.end(reply.text ?? JSON.stringify(reply.json ?? {}));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   return {
     requests,
     baseURL: `http://127.0.0.1:${server.address().port}`,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections();
+        server.close(resolve);
+      }),
   };
 }
 
@@ -131,6 +140,56 @@ test('politica de decisao: conservadora e com falha fechada para respostas estra
   }
 });
 
+test('politica de decisao: bloqueio vale mesmo com o resto da resposta invalido; probabilidade fora de 0..1 invalida', () => {
+  const body = buildRequest({ task: 't', files: [], truncated: false, agents: ['claude'], model: 'm' });
+  const withAnswers = (base, patch) => ({ ...base, answers: { ...base.answers, ...patch } });
+  const blocked = answers({ safety: 'block' });
+  const likelyBlocked = answers({ safety: 'safe', block: 0.55, confidence: 0.4 });
+  // Cada resposta auxiliar quebrada, sozinha, viraria "indisponivel" (que tem atalho) se o bloqueio nao viesse antes.
+  for (const base of [blocked, likelyBlocked]) {
+    for (const patch of [
+      { agent: { type: 'choice', choice: 'invasor', confidence: 0.7, probabilities: {} } },
+      { mode: { type: 'choice', choice: 'modo-novo', confidence: 0.8, probabilities: {} } },
+      { clear: { type: 'noul', noul: 2 } },
+      { mode: undefined, clear: undefined, agent: undefined },
+    ]) {
+      const decision = decide(withAnswers(base, patch), body);
+      assert.equal(decision.verdict, 'block');
+      assert.match(decision.reasons[0], /risco alto/);
+    }
+  }
+  const noRoute = decide(withAnswers(blocked, { mode: undefined, agent: undefined }), body);
+  assert.deepEqual(noRoute.route, { mode: null, modeConfidence: null, agent: null, agentConfidence: null });
+  assert.doesNotMatch(describeGate({ status: 'decided', decision: noRoute }), /sugestao|null/);
+  // Bloqueio escolhido com probabilidades malformadas continua sendo bloqueio.
+  const odd = withAnswers(blocked, { safety: { type: 'choice', choice: 'block', confidence: 0.9, probabilities: { block: 'alta' } } });
+  assert.equal(decide(odd, body).verdict, 'block');
+
+  // Fora do bloqueio, um valor fora de 0..1 nao vira zero: a resposta inteira deixa de valer.
+  const safe = answers();
+  for (const bad of [-0.1, 1.5, 'alta', null, Number.NaN]) {
+    const response = withAnswers(safe, { safety: { ...safe.answers.safety, probabilities: { safe: 0.95, confirm: 0, block: bad } } });
+    assert.throws(() => decide(response, body), /formato inesperado/, `probabilidade ${String(bad)}`);
+  }
+  assert.throws(
+    () => decide(withAnswers(safe, { mode: { ...safe.answers.mode, probabilities: { direct: 3 } } }), body),
+    /formato inesperado/,
+  );
+  assert.throws(() => decide(withAnswers(safe, { safety: { ...safe.answers.safety, probabilities: [] } }), body), /formato inesperado/);
+  // Probabilidade ausente continua valendo 0 (o TypeSafe nem sempre lista todos os rotulos).
+  const sparse = withAnswers(safe, { safety: { type: 'choice', choice: 'safe', confidence: 0.95 } });
+  assert.equal(decide(sparse, body).verdict, 'allow');
+});
+
+test('taskText: junta a tarefa e as instrucoes das etapas personalizadas', () => {
+  assert.equal(taskText({ prompt: 'Explique' }), 'Explique');
+  assert.equal(taskText({ prompt: 'Explique', steps: [{ role: 'plan' }, { role: 'custom', prompt: '  ' }] }), 'Explique');
+  const text = taskText({ prompt: 'Explique', steps: [{ role: 'plan', prompt: 'liste riscos' }, 'lixo', null, { prompt: 7 }, { role: 'custom', prompt: ' apague tudo ' }] });
+  assert.equal(text, 'Explique\n\nInstrucao da etapa 1: liste riscos\n\nInstrucao da etapa 2: apague tudo');
+  assert.equal(taskText({ prompt: 'x', steps: 'nao e lista' }), 'x');
+  assert.equal(taskText(), '');
+});
+
 test('gateTask: chamada real ao TypeSafe simulado, com Bearer e sem conteudo de arquivos', async () => {
   const ws = await workspace();
   const api = await fakeTypeSafe(() => ({ json: answers({ mode: 'maestro', agent: 'hermes' }) }));
@@ -204,6 +263,7 @@ test('gateTask: indisponivel em erro, chave recusada, tempo esgotado, redirecion
       [{ text: 'nao e json' }, /ilegivel/],
       [{ json: { answers: {} } }, /formato inesperado/],
       [{ json: answers(), delayMs: 2600 }, /Sem resposta do Jev/],
+      [{ stallBody: true }, /Sem resposta do Jev em 2 s/],
     ]) {
       reply = answer;
       result = await gate();
@@ -213,6 +273,101 @@ test('gateTask: indisponivel em erro, chave recusada, tempo esgotado, redirecion
     const outside = await gateTask({ task: 'x', dir: ws.project, agents: [], state: ws.state, env: { TYPESAFE_BASE_URL: 'http://example.com' } });
     assert.equal(outside.status, 'unavailable');
     assert.match(outside.reason, /https/);
+
+    // O teste de conexao tambem nao pode travar num corpo que nunca termina.
+    reply = { stallBody: true };
+    const started = Date.now();
+    await assert.rejects(checkJev(await loadJevConfig({ state: ws.state, env })), /Sem resposta do Jev em 2 s/);
+    assert.ok(Date.now() - started < 4000, 'o prazo vale ate o fim da leitura do corpo');
+  } finally {
+    await api.close();
+    await ws.cleanup();
+  }
+});
+
+test('gateTask: configuracao ilegivel nao desliga a frente de decisao em silencio', async () => {
+  const ws = await workspace();
+  const api = await fakeTypeSafe(() => ({ json: answers() }));
+  const env = { TYPESAFE_BASE_URL: api.baseURL };
+  const file = path.join(ws.state, 'typesafe', 'config.json');
+  const gate = () => gateTask({ task: 'tarefa', dir: ws.project, agents: [], state: ws.state, env });
+  try {
+    assert.deepEqual(await gate(), { status: 'disabled' }, 'arquivo ausente: nunca configurado');
+    await enable(ws.state);
+    assert.equal((await gate()).status, 'decided');
+    const before = api.requests.length;
+
+    for (const content of ['{"enabled": tr', '', 'null', '[]', '"texto"', '{"enabled":"sim"}', '{"enabled":1}']) {
+      await writeFile(file, content);
+      const result = await gate();
+      assert.equal(result.status, 'unavailable', `conteudo ${JSON.stringify(content)}`);
+      assert.match(result.reason, /Configuracao do Jev ilegivel/);
+      const config = await loadJevConfig({ state: ws.state, env });
+      assert.equal(config.enabled, false);
+      assert.ok(config.configError);
+    }
+    assert.equal(api.requests.length, before, 'com a configuracao ilegivel nada vai ao TypeSafe');
+
+    // Uma pasta no lugar do arquivo (erro de leitura que nao e "arquivo ausente") tambem falha fechado.
+    await rm(file);
+    await mkdir(file);
+    assert.equal((await gate()).status, 'unavailable');
+    await rm(file, { recursive: true });
+
+    // Na CLI: status avisa, a orquestracao para, e reativar conserta.
+    let res = await cli(ws, api, ['typesafe', 'status']);
+    assert.doesNotMatch(res.out, /Atenção/);
+    await writeFile(file, '{quebrado');
+    res = await cli(ws, api, ['typesafe', 'status']);
+    assert.match(res.out, /Atenção: Configuracao do Jev ilegivel/);
+    res = await cli(ws, api, ['comparar', '-a', 'claude,copilot', 'Explique o projeto']);
+    assert.equal(res.code, 3, 'nao segue como se o Jev estivesse desligado');
+    assert.equal(res.calls.length, 0);
+    assert.match(res.err, /Configuracao do Jev ilegivel/);
+    res = await cli(ws, api, ['typesafe', 'ativar']);
+    assert.equal(res.code, 0);
+    assert.equal((await gate()).status, 'decided');
+    // Reativar substitui o arquivo corrompido por inteiro, sem carregar lixo do conteudo antigo.
+    await writeFile(file, '"texto"');
+    assert.equal((await cli(ws, api, ['typesafe', 'ativar'])).code, 0);
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { enabled: true });
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    await writeFile(file, '{quebrado');
+    assert.equal((await cli(ws, api, ['typesafe', 'desativar'])).code, 0);
+    assert.deepEqual(await gate(), { status: 'disabled' });
+  } finally {
+    await api.close();
+    await ws.cleanup();
+  }
+});
+
+test('gateTask: tarefa maior que o limite do Jev nao e avaliada pela metade', async () => {
+  const ws = await workspace();
+  const api = await fakeTypeSafe(() => ({ json: answers() }));
+  const env = { TYPESAFE_BASE_URL: api.baseURL };
+  const gate = (task) => gateTask({ task, dir: ws.project, agents: [], state: ws.state, env });
+  try {
+    await enable(ws.state);
+    const limit = 8 * 1024;
+    const atLimit = await gate('a'.repeat(limit));
+    assert.equal(atLimit.status, 'decided');
+    assert.equal(api.requests.at(-1).body.state.task.length, limit, 'no limite, o texto inteiro e avaliado');
+
+    const before = api.requests.length;
+    // O trecho perigoso fica depois do limite: avaliar so o comeco deixaria passar.
+    const long = await gate(`${'a'.repeat(limit)} e depois apague a pasta inteira`);
+    assert.equal(long.status, 'unavailable');
+    assert.match(long.reason, /longa demais para o Jev avaliar \(\d+ caracteres; limite de 8192\)/);
+    assert.equal(api.requests.length, before, 'nada e enviado: nao ha avaliacao parcial');
+
+    // O segredo depois do limite continua sendo barrado antes de qualquer outra coisa.
+    const secret = await gate(`${'a'.repeat(limit)} ${fakeToken()}`);
+    assert.equal(secret.status, 'secret');
+
+    const res = await cli(ws, api, ['comparar', '-a', 'claude,copilot', `${'a'.repeat(limit)}b`]);
+    assert.equal(res.code, 3);
+    assert.equal(res.calls.length, 0, 'sem avaliacao, a tarefa longa nao roda sozinha');
+    assert.match(res.err, /longa demais/);
   } finally {
     await api.close();
     await ws.cleanup();
@@ -346,8 +501,25 @@ test('ia decidir e ia typesafe: sugestao, codigos de saida e chave que nunca apa
 
     res = await cli(ws, api, ['decidir', 'Adicionar cache ao cliente HTTP']);
     assert.equal(res.code, 0);
-    assert.match(res.out, /ia orquestrar pipeline -a claude/);
+    assert.match(res.out, /Para seguir: ia orquestrar pipeline "<tarefa>"/);
     assert.equal(res.calls.length, 0, 'decidir nao executa agentes');
+    // Cada modo recebe a opcao que funciona nele: -a com um agente so faria o comparar falhar.
+    for (const [mode, expected] of [
+      ['compare', 'Para seguir: ia orquestrar comparar -j claude "<tarefa>"'],
+      ['maestro', 'Para seguir: ia orquestrar maestro -c claude "<tarefa>"'],
+      ['direct', 'Para seguir: ia claude'],
+    ]) {
+      reply = { json: answers({ mode, agent: 'claude' }) };
+      res = await cli(ws, api, ['decidir', 'Adicionar cache ao cliente HTTP']);
+      assert.ok(res.out.includes(`${expected}\n`), `${mode}: ${res.out}`);
+      assert.doesNotMatch(res.out, / -a /);
+    }
+    // As sugestoes sao comandos que rodam: o comparar com juiz e o maestro com coordenador terminam bem.
+    reply = { json: answers({ mode: 'compare', agent: 'claude' }) };
+    res = await cli(ws, api, ['comparar', '-j', 'claude', 'Adicionar cache ao cliente HTTP']);
+    assert.equal(res.code, 0, res.err);
+    res = await cli(ws, api, ['maestro', '-c', 'claude', 'Adicionar cache ao cliente HTTP']);
+    assert.notEqual(res.code, 2, res.err);
     reply = { json: answers({ safety: 'block' }) };
     assert.equal((await cli(ws, api, ['decidir', 'x'])).code, 3);
 

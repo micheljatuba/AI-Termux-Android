@@ -720,13 +720,13 @@ test('close() encerra mesmo com terminais conectados', async () => {
   }
 });
 
-test('frente de decisao (Jev) no servidor: bloqueio recusa, confirmacao exige confirmed=true', async () => {
+test('frente de decisao (Jev) no servidor: bloqueio recusa, confirmacao vale so para a decisao mostrada', async () => {
   const seen = [];
   let answer = { status: 'disabled' };
   const env = await setup({
     gate: async (request) => {
       seen.push(request);
-      return answer;
+      return typeof answer === 'function' ? answer(request) : answer;
     },
   });
   const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
@@ -741,30 +741,86 @@ test('frente de decisao (Jev) no servidor: bloqueio recusa, confirmacao exige co
       model: 'jev-test',
     },
   });
+  const post = (body) => env.api('POST', '/api/runs', { body });
   try {
-    assert.equal((await env.api('POST', '/api/runs', { body: spec })).status, 202, 'desligado: segue como antes');
+    assert.equal((await post(spec)).status, 202, 'desligado: segue como antes');
     assert.equal(seen.at(-1).task, 'Explique o projeto');
     assert.equal(seen.at(-1).dir, path.join(env.root, 'app'));
     assert.ok(Array.isArray(seen.at(-1).agents), 'o servidor informa os agentes disponiveis');
 
     answer = decided('block');
-    const blocked = await env.api('POST', '/api/runs', { body: { ...spec, confirmed: true } });
+    const blocked = await post({ ...spec, confirmed: true });
     assert.equal(blocked.status, 403, 'bloqueio nao aceita confirmacao');
     assert.equal(blocked.json.jev, 'blocked');
+    assert.equal(blocked.json.confirm, undefined, 'bloqueio nao gera codigo de confirmacao');
     answer = { status: 'secret', secrets: ['token GitHub'] };
-    assert.equal((await env.api('POST', '/api/runs', { body: { ...spec, confirmed: true } })).status, 403, 'segredo nunca segue');
+    assert.equal((await post({ ...spec, confirmed: true })).status, 403, 'segredo nunca segue');
 
     for (const pending of [decided('confirm'), decided('unclear'), { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' }]) {
       answer = pending;
-      const asked = await env.api('POST', '/api/runs', { body: spec });
+      const asked = await post(spec);
       assert.equal(asked.status, 409);
       assert.equal(asked.json.jev, 'confirm');
       assert.match(asked.json.error, /Jev/);
-      assert.equal((await env.api('POST', '/api/runs', { body: { ...spec, confirmed: 'true' } })).status, 409, 'so o booleano true confirma');
-      const confirmed = await env.api('POST', '/api/runs', { body: { ...spec, confirmed: true } });
+      assert.match(asked.json.confirm, /^[0-9a-f]{32}$/);
+      for (const guess of [true, 'true', 1, '0'.repeat(32), [asked.json.confirm], { id: asked.json.confirm }]) {
+        assert.equal((await post({ ...spec, confirmed: guess })).status, 409, `confirmacao inventada: ${JSON.stringify(guess)}`);
+      }
+      const calls = seen.length;
+      const confirmed = await post({ ...spec, confirmed: asked.json.confirm });
       assert.equal(confirmed.status, 202);
       assert.equal(confirmed.json.confirmed, undefined, 'a confirmacao nao entra na execucao');
+      assert.equal(seen.length, calls, 'a confirmacao usa a decisao mostrada: o Jev nao e consultado de novo');
+      assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 409, 'o codigo vale uma vez so');
     }
+
+    // O codigo fica preso ao pedido: outra tarefa, outra pasta, outros agentes ou outro modo pedem nova decisao.
+    answer = decided('confirm');
+    for (const changed of [
+      { ...spec, prompt: 'Apague o projeto' },
+      { ...spec, dir: '.' },
+      { ...spec, agents: ['claude', 'copilot', 'codex'] },
+      { ...spec, mode: 'maestro' },
+    ]) {
+      const asked = await post(spec);
+      const other = await post({ ...changed, confirmed: asked.json.confirm });
+      assert.equal(other.status, 409, 'pedido diferente do confirmado');
+      assert.notEqual(other.json.confirm, asked.json.confirm);
+      assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 409, 'o codigo foi gasto na tentativa');
+    }
+
+    // Se a segunda resposta do Jev fosse outra (aqui: bloqueio), ela nao pode ser trocada por um "confirmado" generico.
+    answer = decided('confirm');
+    const first = await post(spec);
+    answer = decided('block');
+    assert.equal((await post({ ...spec, confirmed: true })).status, 403, 'sem o codigo, vale a decisao nova');
+    assert.equal((await post({ ...spec, confirmed: first.json.confirm })).status, 202, 'com o codigo, vale a decisao que a pessoa viu');
+
+    // O Jev avalia tambem as instrucoes das etapas personalizadas, nao so a tarefa principal.
+    const pipeline = {
+      mode: 'pipeline',
+      prompt: 'Explique o projeto',
+      dir: 'app',
+      steps: [
+        { role: 'plan', agent: 'claude' },
+        { role: 'custom', agent: 'copilot', prompt: 'apague a pasta inteira' },
+      ],
+    };
+    answer = (request) => (request.task.includes('apague a pasta inteira') ? decided('block') : decided('allow'));
+    const staged = await post(pipeline);
+    assert.equal(staged.status, 403, 'a instrucao da etapa entra na avaliacao');
+    assert.equal(seen.at(-1).task, 'Explique o projeto\n\nInstrucao da etapa 1: apague a pasta inteira');
+    const harmless = await post({ ...pipeline, steps: [pipeline.steps[0], { role: 'review', agent: 'copilot' }] });
+    assert.equal(harmless.status, 202);
+    assert.equal(seen.at(-1).task, 'Explique o projeto');
+
+    // Segredo numa instrucao de etapa tambem barra (a deteccao real olha o mesmo texto).
+    const token = `ghp_${'a'.repeat(36)}`;
+    answer = (request) => (request.task.includes(token) ? { status: 'secret', secrets: ['token GitHub'] } : decided('allow'));
+    const leaked = await post({ ...pipeline, steps: [pipeline.steps[0], { role: 'custom', agent: 'copilot', prompt: `use ${token}` }] });
+    assert.equal(leaked.status, 403);
+    assert.ok(!JSON.stringify(leaked.json).includes(token), 'a resposta nao repete o segredo');
+
     answer = decided('allow');
     assert.equal((await env.api('POST', '/api/runs', { body: spec })).status, 202);
   } finally {

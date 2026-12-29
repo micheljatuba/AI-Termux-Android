@@ -69,15 +69,31 @@ function resolveBaseURL(raw) {
   return value;
 }
 
+const CONFIG_ERROR = 'Configuracao do Jev ilegivel; refaca com: ia typesafe ativar (ou desativar)';
+
+// So a ausencia do arquivo significa "nunca configurado". Arquivo ilegivel ou corrompido nao pode desligar a frente
+// de decisao em silencio: vira erro de configuracao, e o gateTask trata como indisponivel (falha fechada).
+async function readSavedConfig(file) {
+  let text;
+  try {
+    text = await readFile(file, 'utf8');
+  } catch (error) {
+    return error?.code === 'ENOENT' ? { saved: {}, configError: '' } : { saved: {}, configError: CONFIG_ERROR };
+  }
+  try {
+    const saved = JSON.parse(text);
+    const plain = saved !== null && typeof saved === 'object' && !Array.isArray(saved);
+    if (plain && (saved.enabled === undefined || typeof saved.enabled === 'boolean')) return { saved, configError: '' };
+  } catch {
+    // cai no erro de configuracao abaixo
+  }
+  return { saved: {}, configError: CONFIG_ERROR };
+}
+
 /** Le a configuracao; a chave vem do ambiente (TYPESAFE_API_KEY) ou do arquivo privado. */
 export async function loadJevConfig({ state, env = process.env }) {
   const files = jevPaths(state);
-  let saved = {};
-  try {
-    saved = JSON.parse(await readFile(files.config, 'utf8'));
-  } catch {
-    saved = {};
-  }
+  const { saved, configError } = await readSavedConfig(files.config);
   let key = (env.TYPESAFE_API_KEY || '').trim();
   let keySource = key ? 'ambiente' : 'ausente';
   if (!key) {
@@ -91,6 +107,7 @@ export async function loadJevConfig({ state, env = process.env }) {
   const model = typeof saved.model === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(saved.model) ? saved.model : DEFAULT_MODEL;
   return {
     enabled: saved.enabled === true,
+    configError,
     key: KEY_PATTERN.test(key) ? key : '',
     keySource: key && !KEY_PATTERN.test(key) ? 'invalida' : keySource,
     model,
@@ -108,12 +125,8 @@ async function ensurePrivateDir(dir) {
 export async function saveJevConfig(state, changes) {
   const files = jevPaths(state);
   await ensurePrivateDir(files.dir);
-  let current = {};
-  try {
-    current = JSON.parse(await readFile(files.config, 'utf8'));
-  } catch {
-    current = {};
-  }
+  // Um arquivo ilegivel ou corrompido e substituido por inteiro: e assim que "ia typesafe ativar" o conserta.
+  const { saved: current } = await readSavedConfig(files.config);
   const next = { ...current, ...changes };
   await writeFile(`${files.config}.next`, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
   await rename(`${files.config}.next`, files.config);
@@ -217,14 +230,25 @@ export function buildRequest({ task, files, truncated, agents, model }) {
 
 const unit = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
 
+// Uma probabilidade ausente vale 0; uma presente fora de 0..1 invalida a resposta inteira (nao vira 0 em silencio).
 function readChoice(answer, labels) {
   if (!answer || answer.type !== 'choice' || !labels.includes(answer.choice) || !unit(answer.confidence)) return null;
+  const given = answer.probabilities;
+  if (given !== undefined && (given === null || typeof given !== 'object' || Array.isArray(given))) return null;
   const probabilities = {};
   for (const label of labels) {
-    const value = answer.probabilities?.[label];
-    probabilities[label] = unit(value) ? value : 0;
+    const value = given?.[label];
+    if (value === undefined) probabilities[label] = 0;
+    else if (unit(value)) probabilities[label] = value;
+    else return null;
   }
   return { choice: answer.choice, confidence: answer.confidence, probabilities };
+}
+
+// Sinal de bloqueio lido direto da resposta, mesmo que o resto dela esteja malformado.
+function blockSignal(answer) {
+  const chance = answer?.probabilities?.block;
+  return answer?.choice === 'block' || (unit(chance) && chance >= 0.5);
 }
 
 /** Converte as respostas do Jev numa decisao local e conservadora. */
@@ -234,15 +258,26 @@ export function decide(response, request) {
   const mode = readChoice(answers?.mode, Object.keys(request.questions.mode.criteria));
   const agent = request.questions.agent ? readChoice(answers?.agent, Object.keys(request.questions.agent.criteria)) : null;
   const clear = answers?.clear?.type === 'noul' && unit(answers.clear.noul) ? answers.clear.noul : null;
+  const model = typeof response?.model === 'string' ? response.model.slice(0, 64) : request.model;
+  // O bloqueio vem antes de validar clareza e roteamento: uma resposta auxiliar invalida nao pode transformar um
+  // bloqueio em "indisponivel", que tem atalho (--sem-jev ou confirmacao no painel).
+  if (blockSignal(answers?.safety)) {
+    const chance = answers.safety.probabilities?.block;
+    return {
+      verdict: 'block',
+      reasons: [unit(chance) ? `risco alto (bloquear: ${pct(chance)})` : 'risco alto'],
+      safety,
+      clear,
+      route: { mode: mode?.choice ?? null, modeConfidence: mode?.confidence ?? null, agent: agent?.choice ?? null, agentConfidence: agent?.confidence ?? null },
+      model,
+    };
+  }
   if (!safety || !mode || clear === null || (request.questions.agent && !agent)) {
     throw new JevUnavailable('Resposta do Jev em formato inesperado');
   }
   const reasons = [];
   let verdict = 'allow';
-  if (safety.choice === 'block' || safety.probabilities.block >= 0.5) {
-    verdict = 'block';
-    reasons.push(`risco alto (bloquear: ${pct(safety.probabilities.block)})`);
-  } else if (safety.choice === 'confirm' || safety.probabilities.block >= 0.15 || safety.confidence < 0.6) {
+  if (safety.choice === 'confirm' || safety.probabilities.block >= 0.15 || safety.confidence < 0.6) {
     verdict = 'confirm';
     reasons.push(
       safety.choice === 'confirm'
@@ -262,62 +297,79 @@ export function decide(response, request) {
     safety,
     clear,
     route: { mode: mode.choice, modeConfidence: mode.confidence, agent: agent?.choice ?? null, agentConfidence: agent?.confidence ?? null },
-    model: typeof response.model === 'string' ? response.model.slice(0, 64) : request.model,
+    model,
   };
 }
 
 const pct = (value) => `${Math.round(value * 100)}%`;
 
-export async function askJev(config, body, { fetchImpl = fetch } = {}) {
-  if (!config.key) throw new JevUnavailable('Chave do TypeSafe ausente; configure com: ia typesafe configurar');
-  const base = resolveBaseURL(config.baseURL);
+// Uma requisicao ao TypeSafe com um unico prazo, que vale ate o fim da leitura do corpo: o fetch resolve quando os
+// cabecalhos chegam, e um corpo que nunca termina travaria a orquestracao se o prazo parasse ali.
+async function requestJson(config, url, init, { fetchImpl, statusErrors, unreadable }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
-  let res;
+  const late = () => new JevUnavailable(`Sem resposta do Jev em ${config.timeoutMs / 1000} s`);
   try {
-    res = await fetchImpl(`${base}/v1/systemone`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${config.key}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-      redirect: 'error',
-    });
-  } catch (error) {
-    throw new JevUnavailable(error?.name === 'AbortError' ? `Sem resposta do Jev em ${config.timeoutMs / 1000} s` : 'Sem conexao com o TypeSafe');
+    let res;
+    try {
+      res = await fetchImpl(url, { ...init, signal: controller.signal, redirect: 'error' });
+    } catch {
+      throw controller.signal.aborted ? late() : new JevUnavailable('Sem conexao com o TypeSafe');
+    }
+    const refused = statusErrors(res.status);
+    if (refused) throw new JevUnavailable(refused);
+    if (!res.ok) throw new JevUnavailable(`TypeSafe respondeu com erro ${res.status}`);
+    try {
+      return await res.json();
+    } catch {
+      if (controller.signal.aborted) throw late();
+      return unreadable();
+    }
   } finally {
     clearTimeout(timer);
   }
-  if (res.status === 401 || res.status === 403) throw new JevUnavailable('Chave do TypeSafe recusada; configure outra com: ia typesafe configurar');
-  if (res.status === 429) throw new JevUnavailable('Limite de uso do TypeSafe atingido');
-  if (!res.ok) throw new JevUnavailable(`TypeSafe respondeu com erro ${res.status}`);
-  try {
-    return await res.json();
-  } catch {
-    throw new JevUnavailable('Resposta do Jev ilegivel');
-  }
+}
+
+export async function askJev(config, body, { fetchImpl = fetch } = {}) {
+  if (!config.key) throw new JevUnavailable('Chave do TypeSafe ausente; configure com: ia typesafe configurar');
+  const base = resolveBaseURL(config.baseURL);
+  return requestJson(
+    config,
+    `${base}/v1/systemone`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${config.key}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(body),
+    },
+    {
+      fetchImpl,
+      statusErrors: (status) =>
+        status === 401 || status === 403
+          ? 'Chave do TypeSafe recusada; configure outra com: ia typesafe configurar'
+          : status === 429
+            ? 'Limite de uso do TypeSafe atingido'
+            : '',
+      unreadable: () => {
+        throw new JevUnavailable('Resposta do Jev ilegivel');
+      },
+    },
+  );
 }
 
 /** Confere chave e conexao sem enviar dados do projeto (GET /v1/models). */
 export async function checkJev(config, { fetchImpl = fetch } = {}) {
   if (!config.key) throw new JevUnavailable('Chave do TypeSafe ausente; configure com: ia typesafe configurar');
   const base = resolveBaseURL(config.baseURL);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), config.timeoutMs);
-  let res;
-  try {
-    res = await fetchImpl(`${base}/v1/models`, {
-      headers: { Authorization: `Bearer ${config.key}`, Accept: 'application/json' },
-      signal: controller.signal,
-      redirect: 'error',
-    });
-  } catch {
-    throw new JevUnavailable('Sem conexao com o TypeSafe');
-  } finally {
-    clearTimeout(timer);
-  }
-  if (res.status === 401 || res.status === 403) throw new JevUnavailable('Chave do TypeSafe recusada');
-  if (!res.ok) throw new JevUnavailable(`TypeSafe respondeu com erro ${res.status}`);
-  const data = await res.json().catch(() => null);
+  const data = await requestJson(
+    config,
+    `${base}/v1/models`,
+    { headers: { Authorization: `Bearer ${config.key}`, Accept: 'application/json' } },
+    {
+      fetchImpl,
+      statusErrors: (status) => (status === 401 || status === 403 ? 'Chave do TypeSafe recusada' : ''),
+      unreadable: () => null,
+    },
+  );
   const models = Array.isArray(data?.models) ? data.models.map((item) => String(item?.id ?? item?.name ?? item)).slice(0, 20) : [];
   return { models };
 }
@@ -339,11 +391,16 @@ async function logDecision(files, entry) {
  */
 export async function gateTask({ task, dir, agents, state, env = process.env, fetchImpl = fetch, now = () => new Date(), force = false }) {
   const config = await loadJevConfig({ state, env });
+  if (config.configError) return { status: 'unavailable', reason: config.configError };
   if (!config.enabled && !force) return { status: 'disabled' };
   const text = String(task ?? '');
   const { names, truncated } = await listProjectFiles(dir);
   const secrets = findSecrets(`${text}\n${names.join('\n')}`);
   if (secrets.length > 0) return { status: 'secret', secrets };
+  // O Jev so avalia o que cabe no limite. Um texto maior teria um trecho executado sem avaliacao: sem decisao.
+  if (text.length > LIMITS.task) {
+    return { status: 'unavailable', reason: `Tarefa longa demais para o Jev avaliar (${text.length} caracteres; limite de ${LIMITS.task})` };
+  }
   const body = buildRequest({ task: text, files: names, truncated, agents, model: config.model });
   const taskHash = createHash('sha256').update(text).digest('hex').slice(0, 16);
   try {
@@ -366,18 +423,31 @@ export function describeGate(result) {
       return `Jev indisponivel: ${result.reason}.`;
     case 'decided': {
       const { decision } = result;
-      const route = `sugestao: modo ${decision.route.mode}${decision.route.agent ? `, agente ${decision.route.agent}` : ''}`;
+      const route = decision.route.mode
+        ? [`- sugestao: modo ${decision.route.mode}${decision.route.agent ? `, agente ${decision.route.agent}` : ''}`]
+        : [];
       const head = {
         allow: 'Jev: pode seguir.',
         confirm: 'Jev: confirme antes de seguir.',
         unclear: 'Jev: a tarefa precisa de mais detalhes.',
         block: 'Jev: tarefa bloqueada.',
       }[decision.verdict];
-      return [head, ...decision.reasons.map((reason) => `- ${reason}`), `- ${route}`].join('\n');
+      return [head, ...decision.reasons.map((reason) => `- ${reason}`), ...route].join('\n');
     }
     default:
       return 'Jev desativado.';
   }
+}
+
+/**
+ * Todo o texto que os agentes vao executar: a tarefa e as instrucoes das etapas personalizadas do pipeline.
+ * E isso que a frente de decisao avalia, nao so a tarefa principal.
+ */
+export function taskText({ prompt, steps } = {}) {
+  const stages = Array.isArray(steps)
+    ? steps.map((step) => (typeof step?.prompt === 'string' ? step.prompt.trim() : '')).filter(Boolean)
+    : [];
+  return [String(prompt ?? ''), ...stages.map((text, index) => `Instrucao da etapa ${index + 1}: ${text}`)].join('\n\n');
 }
 
 export const defaultState = (env = process.env) => env.TERMUX_AI_HUB_STATE || path.join(os.homedir(), '.local', 'share', 'termux-ai');
