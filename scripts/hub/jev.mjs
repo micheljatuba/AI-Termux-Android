@@ -401,44 +401,76 @@ function assignedSecret(text) {
 //    (postgres://app:Senha#2024@db/app).
 // Nenhuma das duas atravessa a aspa que fecha o endereco (insideQuotes).
 const URL_USERINFOS = [/([^/\s?#]*)@/y, /([^/\s@]*)@/y];
-const URL_QUOTE = /["'`]/;
+const URL_QUOTE = /["']/;
+// Referencia a variavel, com valor padrao simples ou sem: ${PORTA}, ${PORTA:-5432}, $PORTA. Completa: "${PORTA" nao e.
+const URL_REF = String.raw`\$\{[A-Za-z_][A-Za-z0-9_]*(?::?[-=?+][A-Za-z0-9._-]*)?\}|\$[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_])`;
 // Host, com porta opcional (numero ou referencia): o que sobra de um endereco completo depois do usuario e da senha.
-const URL_HOST = /^[A-Za-z0-9._~%${}-]+(?::(?:\d+|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?))?$/;
-const URL_AFTER_QUOTE = /[,;:)\]}>]/;
+const URL_HOST = new RegExp(String.raw`^(?:[A-Za-z0-9._~%-]|${URL_REF})+(?::(?:\d+|${URL_REF}))?$`);
+// Separadores de dados compactos (JSON): os que podem vir antes de um texto entre aspas, e todos.
+const URL_BEFORE_VALUE = /[,:[{]/;
+const URL_SEPARATOR = /[,:[\]{}]/;
+const URL_LITERAL = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/y;
+/** Onde a aspa se fecha, a partir de `from`; -1 se nao se fecha. A aspa com mais uma barra antes e parte do texto. */
+function closingQuote(text, from, quote) {
+  let end = text.indexOf(quote, from);
+  while (end > 0 && text[end - 1] === '\\') end = text.indexOf(quote, end + 1);
+  return end;
+}
+/**
+ * true quando o que vem depois da aspa que fecha tem forma de dados: comeca num separador, segue com separadores,
+ * textos entre aspas completos e numeros, e termina dentro de um texto entre aspas ainda aberto, que e onde esta o "@"
+ * (,"email":"ana). Texto solto depois da aspa e colagem de shell ("https://app":S3cret, "https://app:1234",S3cret).
+ */
+function dataAfterQuote(rest, quote) {
+  let at = 0;
+  let separated = false;
+  while (at < rest.length) {
+    if (URL_SEPARATOR.test(rest[at])) {
+      separated = true;
+      at += 1;
+    } else if (!separated) {
+      return false;
+    } else if (rest.startsWith(quote, at)) {
+      const end = closingQuote(rest, at + quote.length, quote);
+      if (end === -1) return true;
+      separated = false;
+      at = end + quote.length;
+    } else {
+      URL_LITERAL.lastIndex = at;
+      const literal = URL_LITERAL.exec(rest);
+      if (!literal) return false;
+      separated = false;
+      at += literal[0].length;
+    }
+  }
+  return false;
+}
 /**
  * O trecho lido ate o "@", sem o que passa da aspa que fecha o endereco no texto em volta: em
  * {"url":"https://app:${SENHA}@host","email":"ana@empresa.dev"} o "@" do e-mail e de outro campo.
- * O corte so vale quando as tres coisas se confirmam; na duvida o trecho vale inteiro, como se nao houvesse aspas:
+ * As mesmas aspas, num comando de shell, colam pedacos de um endereco so ("https://app":S3cret@db vira
+ * https://app:S3cret@db), e nada no texto diz qual das duas leituras vale. O corte so acontece quando o texto tem
+ * forma de dados compactos dos dois lados do endereco; em qualquer outro caso o trecho vale inteiro:
  *  - o endereco abre logo depois de uma aspa, sozinho ou depois de um nome ("https://...", "jdbc:postgresql://...",
- *    "DATABASE_URL=postgres://..."), e a mesma aspa aparece de novo. Sem aspa antes do endereco, a aspa pode fazer
- *    parte da senha (postgres://app:Se"nha2024@db);
- *  - o que fica dentro das aspas e um endereco completo: termina em host, com porta ou sem;
- *  - depois da aspa vem um separador (",", ";", ":", ")", "]", "}" ou ">"), como entre os campos de um JSON. Se vem
- *    texto, as aspas estao colando pedacos, como no shell ("https://app:"'S3cret'"@host", "https://app:1234"S3cret@db).
+ *    "DATABASE_URL=postgres://..."), e antes dessa aspa vem um separador de dados (":", ",", "[" ou "{"). A aspa que
+ *    fecha um nome ("url":postgres://..., "DATABASE_URL"=postgres://...) vem depois do nome, e nao abre o endereco;
+ *  - o que fica dentro das aspas e um endereco completo: termina em host, com porta ou sem, antes de "?" ou "#";
+ *  - o que vem depois da aspa que fecha tem forma de dados (dataAfterQuote).
  */
 function insideQuotes(text, scheme, read) {
   if (!URL_QUOTE.test(read)) return read;
   let start = scheme;
   while (start > 0 && /[A-Za-z0-9+.:_=-]/.test(text[start - 1])) start -= 1;
-  const quote = text[start - 1] ?? '';
-  // A aspa seguida de ":" fecha o nome de um campo ({"url":postgres://...): nao e ela que abre o endereco.
-  if (!URL_QUOTE.test(quote) || text[start] === ':') return read;
-  // Aspas escapadas (\"https://...\") se fecham com a mesma aspa escapada. Dentro de aspas sem barra, a aspa com
-  // barra faz parte do texto ("postgres://app:Se\"nha2024@db").
-  let end;
-  let after;
-  if (text[start - 2] === '\\') {
-    end = read.indexOf(`\\${quote}`);
-    after = end + 2;
-  } else {
-    end = read.indexOf(quote);
-    while (end > 0 && read[end - 1] === '\\') end = read.indexOf(quote, end + 1);
-    after = end + 1;
-  }
-  if (end === -1 || !URL_AFTER_QUOTE.test(read[after] ?? '')) return read;
+  const mark = text[start - 1] ?? '';
+  if (!URL_QUOTE.test(mark)) return read;
+  // Aspas escapadas (\"https://...\"), de dados dentro de um texto, se fecham com a mesma aspa escapada.
+  const quote = text[start - 2] === '\\' ? `\\${mark}` : mark;
+  if (!URL_BEFORE_VALUE.test(text[start - 1 - quote.length] ?? '')) return read;
+  const end = closingQuote(read, 0, quote);
+  if (end === -1 || !dataAfterQuote(read.slice(end + quote.length), quote)) return read;
   const inside = read.slice(0, end);
   const at = inside.lastIndexOf('@');
-  if (!URL_HOST.test(inside.slice(at + 1))) return read;
+  if (!URL_HOST.test(inside.slice(at + 1).split(/[?#]/, 1)[0])) return read;
   return inside.slice(0, Math.max(0, at));
 }
 const URL_POINTER = /^(?:\$[A-Z_][A-Z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)$/;

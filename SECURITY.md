@@ -322,17 +322,22 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   porque aceita `?` e `#` na senha (`postgres://app:Senha#2024@db`). O
   endereco entre aspas termina na aspa que o fecha: em
   `{"url":"https://app:${SENHA}@host","email":"ana@empresa.dev"}` o `@` do
-  e-mail e de outro campo e nao conta. O corte so vale quando o endereco abre
-  logo depois da aspa, sozinho ou depois de um nome
-  (`"DATABASE_URL=postgres://..."`), o que fica dentro das aspas e um
-  endereco completo, terminado em host com porta ou sem, e depois da aspa vem
-  um separador (`,` `;` `:` `)` `]` `}` `>`). Na duvida o trecho e lido
-  inteiro: sem aspa antes do endereco uma aspa pode fazer parte da senha, e
-  aspas que colam pedacos, como no shell (`"https://app:"'Senha'"@host"`),
-  nao escondem a senha. Limites conhecidos, que seguem barrados: o endereco
-  sem aspas e sem espaco depois dele
-  (`url=https://app:${SENHA}@host,email=ana@empresa.dev`), o endereco no meio
-  de um texto entre aspas e o host IPv6 entre colchetes;
+  e-mail e de outro campo e nao conta. As mesmas aspas, num comando de shell,
+  colam pedacos de um endereco so (`curl "https://app":Senha@db` abre
+  `https://app:Senha@db`), e nada no texto diz qual das duas leituras vale.
+  Por isso o corte so acontece quando o texto tem forma de dados compactos
+  (JSON) dos dois lados do endereco, e em qualquer outro caso o trecho e lido
+  inteiro: a aspa que abre o endereco vem logo depois de `:`, `,`, `[` ou
+  `{`; dentro das aspas ha um endereco completo, terminado em host com porta
+  ou sem; e depois da aspa que fecha vem um separador seguido de outros
+  textos entre aspas ou numeros, com o `@` dentro de um texto entre aspas.
+  Consequencia aceita: em `{"url":"https://app:1234","senha":"Senha@db"}` o
+  segundo texto e lido como outro campo, e nao como o resto de uma senha.
+  Limites conhecidos, que seguem barrados: o endereco sem aspas e sem espaco
+  depois dele (`url=https://app:${SENHA}@host,email=ana@empresa.dev`), o
+  endereco no meio de um texto entre aspas, a aspa que abre depois de espaco
+  ou de `=`, codigo e HTML (`abrir("https://...");avisar("ana@empresa.dev")`)
+  e o host IPv6 entre colchetes;
 - limites conhecidos dessa deteccao, que e uma lista de formatos e nao uma
   garantia: valor com menos de 20 caracteres, senha com espacos, nome de
   campo fora da lista (`password`, `passwd`, `senha`, `secret`, `token`,

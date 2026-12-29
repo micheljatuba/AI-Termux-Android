@@ -1469,32 +1469,44 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
   ]) {
     assert.deepEqual(findSecrets(text), [], text);
   }
-  // O endereco entre aspas termina na aspa que o fecha: o "@" de outro campo, logo depois, nao e dele. Vale para o
-  // endereco que abre logo depois da aspa, sozinho ou depois de um nome, com qualquer das aspas, escapadas ou nao.
+  // O endereco entre aspas termina na aspa que o fecha quando o texto tem forma de dados compactos (JSON) dos dois
+  // lados dele: o "@" de outro campo, logo depois, nao e dele.
   for (const text of [
     '{"url":"https://user:${DB_PASSWORD}@host","email":"alice@example.com"}',
     '{"url":"https://host.exemplo.dev","email":"alice@example.com"}',
     '{"url":"https://user:********@host","email":"alice@example.com"}',
     '{"url":"https://app:${A}@${B}@host","email":"alice@example.com"}',
     "{'url':'https://user:${DB_PASSWORD}@host','email':'alice@example.com'}",
-    'url=`https://user:${DB_PASSWORD}@host`,email=`alice@example.com`',
     '{"url":"jdbc:postgresql://user:${DB_PASSWORD}@host","email":"alice@example.com"}',
     '["DATABASE_URL=postgres://app:${DB_PASSWORD}@db","ADMIN=ana@empresa.dev"]',
     '{\\"url\\":\\"https://user:${DB_PASSWORD}@host\\",\\"email\\":\\"alice@example.com\\"}',
     '{"url":"https:\\/\\/user:${DB_PASSWORD}@host","email":"alice@example.com"}',
-    // O endereco completo termina em host, com porta ou sem, em numero ou em referencia.
+    // O endereco completo termina em host, com porta ou sem, em numero ou em referencia, com valor padrao ou sem.
     '{"url":"https://localhost:8080","email":"alice@example.com"}',
     '{"url":"https://${HOST}:${PORT}","email":"alice@example.com"}',
     '{"url":"postgres://app:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}","email":"alice@example.com"}',
     '{"url":"postgres://app:${DB_PASSWORD}@db.exemplo.dev:5432","email":"alice@example.com"}',
-    // Os separadores que podem vir depois da aspa que fecha, e a aspa com barra dentro do endereco.
+    '{"url":"postgres://app:${DB_PASSWORD}@db:${DB_PORT:-5432}","email":"a@b"}',
+    '{"url":"postgres://app:${DB_PASSWORD}@${HOST:-localhost}","email":"a@b"}',
+    '{"url":"postgres://app:${DB_PASSWORD}@$DB_HOST:$DB_PORT","email":"a@b"}',
+    // Sem usuario nem senha, o host e a porta vao ate "?" ou "#".
+    '{"url":"https://host?x=1","email":"alice@example.com"}',
+    '{"url":"https://host#top","email":"alice@example.com"}',
+    '{"url":"https://host:8080?x=1#top","email":"alice@example.com"}',
+    // O que pode vir entre a aspa que fecha e o texto do "@": separadores, textos completos e numeros.
     '{"https://app:${A}@host":"alice@example.com"}',
     '["https://app:${A}@host"],["alice@example.com"]',
-    'abrir("https://app:${A}@host");avisar("alice@example.com")',
-    'a="https://app:${A}@host";b="alice@example.com"',
     '{"a":{"url":"https://app:${A}@host"},"email":"alice@example.com"}',
-    '<a href="https://app:${A}@host">alice@example.com</a>',
+    '{"url":"https://app:${A}@host","porta":5432,"ativo":true,"nota":null,"taxa":-1.5e3,"email":"alice@example.com"}',
+    '{"url":"https://app:${A}@host","nota":"a\\"b","email":"alice@example.com"}',
     '{"url":"https://user:\\"${DB_PASSWORD}\\"@host","email":"alice@example.com"}',
+    '{"url":"https://app:${A}@host","x":{"email":"alice@example.com"}}',
+    '["a","https://app:${A}@host","alice@example.com"]',
+    // Dados dentro de um texto: a aspa escapada com mais uma barra antes e parte do texto de dentro.
+    '{\\"url\\":\\"https://user:\\\\\\"${DB_PASSWORD}\\\\\\"@host\\",\\"email\\":\\"alice@example.com\\"}',
+    '{\\"url\\":\\"https://app:${A}@host\\",\\"nota\\":\\"a\\\\\\"b\\",\\"email\\":\\"alice@example.com\\"}',
+    // Em forma de dados, o texto seguinte e outro campo, mesmo que pareca o resto de uma senha.
+    '{"url":"https://app:1234","senha":"S3cret@db"}',
   ]) {
     assert.deepEqual(findSecrets(text), [], text);
   }
@@ -1510,33 +1522,76 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
     // A senha pode ter aspas: a aspa com barra dentro das aspas, outra aspa que nao a que abriu o endereco, e
     // qualquer aspa quando o endereco nao esta entre aspas.
     '"postgres://app:Se\\"nha2024@db"',
+    '{"url":"postgres://app:Se\\"nha2024@db","email":"alice@example.com"}',
     '"postgres://ana@empresa.dev:Se\'nha2024@db"',
     "'postgres://app:${A}@Se\"nha@db'",
+    "{'url':'postgres://app:${A}@Senha\"@db'}",
     'postgres://app:Se"nha2024@db',
     "senha do banco: postgres://app:Se'nha2024@db",
-    // Aspas que colam pedacos, como no shell: o que fica dentro delas nao e um endereco completo (termina no meio
-    // do usuario ou da senha, ou sem host), e o trecho e lido inteiro.
+    // No shell as aspas colam pedacos de um endereco so. Depois da aspa que fecha vem texto solto, nao um separador
+    // seguido de outro texto entre aspas: nada e cortado.
+    'curl "https://app":S3cret@db',
+    'curl "https://app:1234",S3cret@db',
+    "curl 'https://user:${PORT',S3cret@db",
     'curl "https://user:"\'S3cret\'"@host"',
     'psql "postgres://app:Se"nha2024@db',
     'psql "postgres://app:"S3cret@db',
-    '"https://user:${A}@"S3cret"@host"',
-    '"https://user:${A}@host:"S3cret"@db"',
-    '{"url":"https://host:","senha":"S3cret@db"}',
-    // Depois da aspa vem texto, nao um separador: tambem e colagem, mesmo com um endereco completo dentro das aspas.
-    '"https://app:${A}@host"S3cret@db"',
-    '"https://app:1234"\'S3cret\'"@db"',
-    '"https://host:8080"S3cret@db"',
-    '"https://app:${A}@host""S3cret@db"',
-    // A aspa que abriu o endereco nao aparece de novo, ou so aparece no fim do trecho: nada e cortado.
-    "'postgres://app:${A}@Senha\"@db'",
-    "'postgres://:${A}@Senha\"@db'",
-    '"postgres://app:${A}@host"@db"',
-    // Sem aspa antes do endereco, o caractere que vem antes dele nao fecha nada.
-    '[a,postgres://app:${A}@db1,;"S3cret"@db2]',
-    // Dentro das aspas falta o host.
-    '{"url":"https://app:${A}@","senha":"S3cret@db"}',
-    // A aspa seguida de ":" fecha o nome do campo: o endereco, sem aspas, nao termina na proxima.
+    '{"url":"https://app":S3cret@db}',
+    '{"url":"https://app:1234",S3cret@db}',
+    '{"url":"https://app:${A}@host"S3cret@db"}',
+    '{"url":"https://app:${A}@host"@db"}',
+    // Textos colados sem separador entre eles, ou colados a um numero ou a uma palavra.
+    '{"url":"https://app:1234""S3cret@db"}',
+    '{"url":"https://app:1234","a""S3cret@db"}',
+    '{"url":"https://app:1234",5"S3cret@db"}',
+    '{"url":"https://app:1234",x"S3cret@db"}',
+    '{"url":"https://app:1234",\'S3cret@db\'}',
+    // O "@" tem de estar dentro de um texto entre aspas: depois de um texto que se fechou nao esta.
+    '{"url":"https://app:1234","S3cret"@db}',
+    '{"url":"https://app:1234"}@db',
+    // A aspa que abre o endereco vem depois de um separador de dados. Depois de espaco, de "=" ou no comeco do texto
+    // pode ser um comando, e a mesma forma e lida inteira.
+    'curl "https://app:1234","S3cret@db"',
+    'URL="https://app:1234","S3cret@db"',
+    '"https://app:1234","S3cret@db"',
+    '{"url": "https://app:1234","senha":"S3cret@db"}',
+    // A aspa que fecha um nome nao abre o endereco: nem a do campo ("url":...), nem a da variavel ("NOME"=...).
     '{"url":postgres://app:${A}@host","senha":"S3cret@db"}',
+    'export "DATABASE_URL"=postgres://app:${A}@host",S3cret@db"',
+    '{"x":"DATABASE_URL"=postgres://app:${A}@host","senha":"S3cret@db"}',
+    // Sem aspa antes do endereco, o caractere que vem antes dele nao fecha nada. So aspas abrem e fecham.
+    '[a,postgres://app:${A}@db1,"S3cret@db2"]',
+    '{"url":|postgres://app:${A}@host|,|"S3cret@db|}',
+    // Chamada de funcao nao e dado: o parentese antes da aspa nao vale como separador.
+    'abrir("https://app:1234","S3cret@db")',
+    // Dentro das aspas nao ha um endereco completo: falta o host, a porta esta vazia ou nao e porta, a referencia
+    // esta pela metade.
+    '{"url":"https://app:${A}@","senha":"S3cret@db"}',
+    '{"url":"https://host:","senha":"S3cret@db"}',
+    '{"url":"https://app:Se","x":"nha@db"}',
+    '{"url":"https://user:${PORT","senha":"S3cret@db"}',
+    '{"url":"https://user:$PORT}","senha":"S3cret@db"}',
+    '{"url":"https://user:${PORT:-}}","senha":"S3cret@db"}',
+    '{"url":"https://${A}${","senha":"x:S3cret@db"}',
+    // Aspas escapadas se fecham com aspa escapada: a aspa sem barra no meio delas nao fecha nada.
+    '{\\"url\\":\\"https://app:1234","senha\\":\\"S3cret@db\\"}',
+    '{\\"url\\":\\"https://app:1234\\\\\\",\\"senha\\":\\"S3cret@db\\"}',
+  ]) {
+    assert.deepEqual(findSecrets(text), ['credencial em URL'], text);
+  }
+  // Limites conhecidos, que seguem barrados: fora da forma de dados compactos nao ha como saber onde o endereco
+  // termina, e a leitura inteira encontra o "@" do campo seguinte.
+  for (const text of [
+    'url=https://app:${SENHA}@host,email=ana@empresa.dev',
+    '{"nota":"veja https://app:${SENHA}@host","email":"ana@empresa.dev"}',
+    '{"url": "https://app:${SENHA}@host","email":"ana@empresa.dev"}',
+    '"https://app:${SENHA}@host","email":"ana@empresa.dev"',
+    'abrir("https://app:${SENHA}@host");avisar("ana@empresa.dev")',
+    'a="https://app:${SENHA}@host";b="ana@empresa.dev"',
+    '<a href="https://app:${SENHA}@host">ana@empresa.dev</a>',
+    'url=`https://app:${SENHA}@host`,email=`ana@empresa.dev`',
+    '[`https://app:${SENHA}@host`,`ana@empresa.dev`]',
+    '{"url":"http://[::1]:8080","email":"ana@empresa.dev"}',
   ]) {
     assert.deepEqual(findSecrets(text), ['credencial em URL'], text);
   }
@@ -1680,11 +1735,17 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     ['url: enderecos em serie com duas arrobas', 'a://b:${C}@${D}@e '.repeat(size / 18), []],
     ['url: marcas em serie com arroba no fim', `${'a://'.repeat(size / 4)}b:\${C}@d`, []],
     ['url: aspas em serie colando pedacos', `"a://b:${'"x'.repeat(size / 2)}@c`, ['credencial em URL']],
-    ['url: aspas em serie depois da aspa que fecha', `"a://b","${'c"'.repeat(size / 2)}@d`, []],
+    ['url: textos completos em serie depois da aspa que fecha', `{"u":"a://b"${',"c"'.repeat(size / 4)},"x@d"}`, []],
+    ['url: textos em serie e texto solto no fim', `{"u":"a://b:1"${',"c"'.repeat(size / 4)},x@d}`, ['credencial em URL']],
+    ['url: separadores em serie depois da aspa que fecha', `{"u":"a://b:1"${','.repeat(size)}x@d}`, ['credencial em URL']],
+    ['url: numeros em serie depois da aspa que fecha', `{"u":"a://b"${',1'.repeat(size / 2)},"x@d"}`, []],
+    ['url: aspas com barra em serie no texto seguinte', `{"u":"a://b","${'\\"'.repeat(size / 2)}x@d"}`, []],
+    ['url: referencias em serie no host', `{"u":"a://${'$aa'.repeat(size / 3)}!","x@d"}`, []],
+    ['url: referencias com chaves em serie no host', `{"u":"a://${'${a:-b}'.repeat(size / 7)}!","x@d"}`, []],
     ['url: aspas com barra em serie na senha', `"a://b:${'\\"'.repeat(size / 2)}x@c"`, ['credencial em URL']],
-    ['url: enderecos entre aspas em serie com e-mail', '"a://b:${C}@d","e@f",'.repeat(size / 21), []],
-    ['url: esquema composto longo entre aspas', `"${'a:'.repeat(size / 2)}//b:\${C}@d","e@f"`, []],
-    ['url: nomes em serie antes de cada endereco', '"a=b://c:${D}@e","f@g" '.repeat(size / 23), []],
+    ['url: enderecos entre aspas em serie com e-mail', `[${'"a://b:${C}@d","e@f",'.repeat(size / 21)}]`, []],
+    ['url: esquema composto longo entre aspas', `["${'a:'.repeat(size / 2)}//b:\${C}@d","e@f"]`, []],
+    ['url: nomes em serie antes de cada endereco', '["a=b://c:${D}@e","f@g"] '.repeat(size / 25), []],
     ['url: dois-pontos em serie', `a://${':'.repeat(size)}@c`, []],
     ['url: mascara longa', `a://b:${'*'.repeat(size)}@c`, []],
     ['outra escrita: letras sem aspas', `password=${'é'.repeat(size)}`, []],
