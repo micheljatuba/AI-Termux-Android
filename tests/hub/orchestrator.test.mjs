@@ -279,6 +279,33 @@ test('maestro: plano inválido é pedido de novo uma vez e depois vira erro', as
   }
 });
 
+test('maestro: a nova tentativa repete o pedido inteiro, com a equipe e os modelos permitidos', async () => {
+  let attempts = 0;
+  const env = await setup({
+    claude: ({ prompt }) => {
+      if (!prompt.includes('maestro de uma equipe')) return ok(prompt.includes('Integre') ? 'INTEGRADO' : 'PARTE');
+      attempts += 1;
+      // Na segunda chamada o coordenador omite o modelo: sem a lista no pedido ele nem saberia que ela existe.
+      return attempts === 1 ? ok('não sei dividir isso') : ok('{"tarefas":[{"agente":"claude","modelo":"haiku","titulo":"A","prompt":"faça A"}]}');
+    },
+  });
+  try {
+    const run = env.orchestrator.start({ mode: 'maestro', prompt: 'TAREFA-ORIGINAL', dir: env.work, agents: ['claude', 'copilot'], models: { claude: ['sonnet', 'haiku'] } });
+    await env.orchestrator.wait(run.id);
+    assert.equal(run.status, 'done', run.error);
+    const [first, retry] = env.calls.filter((call) => call.prompt.includes('maestro de uma equipe'));
+    assert.match(retry.prompt, /^[\s\S]*Sua resposta anterior não era um JSON válido/);
+    assert.ok(retry.prompt.startsWith(READONLY_PREAMBLE));
+    for (const piece of ['modelos permitidos: sonnet, haiku', '"modelo":"<modelo permitido ou omitido>"', '- copilot:', 'TAREFA-ORIGINAL', 'no máximo 4 subtarefas']) {
+      assert.ok(first.prompt.includes(piece), `primeiro pedido: ${piece}`);
+      assert.ok(retry.prompt.includes(piece), `nova tentativa: ${piece}`);
+    }
+    assert.equal(env.calls.find((call) => call.prompt.includes('faça A')).model, 'haiku', 'o modelo escolhido na nova tentativa e respeitado');
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test('maestro: subtarefas que falham não impedem a integração', async () => {
   const env = await setup({
     claude: ({ prompt }) => (prompt.includes('maestro de uma equipe') ? ok(PLAN) : ok(prompt.includes('falhou') ? 'INTEGRADO-COM-FALHA' : 'ARQUIVOS')),

@@ -677,6 +677,8 @@ case "$stage" in
         if [[ ! -e "$HOME/.local/bin/embedding" && ! -L "$HOME/.local/bin/embedding" ]]; then
             ln -s embeddinggemma "$HOME/.local/bin/embedding"
         fi
+        # Um painel que ja estava aberto continua com o codigo antigo ate reiniciar: avisa, sem derrubar as sessoes.
+        bash "$HOME/.local/share/termux-ai/webui.sh" aviso-atualizacao || true
         ;;
     versions)
         print_versions

@@ -19,6 +19,9 @@ embedding_pattern='embeddinggemma_web.py --host 127.0.0.1 --port 8085'
 terminal_token_marker=' -b /'
 embedding_token_marker=' --token-file '
 token_pattern='^[0-9a-f]{32}$'
+# Arquivos que o processo do painel carrega ao subir (a mesma lista de panelBuild em hub/cli.mjs).
+panel_code=(util.mjs agents.mjs jev.mjs models.mjs orchestrator.mjs sessions.mjs server.mjs index.html)
+panel_build_file="$web_dir/painel.build"
 
 fail() {
     printf 'WebUI: %s\n' "$*" >&2
@@ -196,22 +199,53 @@ panel_ready() {
     return 1
 }
 
+# Identidade do codigo do painel instalado: muda quando uma atualizacao troca um arquivo que o processo carrega.
+panel_build() {
+    local file sum
+    for file in "${panel_code[@]}"; do
+        [[ -f "$hub_dir/$file" ]] || return 1
+    done
+    sum="$(cd "$hub_dir" && cat -- "${panel_code[@]}" | sha256sum)" || return 1
+    printf '%s\n' "${sum%% *}"
+}
+
+# O processo carrega o codigo quando sobe e segue com ele depois de uma atualizacao. painel.build guarda a identidade
+# do codigo com que o painel ativo subiu; sem o arquivo, o painel e de uma versao que ainda nao o gravava.
+panel_outdated() {
+    local recorded='' current
+    if [[ -f $panel_build_file ]]; then
+        IFS= read -r recorded < "$panel_build_file" || true
+    fi
+    current="$(panel_build)" || return 0
+    [[ $recorded != "$current" ]]
+}
+
+# Nao reinicia sozinho: parar o painel encerra as sessoes de agente abertas nele.
+panel_outdated_notice() {
+    printf '%s\n' \
+        'Aviso: o painel aberto ainda roda o codigo de antes da ultima atualizacao, sem as protecoes novas (como a frente de decisao do Jev).' \
+        'Reiniciar encerra as sessoes de agente abertas nele. Quando puder: ia web stop && ia web start'
+}
+
 # A ponte de terminal so serve com o painel: se ele nao subiu, nao deixa o ttyd orfao.
 drop_panel_ttyd() {
     stop_service painel-ttyd "$panel_ttyd_pattern" >/dev/null || true
 }
 
 start_panel() {
-    local token hub_file
+    local token hub_file was_active=0
     command -v node >/dev/null 2>&1 || fail 'node nao encontrado no Linux. Execute novamente bash install.sh no Termux.'
     command -v ttyd >/dev/null 2>&1 || fail 'ttyd nao encontrado no Linux. Execute novamente bash install.sh no Termux.'
     for hub_file in server.mjs index.html attach.sh tmux.conf; do
         [[ -f "$hub_dir/$hub_file" ]] \
             || fail 'Componentes do painel ausentes no Linux. Execute novamente bash install.sh no Termux.'
     done
+    if service_pid painel "$panel_pattern" >/dev/null; then
+        was_active=1
+    fi
     if ! command -v tmux >/dev/null 2>&1; then
         printf '%s\n' 'Aviso: tmux nao encontrado no Linux; o painel abre sem terminais ao vivo. Execute novamente bash install.sh no Termux.'
-    elif ! service_pid painel "$panel_pattern" >/dev/null; then
+    elif (( ! was_active )); then
         drop_blocked_tmux
     fi
     token="$(panel_token)"
@@ -234,6 +268,13 @@ start_panel() {
         fi
         return 1
     fi
+    if (( was_active )); then
+        if panel_outdated; then
+            panel_outdated_notice
+        fi
+    elif ! panel_build > "$panel_build_file.next" || ! mv -f -- "$panel_build_file.next" "$panel_build_file"; then
+        rm -f -- "$panel_build_file" "$panel_build_file.next"
+    fi
     printf 'Painel: %s\n' "$(panel_url "$token")"
 }
 
@@ -241,6 +282,7 @@ start_panel() {
 # do PRoot as alcanca, entao parar o painel encerra tambem o tmux (e os agentes dentro dele).
 stop_panel() {
     stop_service painel "$panel_pattern"
+    rm -f -- "$panel_build_file"
     stop_service painel-ttyd "$panel_ttyd_pattern"
     stop_tmux
 }
@@ -303,7 +345,7 @@ start_default() {
 
 # Os links carregam o token (e uma senha): so aparecem quando o servico e pedido pelo nome.
 print_status() {
-    local name="$1" show_link="${2:-}" expected port pid
+    local name="$1" show_link="${2:-}" expected port pid note=''
     case "$name" in
         painel) expected="$panel_pattern"; port="$panel_port" ;;
         terminal) expected="$terminal_pattern"; port=7680 ;;
@@ -311,10 +353,15 @@ print_status() {
     esac
     if ! pid="$(service_pid "$name" "$expected")"; then
         printf '%s parado\n' "$name"
-    elif [[ $name == painel && $show_link == link ]]; then
-        printf 'painel ativo: %s (PID %s)\n' "$(panel_url "$(panel_token)")" "$pid"
+        return 0
+    fi
+    if [[ $name == painel ]] && panel_outdated; then
+        note=' [codigo de antes da ultima atualizacao; reinicie: ia web stop && ia web start]'
+    fi
+    if [[ $name == painel && $show_link == link ]]; then
+        printf 'painel ativo: %s (PID %s)%s\n' "$(panel_url "$(panel_token)")" "$pid" "$note"
     elif [[ $name == painel ]]; then
-        printf 'painel ativo (PID %s); para ver o link: ia web status painel\n' "$pid"
+        printf 'painel ativo (PID %s); para ver o link: ia web status painel%s\n' "$pid" "$note"
     elif [[ $show_link == link ]]; then
         printf '%s ativo: %s (PID %s)\n' "$name" "$("${name}_url" "$(panel_token)")" "$pid"
     else
@@ -331,6 +378,13 @@ fi
 case "$action" in
     start) target="${2:-padrao}" ;;
     stop|status) target="${2:-todos}" ;;
+    # Uso do instalador, logo depois de copiar os arquivos: avisa se o painel aberto ficou com o codigo antigo.
+    aviso-atualizacao)
+        if service_pid painel "$panel_pattern" >/dev/null && panel_outdated; then
+            panel_outdated_notice
+        fi
+        exit 0
+        ;;
     *) fail 'Uso interno: webui.sh {start|stop|status} [padrao|painel|terminal|embedding|todos]' ;;
 esac
 

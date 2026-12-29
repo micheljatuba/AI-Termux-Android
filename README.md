@@ -560,14 +560,26 @@ pedem a sua confirmacao:
 
 - uma tarefa com mais de 8.192 caracteres (o Jev nao avalia textos maiores, e
   avaliar so o comeco deixaria o resto passar sem analise);
-- um arquivo de configuracao do Jev ilegivel ou corrompido (ele nao desliga a
-  frente de decisao em silencio; refaca com `ia typesafe ativar`);
+- um arquivo de configuracao do Jev ilegivel, corrompido ou sem o campo
+  `enabled` (ele nao desliga a frente de decisao em silencio; refaca com
+  `ia typesafe ativar`);
 - uma resposta do Jev fora do formato esperado, incluindo uma avaliacao de risco
   sem a probabilidade de cada rotulo.
 
 No painel, as instrucoes das etapas personalizadas do pipeline sao avaliadas
 junto com a tarefa, e o "seguir mesmo assim" vale so para o pedido e a decisao
 mostrados na tela: se a tarefa mudar, a pergunta volta.
+
+> [!IMPORTANT]
+> **Reinicie o painel depois de atualizar.** Um painel que ja estava aberto
+> continua rodando o codigo antigo, que nao consulta o Jev. O instalador,
+> `ia web start`, `ia web status` e `ia typesafe configurar` avisam quando isso
+> acontece. Reiniciar encerra as sessoes de agente abertas no painel, por isso
+> nada e reiniciado sozinho: quando puder, rode `ia web stop && ia web start`.
+
+Uma tarefa com uma credencial colada (token do GitHub, chave de API,
+`API_KEY=...`, `{"api_key":"..."}`, `Authorization: Bearer ...`) nao e enviada
+ao TypeSafe e nao roda: retire o valor e tente de novo.
 
 ```sh
 ia typesafe configurar      # cole a chave criada em console.typesafe.ai (nao aparece na tela)

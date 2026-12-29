@@ -34,7 +34,14 @@ const SECRET_RULES = Object.freeze([
   ['token npm/GitLab', /npm_[A-Za-z0-9]{36}|glpat-[A-Za-z0-9_-]{20,}/],
   ['JWT', /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/],
   ['credencial em URL', /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/],
-  ['atribuicao de segredo', /(api[_-]?key|secret|token|passw(or)?d|senha)[A-Za-z0-9_]*\s*[:=]\s*["'][A-Za-z0-9/+_=.-]{20,}["']/i],
+  // Aceita a chave entre aspas, como em JSON: {"api_key":"..."}.
+  ['atribuicao de segredo', /(api[_-]?key|secret|token|passw(or)?d|senha)[A-Za-z0-9_]*["']?\s*[:=]\s*["'][A-Za-z0-9/+_=.-]{20,}["']/i],
+  // Valor sem aspas, como em API_KEY=...: exige letra e digito para nao barrar codigo comum (token = request.headers.authorization).
+  [
+    'atribuicao de segredo',
+    /(api[_-]?key|secret|token|passw(or)?d|senha)[A-Za-z0-9_]*["']?\s*[:=]\s*(?=[A-Za-z0-9/+_.-]*[0-9])(?=[A-Za-z0-9/+_.-]*[A-Za-z])[A-Za-z0-9/+_.-]{20,}/i,
+  ],
+  ['cabecalho Bearer', /\bBearer\s+(?=[A-Za-z0-9/+_.~-]*[0-9])(?=[A-Za-z0-9/+_.~-]*[A-Za-z])[A-Za-z0-9/+_.~-]{20,}/i],
 ]);
 
 const SENSITIVE_DIRS = new Set(['.ssh', '.aws', '.gnupg', '.claude', '.codex', '.copilot', '.gemini', '.ia', 'node_modules']);
@@ -45,7 +52,7 @@ export class JevUnavailable extends Error {}
 
 /** Nomes das regras de segredo encontradas no texto; nunca o valor. */
 export function findSecrets(text) {
-  return SECRET_RULES.filter(([, rule]) => rule.test(text)).map(([name]) => name);
+  return [...new Set(SECRET_RULES.filter(([, rule]) => rule.test(text)).map(([name]) => name))];
 }
 
 export const isSensitiveName = (name) => SENSITIVE_NAME.test(name);
@@ -71,8 +78,9 @@ function resolveBaseURL(raw) {
 
 const CONFIG_ERROR = 'Configuracao do Jev ilegivel; refaca com: ia typesafe ativar (ou desativar)';
 
-// So a ausencia do arquivo significa "nunca configurado". Arquivo ilegivel ou corrompido nao pode desligar a frente
-// de decisao em silencio: vira erro de configuracao, e o gateTask trata como indisponivel (falha fechada).
+// So a ausencia do arquivo significa "nunca configurado". Arquivo ilegivel, corrompido ou sem "enabled" booleano nao
+// pode desligar a frente de decisao em silencio: vira erro de configuracao, e o gateTask trata como indisponivel
+// (falha fechada). Tudo o que este programa grava traz "enabled".
 async function readSavedConfig(file) {
   let text;
   try {
@@ -83,7 +91,7 @@ async function readSavedConfig(file) {
   try {
     const saved = JSON.parse(text);
     const plain = saved !== null && typeof saved === 'object' && !Array.isArray(saved);
-    if (plain && (saved.enabled === undefined || typeof saved.enabled === 'boolean')) return { saved, configError: '' };
+    if (plain && typeof saved.enabled === 'boolean') return { saved, configError: '' };
   } catch {
     // cai no erro de configuracao abaixo
   }
@@ -329,6 +337,8 @@ async function requestJson(config, url, init, { fetchImpl, statusErrors, unreada
     }
   } finally {
     clearTimeout(timer);
+    // Encerra o que sobrou: numa resposta de erro o corpo nao e lido, e sem isso a conexao ficaria aberta alem do prazo.
+    controller.abort();
   }
 }
 
@@ -443,13 +453,14 @@ export function describeGate(result) {
 
 /**
  * Todo o texto que os agentes vao executar: a tarefa e as instrucoes das etapas personalizadas do pipeline.
- * E isso que a frente de decisao avalia, nao so a tarefa principal.
+ * E isso que a frente de decisao avalia, nao so a tarefa principal. So a etapa "custom" executa a propria instrucao;
+ * um texto que sobrou numa etapa de outro tipo nao roda e por isso nao sai do aparelho.
  */
 export function taskText({ prompt, steps } = {}) {
-  const stages = Array.isArray(steps)
-    ? steps.map((step) => (typeof step?.prompt === 'string' ? step.prompt.trim() : '')).filter(Boolean)
-    : [];
-  return [String(prompt ?? ''), ...stages.map((text, index) => `Instrucao da etapa ${index + 1}: ${text}`)].join('\n\n');
+  const stages = (Array.isArray(steps) ? steps : [])
+    .map((step, index) => ({ index, text: step?.role === 'custom' && typeof step.prompt === 'string' ? step.prompt.trim() : '' }))
+    .filter((stage) => stage.text);
+  return [String(prompt ?? ''), ...stages.map((stage) => `Instrucao da etapa ${stage.index + 1}: ${stage.text}`)].join('\n\n');
 }
 
 export const defaultState = (env = process.env) => env.TERMUX_AI_HUB_STATE || path.join(os.homedir(), '.local', 'share', 'termux-ai');

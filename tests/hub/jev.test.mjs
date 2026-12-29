@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { describeAgents } from '../../scripts/hub/agents.mjs';
-import { run } from '../../scripts/hub/cli.mjs';
+import { panelBuild, panelOutdated, run } from '../../scripts/hub/cli.mjs';
 import {
   buildRequest,
   checkJev,
@@ -47,6 +47,7 @@ async function fakeTypeSafe(handler) {
     let raw = '';
     for await (const chunk of req) raw += chunk;
     const entry = { method: req.method, url: req.url, headers: req.headers, body: raw ? JSON.parse(raw) : null, raw };
+    entry.closed = new Promise((resolve) => res.on('close', resolve));
     requests.push(entry);
     const reply = await handler(entry);
     if (reply.delayMs) await new Promise((resolve) => setTimeout(resolve, reply.delayMs));
@@ -106,6 +107,37 @@ test('segredos conhecidos sao detectados sem repetir o valor', () => {
   assert.deepEqual(findSecrets(`use ${fakeToken()} no deploy`), ['token GitHub']);
   assert.deepEqual(findSecrets('explique o modulo de login'), []);
   assert.deepEqual(findSecrets('task-manager-description-longer-than-twenty'), []);
+});
+
+test('segredos colados em JSON, em variavel de ambiente ou em cabecalho Bearer sao detectados', () => {
+  const value = 'ExampleCredential0123456789';
+  for (const [text, rule] of [
+    [`{"api_key":"${value}"}`, 'atribuicao de segredo'],
+    [`{ "apiKey" : "${value}" }`, 'atribuicao de segredo'],
+    [`{'password': '${value}'}`, 'atribuicao de segredo'],
+    [`API_KEY=${value}`, 'atribuicao de segredo'],
+    [`export TYPESAFE_API_KEY=ts_test_key_0123456789abcdef`, 'atribuicao de segredo'],
+    [`client_secret: ${value}`, 'atribuicao de segredo'],
+    [`"token":${value}`, 'atribuicao de segredo'],
+    [`senha = "${value}"`, 'atribuicao de segredo'],
+    [`curl -H "Authorization: Bearer ${value}" https://api.exemplo.dev`, 'cabecalho Bearer'],
+  ]) {
+    assert.deepEqual(findSecrets(`rode com ${text} e me diga o erro`), [rule], text);
+  }
+  // Codigo e prosa comuns numa tarefa nao podem virar "segredo": esse resultado nao tem atalho.
+  for (const text of [
+    'por que token = request.headers.authorization vem vazio?',
+    'const password = process.env.DATABASE_PASSWORD_VALUE;',
+    'token_file=/home/user/.config/app/token.txt',
+    'a senha: deve ter no minimo vinte caracteres e um simbolo',
+    'api_key: process.env.OPENAI_API_KEY_FOR_PRODUCTION',
+    'use o cabecalho Bearer com o token do usuario autenticado',
+    'secret=curto123',
+    '{"token": null, "password": ""}',
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+  assert.deepEqual(findSecrets(`API_KEY=${value} e "api_key":"${value}"`), ['atribuicao de segredo'], 'a regra aparece uma vez so');
 });
 
 test('a requisicao leva tarefa, nomes de arquivos e perguntas tipadas, nunca o conteudo dos arquivos', () => {
@@ -193,8 +225,16 @@ test('politica de decisao: bloqueio vale mesmo com o resto da resposta invalido;
 test('taskText: junta a tarefa e as instrucoes das etapas personalizadas', () => {
   assert.equal(taskText({ prompt: 'Explique' }), 'Explique');
   assert.equal(taskText({ prompt: 'Explique', steps: [{ role: 'plan' }, { role: 'custom', prompt: '  ' }] }), 'Explique');
-  const text = taskText({ prompt: 'Explique', steps: [{ role: 'plan', prompt: 'liste riscos' }, 'lixo', null, { prompt: 7 }, { role: 'custom', prompt: ' apague tudo ' }] });
-  assert.equal(text, 'Explique\n\nInstrucao da etapa 1: liste riscos\n\nInstrucao da etapa 2: apague tudo');
+  const text = taskText({
+    prompt: 'Explique',
+    steps: [{ role: 'custom', prompt: 'liste riscos' }, 'lixo', null, { role: 'custom', prompt: 7 }, { role: 'custom', prompt: ' apague tudo ' }],
+  });
+  assert.equal(text, 'Explique\n\nInstrucao da etapa 1: liste riscos\n\nInstrucao da etapa 5: apague tudo', 'o numero e a posicao da etapa');
+  // So a etapa personalizada executa a propria instrucao: o texto que sobrou em outro tipo de etapa nao roda,
+  // entao nao e avaliado nem sai do aparelho.
+  for (const role of ['plan', 'implement', 'review', 'inexistente', undefined]) {
+    assert.equal(taskText({ prompt: 'Explique', steps: [{ role, prompt: 'texto antigo, escondido na tela' }] }), 'Explique', String(role));
+  }
   assert.equal(taskText({ prompt: 'x', steps: 'nao e lista' }), 'x');
   assert.equal(taskText(), '');
 });
@@ -283,6 +323,17 @@ test('gateTask: indisponivel em erro, chave recusada, tempo esgotado, redirecion
     assert.equal(outside.status, 'unavailable');
     assert.match(outside.reason, /https/);
 
+    // Resposta de erro com corpo que nao termina: o erro sai na hora e a conexao e encerrada, sem ficar aberta.
+    for (const status of [401, 429, 500]) {
+      reply = { status, stallBody: true };
+      const before = Date.now();
+      result = await gate();
+      assert.equal(result.status, 'unavailable');
+      assert.ok(Date.now() - before < 1500, `erro ${status} nao espera o corpo`);
+      const closed = await Promise.race([api.requests.at(-1).closed.then(() => true), new Promise((resolve) => setTimeout(resolve, 1500, false))]);
+      assert.ok(closed, `erro ${status}: a conexao com corpo pendente foi encerrada`);
+    }
+
     // O teste de conexao tambem nao pode travar num corpo que nunca termina.
     reply = { stallBody: true };
     const started = Date.now();
@@ -306,7 +357,7 @@ test('gateTask: configuracao ilegivel nao desliga a frente de decisao em silenci
     assert.equal((await gate()).status, 'decided');
     const before = api.requests.length;
 
-    for (const content of ['{"enabled": tr', '', 'null', '[]', '"texto"', '{"enabled":"sim"}', '{"enabled":1}']) {
+    for (const content of ['{"enabled": tr', '', 'null', '[]', '"texto"', '{"enabled":"sim"}', '{"enabled":1}', '{}', '{"model":"jev-latest"}', '{"enabled":null}']) {
       await writeFile(file, content);
       const result = await gate();
       assert.equal(result.status, 'unavailable', `conteudo ${JSON.stringify(content)}`);
@@ -543,6 +594,71 @@ test('ia decidir e ia typesafe: sugestao, codigos de saida e chave que nunca apa
     await assert.rejects(stat(path.join(ws.state, 'typesafe', 'key')));
     assert.equal((await cli(ws, api, ['typesafe', 'ativar'])).code, 2, 'ativar sem chave falha');
     assert.equal((await cli(ws, api, ['typesafe', 'xyz'])).code, 2);
+  } finally {
+    await api.close();
+    await ws.cleanup();
+  }
+});
+
+test('painel aberto antes de uma atualizacao: detectado pelo codigo com que subiu, e avisado ao ativar o Jev', async () => {
+  const ws = await workspace();
+  const api = await fakeTypeSafe((request) => (request.url === '/v1/models' ? { json: { models: [] } } : { json: answers() }));
+  const web = path.join(ws.state, 'web');
+  const hubDir = path.join(ws.base, 'hub');
+  const procDir = path.join(ws.base, 'proc');
+  const files = ['util.mjs', 'agents.mjs', 'jev.mjs', 'models.mjs', 'orchestrator.mjs', 'sessions.mjs', 'server.mjs', 'index.html'];
+  const check = () => panelOutdated(ws.state, { hubDir, procDir });
+  try {
+    await mkdir(web, { recursive: true });
+    await mkdir(hubDir);
+    for (const file of files) await writeFile(path.join(hubDir, file), `conteudo de ${file}\n`);
+    const build = await panelBuild(hubDir);
+    assert.match(build, /^[0-9a-f]{64}$/);
+
+    assert.equal(await check(), false, 'sem painel aberto nao ha o que avisar');
+    await writeFile(path.join(web, 'painel.pid'), '4242\n');
+    assert.equal(await check(), false, 'PID sem processo: painel parado');
+    await mkdir(path.join(procDir, '4242'), { recursive: true });
+    await writeFile(path.join(procDir, '4242', 'cmdline'), 'sleep\x00300\x00');
+    assert.equal(await check(), false, 'o PID e de outro programa');
+    await writeFile(path.join(procDir, '4242', 'cmdline'), `node\x00/home/x/.local/share/termux-ai/hub/server.mjs\x00`);
+    assert.equal(await check(), true, 'painel ativo sem registro: subiu numa versao anterior');
+    await writeFile(path.join(web, 'painel.build'), `${build}\n`);
+    assert.equal(await check(), false, 'painel ativo com o codigo instalado');
+    await writeFile(path.join(hubDir, 'jev.mjs'), 'codigo novo\n');
+    assert.equal(await check(), true, 'um arquivo mudou depois que o painel subiu');
+    assert.notEqual(await panelBuild(hubDir), build);
+    await writeFile(path.join(web, 'painel.build'), `${await panelBuild(hubDir)}\n`);
+    assert.equal(await check(), false);
+    await rm(path.join(hubDir, 'models.mjs'));
+    assert.equal(await check(), true, 'sem conseguir conferir o codigo, trata como desatualizado');
+    await writeFile(path.join(web, 'painel.pid'), 'nao-e-pid\n');
+    assert.equal(await check(), false);
+
+    // Na CLI: ativar o Jev com o painel antigo aberto avisa que ele ainda nao consulta o Jev.
+    const notice = /o painel aberto ainda roda o código de antes da última atualização e NÃO consulta o Jev[\s\S]*ia web stop && ia web start/;
+    const seen = [];
+    const outdated = { panelCheck: async (state) => (seen.push(state), true) };
+    let res = await cli(ws, api, ['typesafe', 'configurar'], { readSecret: async () => KEY, ...outdated });
+    assert.equal(res.code, 0);
+    assert.match(res.err, notice);
+    assert.deepEqual(seen, [ws.state]);
+    res = await cli(ws, api, ['typesafe', 'ativar'], outdated);
+    assert.match(res.err, notice);
+    res = await cli(ws, api, ['typesafe', 'status'], outdated);
+    assert.match(res.err, notice, 'com o Jev ativo, o status tambem avisa');
+    for (const action of ['configurar', 'ativar', 'status']) {
+      res = await cli(ws, api, ['typesafe', action], { readSecret: async () => KEY, panelCheck: async () => false });
+      assert.doesNotMatch(res.err, /painel aberto/, `${action}: painel em dia, sem aviso`);
+    }
+    res = await cli(ws, api, ['typesafe', 'desativar'], outdated);
+    assert.doesNotMatch(res.err, /painel aberto/);
+    res = await cli(ws, api, ['typesafe', 'status'], outdated);
+    assert.doesNotMatch(res.err, /painel aberto/, 'com o Jev desligado nao ha o que avisar');
+    // Sem injecao, a checagem real roda e nao acha painel neste estado de teste.
+    res = await cli(ws, api, ['typesafe', 'ativar']);
+    assert.equal(res.code, 0);
+    assert.doesNotMatch(res.err, /painel aberto/);
   } finally {
     await api.close();
     await ws.cleanup();

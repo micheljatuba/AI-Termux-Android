@@ -101,7 +101,9 @@ the device, never file contents; tasks containing known secrets are never sent.
 If Jev is unreachable, nothing runs without your explicit confirmation; the
 same applies to tasks longer than 8,192 characters (Jev does not rate longer
 text), to an unreadable Jev config file and to malformed answers. A block is
-never bypassed.
+never bypassed. After an update, restart a panel that was already open
+(`ia web stop && ia web start`): it keeps running the old code, without Jev,
+until then, and the installer and `ia web start` warn about it.
 
 `ia orquestrar auto "task"` puts it together: Jev decides, Hermes (when
 installed) coordinates and picks the agent and model for each subtask

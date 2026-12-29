@@ -550,9 +550,53 @@ grep -Fq 'painel ativo (PID' <<< "$panel_overview" || fail_test "the overview do
 if grep -Fq "$panel_token" <<< "$panel_overview"; then
     fail_test 'the status overview leaked the panel token'
 fi
+# Painel aberto antes de uma atualizacao: o processo segue com o codigo antigo. Avisa, sem reiniciar sozinho.
+panel_notice='Aviso: o painel aberto ainda roda o codigo de antes da ultima atualizacao'
+panel_note='[codigo de antes da ultima atualizacao; reinicie: ia web stop && ia web start]'
+panel_pid_before="$(< "$panel_state/web/painel.pid")"
+# O primeiro argumento e so um marcador: com "node -e", argv[1] apontando para o cli.mjs o faria rodar como comando.
+panel_build_js="$(env PATH="$real_path" node --input-type=module -e 'const { panelBuild } = await import(process.argv[2]); console.log(await panelBuild());' modulo "$panel_state/hub/cli.mjs")"
+assert_equal "$(< "$panel_state/web/painel.build")" "$panel_build_js" 'records the build of the running panel, same value in shell and Node'
+[[ $panel_build_js =~ ^[0-9a-f]{64}$ ]] || fail_test "unexpected panel build: $panel_build_js"
+if grep -Fq "$panel_notice" <<< "$panel_again"; then
+    fail_test 'a panel running the installed code was reported as outdated'
+fi
+if grep -Fq "$panel_note" <<< "$panel_overview"; then
+    fail_test 'the status marked an up-to-date panel as outdated'
+fi
+update_out="$(HOME="$panel_home" PATH="$real_path" bash "$setup_script" install-assets "$project_root")"
+[[ -z $update_out ]] || fail_test "reinstalling the same code warned about the panel: $update_out"
+# A atualizacao troca um arquivo que o painel carrega.
+printf '\n// atualizacao simulada\n' >> "$panel_state/hub/jev.mjs"
+outdated_start="$(run_panel_webui start painel)"
+grep -Fq "$panel_notice" <<< "$outdated_start" || fail_test "a start over an outdated panel did not warn: $outdated_start"
+grep -Fq 'ia web stop && ia web start' <<< "$outdated_start" || fail_test 'the warning does not say how to restart'
+grep -Fxq "Painel: $panel_url" <<< "$outdated_start" || fail_test 'the outdated panel lost its link'
+assert_equal "$(< "$panel_state/web/painel.pid")" "$panel_pid_before" 'does not restart an outdated panel on its own (sessions stay open)'
+grep -Fq "$panel_note" <<< "$(run_panel_webui status)" || fail_test 'the overview does not mark the outdated panel'
+grep -Fq "$panel_note" <<< "$(run_panel_webui status painel)" || fail_test 'status painel does not mark the outdated panel'
+grep -Fq "$panel_notice" <<< "$(run_panel_webui aviso-atualizacao)" || fail_test 'the installer check did not warn about the outdated panel'
+# O instalador repoe o arquivo: o codigo volta a ser o que o painel carregou e o aviso some.
+update_out="$(HOME="$panel_home" PATH="$real_path" bash "$setup_script" install-assets "$project_root")"
+[[ -z $update_out ]] || fail_test "the panel was still reported as outdated after the code matched again: $update_out"
+# Painel de uma versao que ainda nao gravava painel.build (o caso da atualizacao que traz o Jev).
+rm "$panel_state/web/painel.build"
+update_out="$(HOME="$panel_home" PATH="$real_path" bash "$setup_script" install-assets "$project_root")"
+grep -Fq "$panel_notice" <<< "$update_out" || fail_test "the installer did not warn about a panel from an older version: $update_out"
+grep -Fq "$panel_notice" <<< "$(run_panel_webui start painel)" || fail_test 'a panel without a recorded build was not treated as outdated'
+[[ ! -e "$panel_state/web/painel.build" ]] || fail_test 'a start over a running panel recorded a build it did not load'
+assert_equal "$(< "$panel_state/web/painel.pid")" "$panel_pid_before" 'keeps the old panel running until the person restarts it'
 panel_stopped="$(run_panel_webui stop painel)"
 grep -Fxq 'painel encerrado.' <<< "$panel_stopped"
 grep -Fxq 'painel-ttyd encerrado.' <<< "$panel_stopped"
+[[ -z "$(run_panel_webui aviso-atualizacao)" ]] || fail_test 'the installer check warned with the panel stopped'
+restart_out="$(run_panel_webui start painel)"
+if grep -Fq "$panel_notice" <<< "$restart_out"; then
+    fail_test 'a freshly restarted panel was reported as outdated'
+fi
+assert_equal "$(< "$panel_state/web/painel.build")" "$panel_build_js" 'records the build again after the restart'
+panel_stopped="$(run_panel_webui stop painel)"
+[[ ! -e "$panel_state/web/painel.build" ]] || fail_test 'stopping the panel left its build record behind'
 assert_equal "$(run_panel_webui status painel)" 'painel parado' 'reports the stopped panel'
 assert_equal "$(panel_status_code "$panel_url")" 000 'stops answering after the panel stops'
 

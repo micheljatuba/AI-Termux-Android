@@ -1325,7 +1325,8 @@ function buildSpec() {
       if (!isReady(stage.agent)) return { error: `Etapa ${index + 1}: escolha um agente instalado.` };
       if (stage.role === 'custom' && !stage.prompt.trim()) return { error: `Etapa ${index + 1}: escreva a instrução da etapa personalizada.` };
     }
-    spec.steps = O.stages.map(({ role, agent, prompt: text }) => ({ role, agent, prompt: text }));
+    // So a etapa personalizada leva instrucao: o texto que sobrou ao trocar o tipo da etapa nao e enviado.
+    spec.steps = O.stages.map(({ role, agent, prompt: text }) => (role === 'custom' ? { role, agent, prompt: text } : { role, agent }));
   } else {
     const agents = chosen(O.workers).filter(isReady);
     if (!agents.length) return { error: 'Escolha pelo menos 1 agente instalado para executar as subtarefas.' };

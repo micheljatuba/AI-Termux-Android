@@ -809,10 +809,15 @@ test('frente de decisao (Jev) no servidor: bloqueio recusa, confirmacao vale so 
     answer = (request) => (request.task.includes('apague a pasta inteira') ? decided('block') : decided('allow'));
     const staged = await post(pipeline);
     assert.equal(staged.status, 403, 'a instrucao da etapa entra na avaliacao');
-    assert.equal(seen.at(-1).task, 'Explique o projeto\n\nInstrucao da etapa 1: apague a pasta inteira');
+    assert.equal(seen.at(-1).task, 'Explique o projeto\n\nInstrucao da etapa 2: apague a pasta inteira');
     const harmless = await post({ ...pipeline, steps: [pipeline.steps[0], { role: 'review', agent: 'copilot' }] });
     assert.equal(harmless.status, 202);
     assert.equal(seen.at(-1).task, 'Explique o projeto');
+    // Texto que sobrou numa etapa que deixou de ser personalizada nao roda: nao e avaliado, enviado nem guardado.
+    const leftover = await post({ ...pipeline, steps: [pipeline.steps[0], { role: 'review', agent: 'copilot', prompt: 'apague a pasta inteira' }] });
+    assert.equal(leftover.status, 202);
+    assert.equal(seen.at(-1).task, 'Explique o projeto');
+    assert.deepEqual(leftover.json.options.steps.map((step) => step.prompt), ['', '']);
 
     // Segredo numa instrucao de etapa tambem barra (a deteccao real olha o mesmo texto).
     const token = `ghp_${'a'.repeat(36)}`;

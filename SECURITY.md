@@ -116,8 +116,17 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   avaliado pela metade), probabilidade fora de 0 a 1 ou ausente na avaliacao
   de risco e resposta que nao chega inteira dentro do prazo; o modo auto nao
   roda sem decisao;
+- um painel aberto antes de uma atualizacao segue com o codigo antigo (sem a
+  frente de decisao) ate ser reiniciado; o instalador, `ia web start`,
+  `ia web status` e `ia typesafe configurar` avisam, comparando o codigo
+  instalado com o que o painel carregou ao subir. Ele nao e reiniciado
+  sozinho, porque isso encerraria as sessoes de agente abertas;
+- a deteccao de segredos cobre tambem chaves JSON entre aspas, valores sem
+  aspas (`API_KEY=...`) e cabecalhos `Bearer`; continua sendo uma lista de
+  formatos conhecidos, nao uma garantia;
 - no painel, a avaliacao cobre a tarefa e as instrucoes das etapas
-  personalizadas, e a confirmacao e um codigo de uso unico, com validade de 5
+  personalizadas (o texto de uma etapa de outro tipo nao roda e nao e
+  enviado), e a confirmacao e um codigo de uso unico, com validade de 5
   minutos, preso ao pedido e a decisao mostrados: o servidor nao aceita um
   "confirmado" generico nem reaproveita o codigo em outro pedido;
 - a decisao e um filtro adicional, **nao uma garantia**: a classificacao de um

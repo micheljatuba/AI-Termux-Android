@@ -1,9 +1,10 @@
 // "ia orquestrar": comparar, pipeline e maestro direto no terminal (somente leitura).
-import { stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { describeAgents, getAgent, supportsModel } from './agents.mjs';
 import { checkJev, describeGate, forgetJevKey, gateTask, loadJevConfig, saveJevConfig, saveJevKey } from './jev.mjs';
@@ -11,6 +12,9 @@ import { loadModelPolicy, saveModelPolicy, withAgentModels } from './models.mjs'
 import { Orchestrator } from './orchestrator.mjs';
 import { HubError, clampInt } from './util.mjs';
 
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+// Arquivos que o processo do painel carrega ao subir (a mesma lista de panel_code em webui.sh).
+const PANEL_CODE = ['util.mjs', 'agents.mjs', 'jev.mjs', 'models.mjs', 'orchestrator.mjs', 'sessions.mjs', 'server.mjs', 'index.html'];
 const PREFERENCE = ['claude', 'copilot', 'codex', 'agy', 'opencode', 'hermes'];
 const MODE_ALIASES = { comparar: 'compare', compare: 'compare', pipeline: 'pipeline', maestro: 'maestro', auto: 'auto' };
 const MODE_NAMES = { compare: 'comparar', pipeline: 'pipeline', maestro: 'maestro' };
@@ -264,6 +268,37 @@ async function modelsCommand(rest, { state, say }) {
   return 0;
 }
 
+/** Identidade do codigo do painel instalado; o webui.sh grava a mesma conta em web/painel.build quando o painel sobe. */
+export async function panelBuild(hubDir = HERE) {
+  const hash = createHash('sha256');
+  for (const file of PANEL_CODE) hash.update(await readFile(path.join(hubDir, file)));
+  return hash.digest('hex');
+}
+
+/**
+ * true quando ha um painel aberto que subiu com um codigo diferente do instalado. O processo carrega o codigo ao
+ * subir: um painel aberto antes de uma atualizacao segue com o antigo, sem a frente de decisao, ate ser reiniciado.
+ */
+export async function panelOutdated(state, { hubDir = HERE, procDir = '/proc' } = {}) {
+  const web = path.join(state, 'web');
+  try {
+    const pid = (await readFile(path.join(web, 'painel.pid'), 'utf8')).trim();
+    if (!/^[1-9][0-9]*$/.test(pid)) return false;
+    const cmdline = (await readFile(path.join(procDir, pid, 'cmdline'), 'utf8')).replaceAll('\0', ' ');
+    if (!cmdline.includes('termux-ai/hub/server.mjs')) return false;
+  } catch {
+    return false; // nao ha painel aberto
+  }
+  const recorded = await readFile(path.join(web, 'painel.build'), 'utf8').then((text) => text.trim(), () => '');
+  const current = await panelBuild(hubDir).catch(() => null);
+  return recorded !== current;
+}
+
+const PANEL_OUTDATED_NOTICE = [
+  'Aviso: o painel aberto ainda roda o código de antes da última atualização e NÃO consulta o Jev.',
+  'Reiniciar encerra as sessões de agente abertas nele. Quando puder, no Termux: ia web stop && ia web start',
+];
+
 // Comando que executa a sugestao do Jev. Cada modo escolhe o agente por uma opcao diferente: -a troca a equipe
 // inteira (e um unico agente nao compara nem executa por todos), entao o agente sugerido entra como juiz ou coordenador.
 function followUp(route) {
@@ -305,13 +340,18 @@ async function passGate({ result, values, canAsk, ask, warn }) {
   return false;
 }
 
-async function typesafeCommand(action = 'status', { state, env, say, warn, readSecret, stdinIsTTY, fetchImpl }) {
+async function typesafeCommand(action = 'status', { state, env, say, warn, readSecret, stdinIsTTY, fetchImpl, panelCheck }) {
+  // Ativar o Jev com um painel antigo aberto daria a impressao de protecao onde ela ainda nao existe.
+  const warnOutdatedPanel = async () => {
+    if (await panelCheck(state)) for (const line of PANEL_OUTDATED_NOTICE) warn(line);
+  };
   if (action === 'status') {
     const config = await loadJevConfig({ state, env });
     say(`TypeSafe Jev: ${config.enabled ? 'ativo (toda orquestração passa antes pelo Jev)' : 'desativado'}`);
     say(`Chave: ${{ arquivo: 'salva em arquivo privado', ambiente: 'da variável TYPESAFE_API_KEY', invalida: 'inválida', ausente: 'não configurada' }[config.keySource]}`);
     say(`Modelo: ${config.model}`);
     if (config.configError) say(`Atenção: ${config.configError}. Até lá, toda orquestração pede confirmação.`);
+    if (config.enabled) await warnOutdatedPanel();
     if (!config.key) say('Crie uma chave em https://console.typesafe.ai e execute: ia typesafe configurar');
     return 0;
   }
@@ -320,12 +360,14 @@ async function typesafeCommand(action = 'status', { state, env, say, warn, readS
     await saveJevConfig(state, { enabled: true });
     say('Chave salva em arquivo privado e frente de decisão ativada.');
     say('Confira a conexão com: ia typesafe testar');
+    await warnOutdatedPanel();
     return 0;
   }
   if (action === 'ativar') {
     if (!(await loadJevConfig({ state, env })).key) throw new HubError(400, 'Configure a chave antes: ia typesafe configurar');
     await saveJevConfig(state, { enabled: true });
     say('Frente de decisão ativada.');
+    await warnOutdatedPanel();
     return 0;
   }
   if (action === 'desativar') {
@@ -369,6 +411,7 @@ export async function run(
     ask = askYesNo,
     readSecret = readSecretInput,
     fetchImpl = fetch,
+    panelCheck = panelOutdated,
   } = {},
 ) {
   const say = (text = '') => out.write(`${text}\n`);
@@ -400,7 +443,7 @@ export async function run(
   }
   if (command === 'typesafe') {
     try {
-      return await typesafeCommand(rest[0], { state, env, say, warn, readSecret, stdinIsTTY, fetchImpl });
+      return await typesafeCommand(rest[0], { state, env, say, warn, readSecret, stdinIsTTY, fetchImpl, panelCheck });
     } catch (error) {
       warn(`Erro: ${error.message}`);
       return 2;

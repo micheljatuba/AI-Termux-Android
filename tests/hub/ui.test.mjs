@@ -53,6 +53,10 @@ test('a confirmação do Jev reenvia o código devolvido pelo servidor, nunca um
   assert.match(code, /throw new ApiError\(res\.status, data\?\.error \|\| `Erro \$\{res\.status\}`, data\);/);
 });
 
+test('o pipeline só envia instrução de etapa personalizada', () => {
+  assert.match(code, /role === 'custom' \? \{ role, agent, prompt: text \} : \{ role, agent \}/);
+});
+
 test('os terminais usam o ttyd pelo caminho relativo t/ e uma sessão por iframe', () => {
   assert.match(code, /src:\s*`t\/\?arg=\$\{encodeURIComponent\(name\)\}`/);
 });

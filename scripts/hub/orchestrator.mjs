@@ -282,13 +282,15 @@ function stepPrompt(task, step, previous, results) {
   return withPreamble(lines.join('\n'));
 }
 
-function coordinatorPrompt(task, workers, maxTasks, models = {}) {
+function coordinatorPrompt(task, workers, maxTasks, models = {}, { retry = false } = {}) {
   const team = workers
     .map((id) => `- ${id}: ${labelOf(id)}${models[id]?.length ? ` (modelos permitidos: ${models[id].join(', ')})` : ''}`)
     .join('\n');
   const withModels = workers.some((id) => models[id]?.length);
   return withPreamble(
     [
+      // Cada chamada e independente: a nova tentativa repete o pedido inteiro, com a equipe e os modelos permitidos.
+      ...(retry ? ['Sua resposta anterior não era um JSON válido no formato pedido. Siga o formato abaixo à risca.', ''] : []),
       'Você é o maestro de uma equipe de agentes de IA (todos somente leitura).',
       `Divida a tarefa abaixo em no máximo ${maxTasks} subtarefas independentes, que possam ser executadas em paralelo.`,
       '',
@@ -380,7 +382,8 @@ export function normalizeSpec(spec, installed) {
     const defaults = ['plan', 'implement', 'review'];
     options.steps = raw.map((item, index) => {
       const role = ROLES.includes(item?.role) ? item.role : defaults[Math.min(index, defaults.length - 1)];
-      const custom = typeof item?.prompt === 'string' ? item.prompt.trim().slice(0, LIMITS.subtaskPrompt) : '';
+      // So a etapa personalizada executa (e guarda) a propria instrucao; nas outras, um texto enviado e descartado.
+      const custom = role === 'custom' && typeof item?.prompt === 'string' ? item.prompt.trim().slice(0, LIMITS.subtaskPrompt) : '';
       if (role === 'custom' && !custom) fail(`Etapa ${index + 1}: escreva a instrução da etapa personalizada`);
       return { agent: pick(item?.agent, `Etapa ${index + 1}`), role, prompt: custom };
     });
@@ -752,11 +755,7 @@ export class Orchestrator extends EventEmitter {
         return;
       }
       tasks = parseMaestroPlan(plan.output, agents, maxTasks, models);
-      if (!tasks) {
-        prompt = withPreamble(
-          `Sua resposta anterior não era um JSON válido no formato pedido. Responda SOMENTE com o JSON {"tarefas":[{"agente","titulo","prompt"}]} para a tarefa:\n\n${run.prompt}\n\nAgentes permitidos: ${agents.join(', ')}.`,
-        );
-      }
+      if (!tasks) prompt = coordinatorPrompt(run.prompt, agents, maxTasks, models, { retry: true });
     }
     if (signal.aborted) return;
     if (!tasks) {
