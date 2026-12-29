@@ -108,9 +108,12 @@ const DEFINITIONS = [
     color: '#e3b341',
     session: ['hermes'],
     reads: false,
-    guard: 'Só ferramentas web e search; não lê nem altera arquivos.',
+    guard: 'Só ferramentas web e search, e nenhuma de rede ao julgar ou integrar respostas de outros agentes; não lê nem altera arquivos.',
     login: 'ia hermes setup',
-    headless: ({ prompt }) => ({ args: ['-z', prompt, '-t', 'web,search'] }),
+    // "offline": o pedido traz respostas de agentes que leram o projeto. Texto vindo do repositorio nao chega a um
+    // agente com ferramenta de rede (uma instrucao plantada num arquivo poderia mandar o trecho citado para um
+    // endereco externo): ai o Hermes roda so com a lista de tarefas interna (todo), sem web nem search.
+    headless: ({ prompt, offline }) => ({ args: ['-z', prompt, '-t', offline ? 'todo' : 'web,search'] }),
   },
 ];
 
@@ -186,10 +189,10 @@ export const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,79}$/;
 export const supportsModel = (id) => Boolean(getAgent(id)?.withModel);
 
 // Comando de uma execucao unica somente leitura (usado pela orquestracao).
-export function headlessCommand(id, { prompt, dir, model = null }) {
+export function headlessCommand(id, { prompt, dir, model = null, offline = false }) {
   const agent = getAgent(id);
   if (!agent?.headless) return null;
-  const spec = agent.headless({ prompt, dir });
+  const spec = agent.headless({ prompt, dir, offline });
   const useModel = model && agent.withModel && MODEL_NAME.test(model);
   return {
     command: agent.bin,

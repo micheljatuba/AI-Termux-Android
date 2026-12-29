@@ -379,12 +379,16 @@ async function passGate({ result, values, canAsk, ask, warn }) {
   warn(describeGate(result));
   if (result.status === 'secret') return false;
   if (result.status === 'unavailable') {
-    if (values['sem-jev']) {
-      warn('Seguindo sem a decisão do Jev, a pedido (--sem-jev).');
-      return true;
-    }
-    if (canAsk) return ask('Seguir sem a decisão do Jev?');
-    warn('Parado. Para seguir sem o Jev, repita com --sem-jev.');
+    // Sao dois riscos, e cada um pede o seu aceite: seguir sem a decisao do Jev (--sem-jev) e seguir com a verificacao
+    // local dos nomes de arquivos incompleta (--confirmar). No terminal, a pergunta nomeia o que falta aceitar.
+    const missing = [
+      ...(values['sem-jev'] ? [] : [{ what: 'sem a decisão do Jev', flag: '--sem-jev' }]),
+      ...(result.unverified && !values.confirmar ? [{ what: 'com a verificação local incompleta', flag: '--confirmar' }] : []),
+    ];
+    if (values['sem-jev']) warn('Seguindo sem a decisão do Jev, a pedido (--sem-jev).');
+    if (missing.length === 0) return true;
+    if (canAsk) return ask(`Seguir ${missing.map((item) => item.what).join(' e ')}?`);
+    warn(`Parado. Para seguir ${missing.map((item) => item.what).join(' e ')}, repita com ${missing.map((item) => item.flag).join(' e ')}.`);
     return false;
   }
   const { verdict } = result.decision;
@@ -615,6 +619,36 @@ export async function run(
     // Lida antes da consulta ao Jev: com a lista ilegivel a execucao nao segue, entao a tarefa nem sai do aparelho.
     const policy = await loadModelPolicy(state);
     const canAsk = stdinIsTTY && !fromStdin;
+    const defaults = readableAgents(installed);
+    if (defaults.length === 0 && !values.agentes && !values.etapas) {
+      throw new HubError(400, 'Nenhum agente instalado para orquestrar (veja "ia orquestrar agentes")');
+    }
+    let spec = { mode, prompt, dir, timeoutSec: clampInt(values.tempo, 30, 1800, 600) };
+    if (mode !== 'auto') {
+      // Pedido escolhido a mao: montado e validado antes da consulta ao Jev. O que nao pode rodar (um agente so para
+      // comparar, agente desconhecido ou nao instalado) para aqui, sem enviar a tarefa nem os nomes de arquivos e sem
+      // pedir confirmacao de uma execucao que nao aconteceria.
+      if (values.agentes && !splitList(values.agentes).length) throw new HubError(400, 'A lista de agentes está vazia');
+      const chosen = values.agentes ? splitList(values.agentes) : defaults;
+      // Mesma regra do painel e do modo auto, em todos os modos: agente com lista so roda com um modelo dela.
+      spec.models = policy;
+      if (mode === 'compare') {
+        spec.agents = chosen;
+        if (values.juiz) spec.judge = values.juiz.toLowerCase() === 'auto' ? defaults[0] : values.juiz.toLowerCase();
+      } else if (mode === 'maestro') {
+        spec.agents = chosen;
+        if (values.coordenador) spec.coordinator = values.coordenador.toLowerCase();
+        if (values['max-tarefas']) spec.maxTasks = clampInt(values['max-tarefas'], 1, 6, 4);
+      } else {
+        const pool = defaults.length ? defaults : chosen;
+        spec.steps = parseSteps(values.etapas, pool) ?? ROLE_ORDER.map((role, index) => ({ role, agent: pool[index % Math.max(1, pool.length)] }));
+      }
+      for (const agent of [...(spec.agents ?? []), ...(spec.steps ?? []).map((step) => step.agent)]) {
+        if (!getAgent(agent)) throw new HubError(400, `Agente desconhecido: ${agent}`);
+      }
+      orch.plan(spec);
+    }
+
     const verdict = await gate({ task: prompt, dir, agents: installedIds, state, env, fetchImpl });
     if (mode === 'auto' && verdict.status === 'disabled') {
       warn('O modo auto precisa do Jev como decisor. Ative com: ia typesafe configurar');
@@ -628,12 +662,8 @@ export async function run(
     }
     if (!(await passGate({ result: verdict, values, canAsk, ask, warn }))) return 3;
 
-    const defaults = readableAgents(installed);
-    if (defaults.length === 0 && !values.agentes && !values.etapas) {
-      throw new HubError(400, 'Nenhum agente instalado para orquestrar (veja "ia orquestrar agentes")');
-    }
-    let spec = { mode, prompt, dir, timeoutSec: clampInt(values.tempo, 30, 1800, 600) };
     if (mode === 'auto') {
+      // O plano do modo auto vem depois: e a decisao do Jev que escolhe o modo e o agente.
       const plan = autoPlan({ route: verdict.decision.route, installed, readers: defaults, policy });
       spec = { ...plan.spec, prompt, dir, timeoutSec: spec.timeoutSec };
       warn(plan.summary);
@@ -645,26 +675,6 @@ export async function run(
         if (!(await ask('Executar este plano?'))) return 3;
       }
     }
-    if (values.agentes && !splitList(values.agentes).length) throw new HubError(400, 'A lista de agentes está vazia');
-    const chosen = values.agentes ? splitList(values.agentes) : defaults;
-    // Mesma regra do painel e do modo auto, em todos os modos: agente com lista so roda com um modelo dela.
-    if (mode !== 'auto') spec.models = policy;
-    if (mode === 'auto') {
-      // o plano do Jev e do coordenador ja definiu agentes, modo e modelos
-    } else if (mode === 'compare') {
-      spec.agents = chosen;
-      if (values.juiz) spec.judge = values.juiz.toLowerCase() === 'auto' ? defaults[0] : values.juiz.toLowerCase();
-    } else if (mode === 'maestro') {
-      spec.agents = chosen;
-      if (values.coordenador) spec.coordinator = values.coordenador.toLowerCase();
-      if (values['max-tarefas']) spec.maxTasks = clampInt(values['max-tarefas'], 1, 6, 4);
-    } else {
-      const pool = defaults.length ? defaults : chosen;
-      spec.steps = parseSteps(values.etapas, pool) ?? ROLE_ORDER.map((role, index) => ({ role, agent: pool[index % Math.max(1, pool.length)] }));
-    }
-    for (const agent of [...(spec.agents ?? []), ...(spec.steps ?? []).map((step) => step.agent)]) {
-      if (!getAgent(agent)) throw new HubError(400, `Agente desconhecido: ${agent}`);
-    }
 
     // Entre a decisao e a execucao houve espera (pergunta, plano): a pasta pode ter ganho um arquivo com segredo no
     // nome. Segredo nao tem atalho, entao a verificacao local e repetida aqui, sem nova consulta ao Jev. Vale a
@@ -675,8 +685,9 @@ export async function run(
         warn(describeLateSecret(late.secrets));
         return 3;
       }
-      // Incompleta por um motivo que a pessoa nao viu na decisao: nada segue. Na proxima tentativa ela e avisada.
-      if (late.unverified && late.unverified !== verdict.unverified) {
+      // Incompleta sem que a pessoa tenha sido avisada na decisao, ou deixando sem conferir outras pastas: nada segue.
+      // Na proxima tentativa ela e avisada. Sem identidade do que ficou sem conferir nao ha como comparar: tambem para.
+      if (late.unverified && (!late.unverifiedId || late.unverifiedId !== verdict.unverifiedId)) {
         warn(describeLateUnverified(late.unverified));
         return 3;
       }

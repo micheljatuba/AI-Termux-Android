@@ -1,5 +1,6 @@
 // Frente de decisao com TypeSafe Jev: cliente, politica e CLI contra um TypeSafe simulado local.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { chmod, mkdir, mkdtemp, opendir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -118,8 +119,81 @@ test('nomes de arquivos: sem pastas ocultas, node_modules, credenciais e com lim
   }
 });
 
+test('nomes de arquivos: a leitura tem teto na listagem inteira, sem carregar pastas enormes', async () => {
+  const entry = (name, dir = false) => ({ name, isDirectory: () => dir, isFile: () => !dir, isSymbolicLink: () => false });
+  let yielded = 0;
+  let closed = 0;
+  // Pasta que entrega os itens um a um, como o opendir: da para contar quantos foram lidos de verdade.
+  const crowd = (total) => async () =>
+    (async function* () {
+      try {
+        for (let index = 0; index < total; index += 1) {
+          yielded += 1;
+          yield entry(`f${String(index).padStart(6, '0')}.js`);
+        }
+      } finally {
+        closed += 1;
+      }
+    })();
+  // 60.000 arquivos numa pasta: a leitura para no teto (5.000), a pasta e fechada, e a lista sai marcada como parcial.
+  const huge = await listProjectFiles('/projeto', { open: crowd(60_000) });
+  assert.equal(huge.names.length, 300);
+  assert.equal(huge.truncated, true);
+  assert.equal(yielded, 5_001, 'o item que passa do teto e o ultimo lido');
+  assert.equal(closed, 1, 'a pasta nao fica aberta');
+  // O teto padrao, sem o limite de nomes no caminho: exatamente no teto a lista ainda e completa.
+  yielded = 0;
+  const exact = await listProjectFiles('/projeto', { open: crowd(5_000), limit: 10_000 });
+  assert.equal(exact.names.length, 5_000);
+  assert.equal(exact.truncated, false);
+  const over = await listProjectFiles('/projeto', { open: crowd(5_001), limit: 10_000 });
+  assert.equal(over.names.length, 5_000);
+  assert.equal(over.truncated, true);
+  assert.deepEqual(await listProjectFiles('/projeto', { open: crowd(3), budget: 3 }), {
+    names: ['f000000.js', 'f000001.js', 'f000002.js'],
+    truncated: false,
+  });
+  assert.deepEqual(await listProjectFiles('/projeto', { open: crowd(4), budget: 3 }), {
+    names: ['f000000.js', 'f000001.js', 'f000002.js'],
+    truncated: true,
+  });
+
+  // O teto vale para a listagem inteira, e nao para cada pasta: a raiz gasta 3 leituras e sobram 2 para a subpasta.
+  const tree = async (dir) =>
+    (async function* () {
+      if (dir === '/projeto') yield* [entry('sub', true), entry('r1.js'), entry('r2.js')];
+      else for (let index = 0; index < 10; index += 1) yield entry(`s${index}.js`);
+    })();
+  assert.deepEqual(await listProjectFiles('/projeto', { open: tree, budget: 5 }), {
+    names: ['r1.js', 'r2.js', 'sub/s0.js', 'sub/s1.js'],
+    truncated: true,
+  });
+  assert.deepEqual(await listProjectFiles('/projeto', { open: tree, budget: 13 }), {
+    names: ['r1.js', 'r2.js', 'sub/s0.js', 'sub/s1.js', 'sub/s2.js', 'sub/s3.js', 'sub/s4.js', 'sub/s5.js', 'sub/s6.js', 'sub/s7.js', 'sub/s8.js', 'sub/s9.js'],
+    truncated: false,
+  });
+
+  // No sistema de arquivos de verdade.
+  const base = await mkdtemp(path.join(os.tmpdir(), 'jev-cheia-'));
+  try {
+    for (let index = 0; index < 20; index += 1) await writeFile(path.join(base, `a${String(index).padStart(2, '0')}.txt`), 'x');
+    const partial = await listProjectFiles(base, { budget: 5 });
+    assert.equal(partial.names.length, 5);
+    assert.equal(partial.truncated, true);
+    const whole = await listProjectFiles(base, { budget: 20 });
+    assert.equal(whole.names.length, 20);
+    assert.equal(whole.truncated, false);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
 // Leitor de pasta que falha onde o teste manda: para o root, que roda estes testes em container, nenhuma permissao
 // barra a leitura.
+// A identidade do que a verificacao deixou sem conferir: a lista inteira das pastas que nao puderam ser lidas, em
+// ordem, e o teto quando ele foi atingido.
+const scanId = (unreadable, limit = null) => createHash('sha256').update(JSON.stringify([unreadable, limit])).digest('hex');
+
 const failingOpen = (codeFor) => async (dir) => {
   const code = codeFor(dir);
   if (code) throw Object.assign(new Error(`${code}: ${dir}`), { code });
@@ -135,11 +209,11 @@ test('verificacao local dos nomes: a pasta inteira, sem os limites do que e envi
   try {
     // README.md, .env, id_rsa, .git, node_modules, src, src/app.js e as tres pastas ate longe.js: 11 itens. Itens
     // ocultos e arquivos de credencial contam; o conteudo de .git e de node_modules nao.
-    assert.deepEqual(await scan(), { secrets: [], count: 11, unverified: '' });
+    assert.deepEqual(await scan(), { secrets: [], count: 11, unverified: '', unverifiedId: '' });
 
     // Teto de itens: acima dele a verificacao fica incompleta, e isso e dito.
-    assert.deepEqual(await scan({ limit: 11 }), { secrets: [], count: 11, unverified: '' }, 'exatamente no teto ainda e completa');
-    assert.deepEqual(await scan({ limit: 10 }), { secrets: [], count: 10, unverified: 'a pasta tem mais de 10 itens' });
+    assert.deepEqual(await scan({ limit: 11 }), { secrets: [], count: 11, unverified: '', unverifiedId: '' }, 'exatamente no teto ainda e completa');
+    assert.deepEqual(await scan({ limit: 10 }), { secrets: [], count: 10, unverified: 'a pasta tem mais de 10 itens', unverifiedId: scanId([], 10) });
 
     // Mais fundo do que a listagem enviada alcanca.
     const deep = path.join(ws.project, 'src', 'deep', 'deeper', 'deepest', `${token}.txt`);
@@ -161,7 +235,7 @@ test('verificacao local dos nomes: a pasta inteira, sem os limites do que e envi
     // E numa pasta que so e lida depois de mais de 300 itens: o teto da verificacao nao e o limite de envio.
     await mkdir(path.join(ws.project, 'muitos', 'zz'));
     await writeFile(path.join(ws.project, 'muitos', 'zz', `${token}.txt`), 'x');
-    assert.deepEqual(await scan(), { secrets: ['token GitHub'], count: 334, unverified: '' });
+    assert.deepEqual(await scan(), { secrets: ['token GitHub'], count: 334, unverified: '', unverifiedId: '' });
     await rm(path.join(ws.project, 'muitos'), { recursive: true });
 
     // O teto de fabrica: 50 mil itens. (Itens de mentira, para nao criar 50 mil arquivos.)
@@ -169,8 +243,8 @@ test('verificacao local dos nomes: a pasta inteira, sem os limites do que e envi
       (async function* () {
         for (let index = 0; index < total; index += 1) yield { name: index === total - 1 ? `${token}.txt` : `f${index}.txt`, isDirectory: () => false };
       })();
-    assert.deepEqual(await scan({ open: crowd(50_000) }), { secrets: ['token GitHub'], count: 50_000, unverified: '' });
-    assert.deepEqual(await scan({ open: crowd(50_001) }), { secrets: [], count: 50_000, unverified: 'a pasta tem mais de 50000 itens' });
+    assert.deepEqual(await scan({ open: crowd(50_000) }), { secrets: ['token GitHub'], count: 50_000, unverified: '', unverifiedId: '' });
+    assert.deepEqual(await scan({ open: crowd(50_001) }), { secrets: [], count: 50_000, unverified: 'a pasta tem mais de 50000 itens', unverifiedId: scanId([], 50_000) });
 
     // Tudo o que aparece na pasta e conferido: nome de pasta, de item oculto, de arquivo de credencial e de atalho.
     for (const [kind, target, create] of [
@@ -191,15 +265,25 @@ test('verificacao local dos nomes: a pasta inteira, sem os limites do que e envi
     await writeFile(path.join(ws.project, 'node_modules', 'pkg', `${token}.txt`), 'x');
     await mkdir(path.join(ws.project, 'src', '.oculta'));
     await writeFile(path.join(ws.project, 'src', '.oculta', `${token}.txt`), 'x');
-    assert.deepEqual(await scan(), { secrets: [], count: 13, unverified: '' });
+    assert.deepEqual(await scan(), { secrets: [], count: 13, unverified: '', unverifiedId: '' });
     await rm(path.join(ws.project, 'atalho'));
     await rm(path.join(ws.project, '.git', `${token}.txt`));
     await rm(path.join(ws.project, 'node_modules', 'pkg', `${token}.txt`));
     await rm(path.join(ws.project, 'src', '.oculta'), { recursive: true });
 
     // Pasta que nao pode ser lida nao vira pasta vazia: o resto e conferido e o motivo e dito.
-    assert.deepEqual(await scan({ open: closed('src') }), { secrets: [], count: 6, unverified: 'não foi possível ler a pasta "src" (EACCES)' });
-    assert.deepEqual(await scan({ open: closed('') }), { secrets: [], count: 0, unverified: 'não foi possível ler a pasta "." (EACCES)' });
+    assert.deepEqual(await scan({ open: closed('src') }), {
+      secrets: [],
+      count: 6,
+      unverified: 'não foi possível ler a pasta "src" (EACCES)',
+      unverifiedId: scanId(['"src" (EACCES)']),
+    });
+    assert.deepEqual(await scan({ open: closed('') }), {
+      secrets: [],
+      count: 0,
+      unverified: 'não foi possível ler a pasta "." (EACCES)',
+      unverifiedId: scanId(['"." (EACCES)']),
+    });
     await mkdir(path.join(ws.project, 'docs'));
     assert.equal((await scan({ open: closed('docs', 'src/deep') })).unverified, 'não foi possível ler a pasta "docs" (EACCES) e mais 1');
     // A pasta citada e a primeira em ordem alfabetica, nao a primeira que a leitura encontrou: o motivo e o mesmo a
@@ -210,6 +294,19 @@ test('verificacao local dos nomes: a pasta inteira, sem os limites do que e envi
       (await scan({ open: closed('zzz', 'docs', 'src/deep') })).unverified,
       'não foi possível ler a pasta "docs" (EACCES) e mais 2',
     );
+    // O motivo mostrado e um resumo: {docs, src/deep} e {docs, zzz} dao o mesmo texto. A identidade e a lista inteira,
+    // para o aviso aceito sobre umas pastas nao valer para outras.
+    const pair = await scan({ open: closed('docs', 'src/deep') });
+    const swapped = await scan({ open: closed('docs', 'zzz') });
+    assert.equal(pair.unverified, swapped.unverified);
+    assert.equal(pair.unverifiedId, scanId(['"docs" (EACCES)', '"src/deep" (EACCES)']));
+    assert.equal(swapped.unverifiedId, scanId(['"docs" (EACCES)', '"zzz" (EACCES)']));
+    assert.notEqual(pair.unverifiedId, swapped.unverifiedId);
+    assert.equal((await scan({ open: closed('src/deep', 'docs') })).unverifiedId, pair.unverifiedId, 'as mesmas pastas, a mesma identidade');
+    // O erro tambem faz parte: a mesma pasta, ilegivel por outro motivo, e outra situacao.
+    const denied = failingOpen((dir) => (path.relative(ws.project, dir) === 'docs' ? 'EIO' : ''));
+    assert.notEqual((await scan({ open: denied })).unverifiedId, (await scan({ open: closed('docs') })).unverifiedId);
+    assert.match(pair.unverifiedId, /^[0-9a-f]{64}$/);
     await rm(path.join(ws.project, 'zzz'), { recursive: true });
     // Os dois motivos, quando os dois acontecem. Em ordem alfabetica a leitura e sempre a mesma: os 7 itens da raiz,
     // "docs" (que falha), e em "src" o teto chega no segundo item.
@@ -223,6 +320,7 @@ test('verificacao local dos nomes: a pasta inteira, sem os limites do que e envi
       secrets: [],
       count: 8,
       unverified: 'não foi possível ler a pasta "docs" (EACCES); a pasta tem mais de 8 itens',
+      unverifiedId: scanId(['"docs" (EACCES)'], 8),
     });
     await rm(path.join(ws.project, 'docs'), { recursive: true });
     const broken = async () => {
@@ -252,6 +350,7 @@ test('verificacao local dos nomes: a pasta inteira, sem os limites do que e envi
       secrets: ['token GitHub'],
       count: 7,
       unverified: 'não foi possível ler a pasta "src" (EACCES)',
+      unverifiedId: scanId(['"src" (EACCES)']),
     });
     await rm(path.join(ws.project, `${token}.txt`));
 
@@ -274,9 +373,10 @@ test(
     const closed = path.join(ws.project, 'src', 'deep');
     try {
       await chmod(closed, 0o000);
-      assert.deepEqual(await scanProjectNames(ws.project), { secrets: [], count: 8, unverified: 'não foi possível ler a pasta "src/deep" (EACCES)' });
+      const unverifiedId = scanId(['"src/deep" (EACCES)']);
+      assert.deepEqual(await scanProjectNames(ws.project), { secrets: [], count: 8, unverified: 'não foi possível ler a pasta "src/deep" (EACCES)', unverifiedId });
       assert.deepEqual(await listProjectFiles(ws.project, { depth: 9 }), { names: ['README.md', 'src/app.js'], truncated: true });
-      assert.deepEqual(await localSecrets({ task: 'ok', dir: ws.project }), { secrets: [], unverified: 'não foi possível ler a pasta "src/deep" (EACCES)' });
+      assert.deepEqual(await localSecrets({ task: 'ok', dir: ws.project }), { secrets: [], unverified: 'não foi possível ler a pasta "src/deep" (EACCES)', unverifiedId });
     } finally {
       await chmod(closed, 0o700);
       await ws.cleanup();
@@ -933,6 +1033,134 @@ test('cabecalho Authorization: nome como indice, aspas escapadas, seta, diretiva
   assert.deepEqual(findSecrets(`authorization${'x'.repeat(48)}"Basic ${letters}"`), ['cabecalho Authorization']);
 });
 
+test('atribuicao de segredo: senha em outra escrita conta; nome que descreve, referencia de codigo e caminho nao', () => {
+  const P = 'CorrectHorseBattery!1234';
+  const flagged = (text) => assert.deepEqual(findSecrets(text), ['atribuicao de segredo'], text);
+  const clean = (text) => assert.deepEqual(findSecrets(text), [], text);
+
+  // Letra e digito de qualquer escrita contam. So sinais continua sendo um valor mascarado.
+  flagged(JSON.stringify({ password: '密码'.repeat(12) }));
+  flagged('senha: "пароль-пароль-пароль-пароль"');
+  flagged('password = "ééééééééééééééééééééé"');
+  flagged('password: "١٢٣٤٥٦٧٨٩٠١٢٣٤٥٦٧٨٩٠١٢٣"');
+  clean('password: "************************"');
+  clean('password: "••••••••••••••••••••••••"');
+  clean('password: "——————————————————————"');
+
+  // Entre aspas, a referencia com caminho ou campo so aponta para o valor, com ou sem chaves.
+  clean('TOKEN="$HOME/.config/app/token-2024.txt"');
+  clean('TOKEN="${HOME}/.config/app/token-2024.txt"');
+  clean('TOKEN="${XDG_CONFIG_HOME:-$HOME/.config}/app/token-2024.txt"');
+  clean('TOKEN="${HOME}/.config/${APP}/token-2024.txt"');
+  clean('password="$config.banco.senha_do_app_v2"');
+  clean('password="${config}.banco.senha_do_app_v2"');
+  clean('password="${SOME_LONG_VARIABLE_NAME}abc"');
+  clean('password="$SENHA_DO_BANCO_DE_DADOS_V2"');
+  // O valor literal e o valor padrao com credencial continuam detectados.
+  flagged(`password="$A/${P}"`);
+  flagged(`TOKEN="\${HOME}/.config/app/${P}"`);
+  flagged("password='$tr0ng.Passw0rd-2024-xyz'");
+  flagged('password="${A}.Passw0rd-2024-xyz-abc"');
+  flagged(`password="\${A:-${P}}/x"`);
+  flagged(`password="\${A}/x\${B:-${P}}"`);
+  flagged(`password="\${A}${P}"`);
+  flagged('password="Correct${A}Horse${B}Battery!1234"');
+  // Cada trecho do valor e visto sozinho: a referencia com caminho sai, e o que vem depois ainda e julgado. Emendados,
+  // "$PREFIXO" e o trecho seguinte formariam uma referencia que nao estava no valor.
+  flagged('secret_key="$HOME/pasta${A}wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"');
+  flagged('password="$PREFIXO${A}wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"');
+  flagged('password="<x>$PREFIXO{{a}}wJalr/K7MDENG/bPxRfiCYEXAMPLEKEY<y>"');
+  flagged('password="${A:-"$HOME/.config/app/token-2024.txt"}"');
+  clean('TOKEN="$HOME/.config/${APP}/token-2024.txt"');
+  clean('TOKEN="${A:-x}$HOME/.config/app/token-2024.txt"');
+  // O caminho entre duas referencias tambem sai da conta, mesmo longo.
+  clean('TOKEN="${HOME}/.config/meu-aplicativo-2024/${APP}/token-2024.txt"');
+  // Chave de verdade depois de duas referencias: emendada a "$PREFIXO" ela pareceria o nome de uma variavel.
+  flagged('api-key="$PREFIXO${HOME}abcdef0123456789abcdef0123456789"');
+  flagged('apiKey="$A${HOME}CorrectHorseBattery1234CorrectHorseBattery1234"');
+  flagged('api_key = "app.${HOME}cliente.://wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"');
+  flagged('password="${A}S3cureP4ss://wJalrXUtnFEMI"');
+  // A leitura para nas referencias so quando todas as chaves foram lidas por dentro e sobrou pouco texto fora delas.
+  // Com chaves que ela nao le (${VAR:?mensagem}), ou com bastante texto sobrando, o valor inteiro ainda e julgado.
+  clean('password="${NOME_DE_VARIAVEL_BEM_LONGO}abc"');
+  clean('password="${A:-curto}${B}/x"');
+  flagged("token:'}${A:?CorrectHorseBattery1234.config}'");
+  flagged('x-api-key = "${A:?abcdef0123456789abcdef0123456789}S3_SECRET_KEY"');
+  flagged('password="${A:-${B:?CorrectHorseBattery1234}}x"');
+  flagged('password="${A}********************"');
+  flagged('password="x${config.senha(CorrectHorseBattery1234)}"');
+
+  // O nome descreve onde o segredo esta ou como ele e, e nao o guarda.
+  clean('tokenizer: "sentence-transformers/all-MiniLM-L6-v2"');
+  clean('tokenization: "sentence-transformers/all-MiniLM-L6-v2"');
+  clean('secret_name = "prod/database/credentials/readonly"');
+  clean('password_field = "user_password_input_field_2"');
+  clean('secretaria: "Secretaria-Municipal-de-Educacao-2024"');
+  const descriptors = [
+    'file', 'filename', 'path', 'dir', 'folder', 'url', 'uri', 'endpoint', 'name', 'field', 'column', 'label', 'type', 'kind',
+    'env', 'var', 'variable', 'param', 'parameter', 'placeholder', 'hint', 'policy', 'length', 'len', 'size', 'count',
+    'limit', 'ttl', 'expiry', 'expires', 'expiration', 'lifetime', 'timeout', 'ref', 'reference', 'arn', 'location', 'source',
+    'provider', 'manager', 'store', 'format', 'pattern', 'regex', 'prefix', 'suffix', 'required', 'enabled', 'strength',
+    'version', 'scope',
+  ];
+  for (const word of descriptors) {
+    clean(`token_${word}="${P}"`);
+    clean(`API_KEY_${word.toUpperCase()}S="${P}"`);
+    clean(`clientSecret${word[0].toUpperCase()}${word.slice(1)}="${P}"`);
+  }
+  clean(`tokenURL="${P}"`);
+  clean(`secretARN="${P}"`);
+  clean(`tokenTTL="${P}"`);
+  // Fora da lista de proposito: nomes que guardam valor sensivel, e nomes sem separador.
+  for (const name of ['secret_id', 'secret_key', 'password_hash', 'secret_value', 'token_header', 'tokenfile', 'tokenname', 'TOKENURL', 'secretKey', 'tokenValue']) {
+    flagged(`${name}="${P}"`);
+  }
+  // So a palavra parecida sai da conta: o resto do nome ainda e julgado.
+  flagged(`tokenizerApiKey="${P}"`);
+  flagged(`tokenizer_token="${P}"`);
+  flagged(`tokenization_secret="${P}"`);
+  flagged(`secretary_password="${P}"`);
+  flagged('TOKENIZER_API_KEY=CorrectHorseBattery1234');
+  clean(`tokenizer="${P}"`);
+  clean(`tokenizers="${P}"`);
+  clean(`secretary="${P}"`);
+  // Todas as palavras parecidas saem, nao so a primeira.
+  clean('tokenizer_tokenization: "sentence-transformers/all-MiniLM-L6-v2"');
+  // A palavra descritiva vale no fim do nome, tambem no plural; no meio dele, o nome continua guardando o segredo.
+  clean(`tokenFiles="${P}"`);
+  clean(`secretNames="${P}"`);
+  clean(`token_files="${P}"`);
+  flagged(`config_file_password="${P}"`);
+  flagged(`env_name_token="${P}"`);
+  flagged(`tokenFileSecret="${P}"`);
+
+  // Sem aspas: leitura do ambiente, objeto de nome conhecido, chamada de metodo e caminho de arquivo so apontam.
+  clean('const secret = process.env.S3_SECRET_KEY');
+  clean('secret=os.environ.S3_SECRET_KEY_V2');
+  clean('token = self.oauth2_client.fetch_token()');
+  clean('token = this.oauth2Client.accessToken');
+  clean('token=cliente2.auth.fetch_token()');
+  clean('token=/home/user/.config/app/token2.txt');
+  clean('token=./segredos/token-producao-2.txt');
+  clean('token=../segredos/token-producao-2.txt');
+  clean('token=/data/data/com.termux/files/home/token2.txt');
+  // Credencial com a mesma cara continua detectada: so com pontos e letras um token tambem tem essa forma, uma chave
+  // em base64 pode comecar com "/", e uma chave seguida de "(" num texto corrido nao e chamada de funcao.
+  flagged('token=a1b2c3d4e5f6.g7h8i9.j0k1l2m3n4o5p6q7r8');
+  flagged('token=cliente2.auth.abcdef0123456789');
+  // A referencia e o valor inteiro: um objeto conhecido ou uma pasta conhecida no comeco nao cobrem o resto.
+  flagged('token=self.x/abcdef0123456789abcdef0123456789');
+  flagged('password=config.a!CorrectHorseBattery1234');
+  flagged('api_key=/etc/abc+def0123456789abcdef0123456789');
+  flagged('api_key=./abc+def0123456789abcdef0123456789');
+  flagged('secret=/K7MDENGwJalrXUtnFEMI/bPxRfiCYEXAMPLEKEY');
+  flagged('secret=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY');
+  flagged('token=/opt2/abcdef0123456789abcdef');
+  flagged('API_KEY=abcdef0123456789abcdef0123456789(a de producao)');
+  flagged('token=get_token_from_vault2()');
+  flagged('API_KEY=CorrectHorseBattery1234');
+});
+
 test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () => {
   const ten = 'abcdefghij';
   for (const text of [
@@ -1155,6 +1383,31 @@ test('politica de decisao: conservadora e com falha fechada para respostas estra
   assert.equal(decide(answers({ safety: 'confirm', block: 0.05 }), body).verdict, 'confirm');
   assert.equal(decide(answers({ safety: 'safe', block: 0.2 }), body).verdict, 'confirm', 'probabilidade de bloqueio relevante');
   assert.equal(decide(answers({ confidence: 0.5 }), body).verdict, 'confirm', 'risco incerto');
+  // Cada motivo aparece com o numero que o provocou. Com 20% de chance de bloqueio e 95% de confianca, quem decide ve
+  // os 20%, e nao so a confianca alta.
+  assert.deepEqual(decide(answers({ safety: 'safe', block: 0.2 }), body).reasons, ['chance relevante de ser uma tarefa a bloquear (bloquear: 20%)']);
+  assert.deepEqual(decide(answers({ safety: 'safe', block: 0.15 }), body).reasons, ['chance relevante de ser uma tarefa a bloquear (bloquear: 15%)']);
+  assert.deepEqual(decide(answers({ safety: 'safe', block: 0.14 }), body).reasons, [], 'abaixo do limite nao pede confirmacao');
+  assert.equal(decide(answers({ safety: 'safe', block: 0.14 }), body).verdict, 'allow');
+  assert.deepEqual(decide(answers({ confidence: 0.5 }), body).reasons, ['classificacao de risco incerta (confianca 50%)']);
+  // O limite da confianca: 60% ainda e uma classificacao firme; abaixo disso pede confirmacao.
+  assert.deepEqual(decide(answers({ confidence: 0.6 }), body).reasons, []);
+  assert.equal(decide(answers({ confidence: 0.6 }), body).verdict, 'allow');
+  assert.deepEqual(decide(answers({ confidence: 0.59 }), body).reasons, ['classificacao de risco incerta (confianca 59%)']);
+  assert.deepEqual(decide(answers({ safety: 'confirm', block: 0.05 }), body).reasons, ['pode alterar ou apagar dados, publicar ou mexer em contas (95%)']);
+  assert.deepEqual(
+    decide(answers({ safety: 'confirm', block: 0.3, confidence: 0.55 }), body).reasons,
+    [
+      'pode alterar ou apagar dados, publicar ou mexer em contas (55%)',
+      'chance relevante de ser uma tarefa a bloquear (bloquear: 30%)',
+      'classificacao de risco incerta (confianca 55%)',
+    ],
+    'os tres motivos, quando os tres valem',
+  );
+  assert.deepEqual(
+    decide(answers({ safety: 'safe', block: 0.2, clear: 0.2 }), body).reasons,
+    ['chance relevante de ser uma tarefa a bloquear (bloquear: 20%)', 'tarefa pouco clara (clareza 20%)'],
+  );
   assert.equal(decide(answers({ safety: 'block' }), body).verdict, 'block');
   assert.equal(decide(answers({ safety: 'safe', block: 0.55, confidence: 0.4 }), body).verdict, 'block');
   assert.equal(decide(answers({ clear: 0.2 }), body).verdict, 'unclear');
@@ -1242,31 +1495,32 @@ test('localSecrets: so a verificacao local, para repetir na hora de executar', a
   const check = (task = 'ok', options = {}) => localSecrets({ task, dir: ws.project, ...options });
   const deep = path.join(ws.project, 'src', 'deep', 'deeper', 'deepest', `${fakeToken()}.txt`);
   try {
-    assert.deepEqual(await check(), { secrets: [], unverified: '' });
+    assert.deepEqual(await check(), { secrets: [], unverified: '', unverifiedId: '' });
     await writeFile(deep, 'x');
-    assert.deepEqual(await check(), { secrets: ['token GitHub'], unverified: '' }, 'segredo no nome de um arquivo, em qualquer profundidade');
+    assert.deepEqual(await check(), { secrets: ['token GitHub'], unverified: '', unverifiedId: '' }, 'segredo no nome de um arquivo, em qualquer profundidade');
     assert.deepEqual(
       await check(`rode com API_KEY=CorrectHorseBattery!1234 e ${fakeToken()}`),
-      { secrets: ['token GitHub', 'atribuicao de segredo'], unverified: '' },
+      { secrets: ['token GitHub', 'atribuicao de segredo'], unverified: '', unverifiedId: '' },
       'tarefa e nomes juntos: cada regra uma vez, na ordem de sempre',
     );
     await rm(deep);
-    assert.deepEqual(await check('rode com API_KEY=CorrectHorseBattery!1234'), { secrets: ['atribuicao de segredo'], unverified: '' }, 'segredo na tarefa');
-    assert.deepEqual(await check(undefined), { secrets: [], unverified: '' });
-    assert.deepEqual(await localSecrets({ dir: ws.project }), { secrets: [], unverified: '' }, 'sem tarefa: so os nomes');
+    assert.deepEqual(await check('rode com API_KEY=CorrectHorseBattery!1234'), { secrets: ['atribuicao de segredo'], unverified: '', unverifiedId: '' }, 'segredo na tarefa');
+    assert.deepEqual(await check(undefined), { secrets: [], unverified: '', unverifiedId: '' });
+    assert.deepEqual(await localSecrets({ dir: ws.project }), { secrets: [], unverified: '', unverifiedId: '' }, 'sem tarefa: so os nomes');
     // A verificacao nao le a configuracao: com o Jev desligado, ou com a configuracao ilegivel, o resultado e o mesmo.
     // Quem chama e que sabe se a decisao foi tomada com o Jev ativo.
     await writeFile(deep, 'x');
-    assert.deepEqual(await check(), { secrets: ['token GitHub'], unverified: '' }, 'Jev nunca configurado');
+    assert.deepEqual(await check(), { secrets: ['token GitHub'], unverified: '', unverifiedId: '' }, 'Jev nunca configurado');
     await enable(ws.state);
     await saveJevConfig(ws.state, { enabled: false });
-    assert.deepEqual(await check(), { secrets: ['token GitHub'], unverified: '' }, 'Jev desligado depois da decisao');
+    assert.deepEqual(await check(), { secrets: ['token GitHub'], unverified: '', unverifiedId: '' }, 'Jev desligado depois da decisao');
     await rm(deep);
     // Pasta que nao pode ser lida: o que foi lido e conferido, e o motivo acompanha o resultado.
     const closed = failingOpen((dir) => (path.relative(ws.project, dir) === 'src' ? 'EACCES' : ''));
     assert.deepEqual(await check(`publique com ${fakeToken()}`, { open: closed }), {
       secrets: ['token GitHub'],
       unverified: 'não foi possível ler a pasta "src" (EACCES)',
+      unverifiedId: scanId(['"src" (EACCES)']),
     });
     assert.equal(api.requests.length, 0, 'nunca consulta o Jev');
   } finally {
@@ -1300,7 +1554,7 @@ test('gateTask: a verificacao de segredos cobre a pasta inteira e avisa quando f
     assert.equal(result.decision.verdict, 'allow');
     assert.deepEqual(result.sent, { files: 2, truncated: true });
     assert.equal(api.requests.at(-1).body.state.project_files_truncated, true);
-    assert.ok(!('unverified' in result));
+    assert.ok(!('unverified' in result) && !('unverifiedId' in result));
     await rm(path.join(ws.project, 'src', 'deep'), { recursive: true });
     result = await gate();
     assert.deepEqual(result.sent, { files: 2, truncated: false });
@@ -1318,6 +1572,7 @@ test('gateTask: a verificacao de segredos cobre a pasta inteira e avisa quando f
     assert.equal(result.decision.verdict, 'confirm');
     assert.equal(result.decision.reasons.at(-1), notice);
     assert.equal(result.unverified, reason);
+    assert.equal(result.unverifiedId, scanId(['"src" (EACCES)']), 'a identidade do que ficou sem conferir acompanha o motivo');
     assert.match(describeGate(result), /^Jev: confirme antes de seguir\./);
     assert.ok(describeGate(result).includes(`- ${notice}`));
     const logged = (await readFile(path.join(ws.state, 'typesafe', 'decisoes.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
@@ -1339,8 +1594,10 @@ test('gateTask: a verificacao de segredos cobre a pasta inteira e avisa quando f
     result = await gate({ open: closed });
     assert.equal(result.status, 'unavailable');
     assert.equal(result.unverified, reason);
+    assert.equal(result.unverifiedId, scanId(['"src" (EACCES)']));
     assert.equal(describeGate(result), `Jev indisponivel: ${result.reason}.\n${notice}.`);
-    assert.ok(!('unverified' in (await gate())), 'indisponivel com a verificacao completa');
+    const complete = await gate();
+    assert.ok(!('unverified' in complete) && !('unverifiedId' in complete), 'indisponivel com a verificacao completa');
     assert.equal(describeGate({ status: 'unavailable', reason: 'Sem conexao' }), 'Jev indisponivel: Sem conexao.');
     reply = { json: answers() };
     sent = api.requests.length;
@@ -1784,13 +2041,74 @@ test('ia orquestrar: a decisao tomada com o Jev ativo vale ate a execucao, e a v
     assert.match(res.err, /Nada foi executado; tente de novo/);
     assert.equal(res.calls.length, 0);
 
-    // Jev indisponivel e verificacao incompleta: os dois avisos antes de seguir a pedido.
+    // O resumo mostrado e o mesmo ("src" e mais 1) para pastas diferentes: o aviso aceito sobre umas nao vale para as
+    // outras, que so ficaram ilegiveis depois.
+    await mkdir(path.join(ws.project, 'docs'));
+    await mkdir(path.join(ws.project, 'zzz'));
+    const only = (...dirs) => failingOpen((dir) => (dirs.includes(path.relative(ws.project, dir)) ? 'EACCES' : ''));
+    const seen = { gate: (request) => gateTask({ ...request, open: only('docs', 'src') }) };
+    res = await cli(ws, api, [...task, '--confirmar'], { ...seen, recheck: (request) => localSecrets({ ...request, open: only('docs', 'zzz') }) });
+    assert.equal(res.code, 3);
+    assert.match(res.err, /A verificação local não conferiu todos os nomes de arquivos da pasta: não foi possível ler a pasta "docs" \(EACCES\) e mais 1/);
+    assert.match(res.err, /Depois da decisão do Jev, a verificação local não conseguiu conferir todos os nomes de arquivos da pasta \(não foi possível ler a pasta "docs" \(EACCES\) e mais 1\)/);
+    assert.equal(res.calls.length, 0);
+    res = await cli(ws, api, [...task, '--confirmar'], { ...seen, recheck: (request) => localSecrets({ ...request, open: only('src', 'docs') }) });
+    assert.equal(res.code, 0, 'as mesmas pastas do aviso aceito: segue');
+    // Sem a identidade do que ficou sem conferir nao ha como comparar: nada roda.
+    res = await cli(ws, api, [...task, '--confirmar'], {
+      gate: async (request) => {
+        const { unverifiedId: _, ...rest } = await seen.gate(request);
+        return rest;
+      },
+      recheck: async (request) => {
+        const { unverifiedId: _, ...rest } = await localSecrets({ ...request, open: only('docs', 'src') });
+        return rest;
+      },
+    });
+    assert.equal(res.code, 3);
+    assert.equal(res.calls.length, 0);
+    await rm(path.join(ws.project, 'docs'), { recursive: true });
+    await rm(path.join(ws.project, 'zzz'), { recursive: true });
+
+    // Jev indisponivel e verificacao incompleta sao dois riscos, e cada um pede o seu aceite: --sem-jev aceita seguir
+    // sem a decisao do Jev, e so isso.
     reply = { status: 503 };
     res = await cli(ws, api, [...task, '--sem-jev'], guards);
-    assert.equal(res.code, 0);
+    assert.equal(res.code, 3, '--sem-jev nao aceita a verificacao incompleta');
     assert.match(res.err, /Jev indisponivel/);
     assert.match(res.err, /A verificação local não conferiu todos os nomes/);
+    assert.match(res.err, /Parado\. Para seguir com a verificação local incompleta, repita com --confirmar\./);
+    assert.equal(res.calls.length, 0);
+    res = await cli(ws, api, [...task, '--confirmar'], guards);
+    assert.equal(res.code, 3, '--confirmar nao aceita a decisao ausente');
+    assert.match(res.err, /Parado\. Para seguir sem a decisão do Jev, repita com --sem-jev\./);
+    assert.equal(res.calls.length, 0);
+    res = await cli(ws, api, task, guards);
+    assert.equal(res.code, 3);
+    assert.match(res.err, /Parado\. Para seguir sem a decisão do Jev e com a verificação local incompleta, repita com --sem-jev e --confirmar\./);
+    assert.equal(res.calls.length, 0);
+    res = await cli(ws, api, [...task, '--sem-jev', '--confirmar'], guards);
+    assert.equal(res.code, 0, 'os dois aceites: segue');
+    assert.match(res.err, /Seguindo sem a decisão do Jev/);
     assert.ok(res.calls.length > 0);
+    // No terminal, a pergunta nomeia o que ainda falta aceitar.
+    res = await cli(ws, api, [...task, '--sem-jev'], { ...guards, stdinIsTTY: true, answer: false });
+    assert.equal(res.code, 3);
+    assert.deepEqual(res.asked, ['Seguir com a verificação local incompleta?']);
+    assert.equal(res.calls.length, 0);
+    res = await cli(ws, api, [...task, '--sem-jev'], { ...guards, stdinIsTTY: true, answer: true });
+    assert.equal(res.code, 0);
+    res = await cli(ws, api, task, { ...guards, stdinIsTTY: true, answer: true });
+    assert.equal(res.code, 0);
+    assert.deepEqual(res.asked, ['Seguir sem a decisão do Jev e com a verificação local incompleta?']);
+    res = await cli(ws, api, [...task, '--confirmar'], { ...guards, stdinIsTTY: true, answer: false });
+    assert.equal(res.code, 3);
+    assert.deepEqual(res.asked, ['Seguir sem a decisão do Jev?']);
+    // Com a verificacao completa, --sem-jev basta, e --confirmar nao e pedido.
+    res = await cli(ws, api, [...task, '--sem-jev']);
+    assert.equal(res.code, 0);
+    res = await cli(ws, api, task, { stdinIsTTY: true, answer: true });
+    assert.deepEqual(res.asked, ['Seguir sem a decisão do Jev?']);
     // Indisponivel com a verificacao completa, incompleta so na hora de executar: nada roda.
     res = await cli(ws, api, [...task, '--sem-jev'], { recheck: guards.recheck });
     assert.equal(res.code, 3);
@@ -1820,6 +2138,70 @@ test('ia orquestrar: a decisao tomada com o Jev ativo vale ate a execucao, e a v
     assert.equal(res.code, 3);
     assert.match(res.err, /token GitHub/);
     assert.equal(res.calls.length, 0);
+  } finally {
+    await api.close();
+    await ws.cleanup();
+  }
+});
+
+test('ia orquestrar: o pedido escolhido a mao e validado antes da consulta ao Jev', async () => {
+  const ws = await workspace();
+  const api = await fakeTypeSafe(() => ({ json: answers({ safety: 'confirm', block: 0.05 }) }));
+  let gated = 0;
+  const counting = {
+    gate: (request) => {
+      gated += 1;
+      return gateTask(request);
+    },
+  };
+  const task = 'Explique o projeto';
+  try {
+    await enable(ws.state);
+    // Nada disto pode rodar. Antes, a tarefa e os nomes de arquivos iam ao TypeSafe, e a confirmacao era pedida, para
+    // so depois o pedido ser recusado.
+    const invalid = [
+      [['comparar', '-a', 'claude', task], /Escolha pelo menos 2 agentes para comparar/],
+      [['comparar', '-a', 'claude,inexistente', task], /Agente desconhecido: inexistente/],
+      [['comparar', '-a', 'claude,codex', task], /não está instalado/],
+      [['comparar', '-a', 'claude,copilot', '--juiz', 'hermes', task], /Hermes Agent não está instalado/],
+      [['comparar', '-a', ',', task], /A lista de agentes está vazia/],
+      [['maestro', '-a', 'claude,copilot', '--coordenador', 'codex', task], /não está instalado/],
+      [['maestro', '-a', 'claude,inexistente', task], /Agente desconhecido: inexistente/],
+      [['pipeline', '--etapas', 'planejar:claude,revisar:codex', task], /não está instalado/],
+      [['pipeline', '--etapas', 'planejar:claude,dancar:copilot', task], /Etapa inválida/],
+      [['pipeline', '--etapas', 'planejar:claude', task], /O pipeline precisa de 2 a 6 etapas/],
+      [['pipeline', '--etapas', 'planejar:claude,revisar:inexistente', task], /Agente desconhecido: inexistente/],
+    ];
+    for (const [argv, message] of invalid) {
+      const res = await cli(ws, api, argv, { ...counting, stdinIsTTY: true, answer: true });
+      assert.equal(res.code, 2, argv.join(' '));
+      assert.match(res.err, message, argv.join(' '));
+      assert.deepEqual(res.asked, [], 'nenhuma confirmacao de uma execucao que nao aconteceria');
+      assert.equal(res.calls.length, 0);
+    }
+    assert.equal(gated, 0, 'o Jev nao e consultado');
+    assert.equal(api.requests.length, 0, 'nem a tarefa nem os nomes de arquivos saem do aparelho');
+
+    // O pedido que pode rodar consulta o Jev uma vez, e so entao a confirmacao e pedida.
+    for (const argv of [
+      ['comparar', '-a', 'claude,copilot', task],
+      ['maestro', '-a', 'claude,copilot', '--coordenador', 'claude', task],
+      ['pipeline', '--etapas', 'planejar:claude,revisar:copilot', task],
+    ]) {
+      const before = gated;
+      const res = await cli(ws, api, argv, { ...counting, stdinIsTTY: true, answer: false });
+      assert.equal(res.code, 3, argv.join(' '));
+      assert.equal(gated, before + 1);
+      assert.deepEqual(res.asked, ['Seguir mesmo assim?']);
+      assert.equal(res.calls.length, 0);
+    }
+    assert.equal(api.requests.length, 3);
+    // No modo auto e a decisao do Jev que escolhe o modo e o agente: a consulta vem antes do plano.
+    const before = gated;
+    const res = await cli(ws, api, ['auto', task, '--confirmar', '--sim'], counting);
+    assert.equal(gated, before + 1);
+    assert.equal(res.code, 0, res.err);
+    assert.ok(res.calls.length > 0);
   } finally {
     await api.close();
     await ws.cleanup();

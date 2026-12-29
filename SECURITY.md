@@ -105,7 +105,18 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   (ate 3 niveis), nunca o conteudo; nomes de credenciais, pastas ocultas e
   `node_modules` ficam de fora; um segredo conhecido na tarefa ou num nome
   impede o envio; quando a lista vai parcial (limite de quantidade, pasta
-  alem da profundidade ou pasta que nao pode ser lida), isso e dito ao Jev;
+  alem da profundidade ou pasta que nao pode ser lida), isso e dito ao Jev.
+  Para montar essa lista sao lidos no maximo 5 mil itens, somando todas as
+  pastas: uma pasta com dezenas de milhares de arquivos nao e carregada na
+  memoria para dela sairem 300 nomes, e a lista sai marcada como parcial;
+- o pedido escolhido a mao (comparar, pipeline, maestro) e conferido antes
+  da consulta ao Jev: agente desconhecido ou nao instalado, comparacao com um
+  agente so ou etapa invalida param ali, sem enviar a tarefa nem os nomes de
+  arquivos e sem pedir confirmacao de uma execucao que nao aconteceria. No
+  modo auto a consulta vem antes, porque e a decisao que escolhe o plano;
+- cada motivo de um pedido de confirmacao aparece com o numero que o
+  provocou. Uma tarefa com 20% de chance de ser das que devem ser bloqueadas
+  mostra esses 20%, e nao so a confianca alta da classificacao;
 - a verificacao de segredos nos nomes nao usa esses limites de envio: ela
   confere o nome de tudo o que aparece na pasta (arquivos, pastas, itens
   ocultos, arquivos de credencial e atalhos), em qualquer profundidade, ate
@@ -116,10 +127,17 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   aparece junto com a decisao, o "pode seguir" do Jev vira pedido de
   confirmacao e nada roda sem a pessoa aceitar (no terminal sem teclado,
   `--confirmar`). Um segredo encontrado no que foi lido continua sem atalho.
-  A confirmacao vale para o motivo mostrado: se, na hora de executar, a
-  verificacao ficar incompleta por outro motivo (ou ficar incompleta depois
-  de uma decisao em que estava completa), nada roda, porque a pessoa nao
-  tinha sido avisada disso;
+  A confirmacao vale para o que ficou sem conferir na hora do aviso: se, na
+  hora de executar, a verificacao ficar incompleta por outro motivo, deixar
+  outras pastas sem conferir (ou ficar incompleta depois de uma decisao em
+  que estava completa), nada roda, porque a pessoa nao tinha sido avisada
+  disso. A comparacao usa a lista inteira de pastas e erros, e nao o resumo
+  mostrado ("pasta X e mais 1"), que seria igual para pastas diferentes;
+- seguir sem a decisao do Jev e seguir com a verificacao local incompleta sao
+  dois riscos, e cada um pede o seu aceite: `--sem-jev` aceita so o primeiro.
+  Com o Jev indisponivel e a verificacao incompleta, sem terminal e preciso
+  `--sem-jev` e `--confirmar`; no terminal, a pergunta nomeia o que falta
+  aceitar;
 - a chave fica em arquivo 600 (pasta 700) ou em `TYPESAFE_API_KEY`, nunca e
   exibida, e so vai no cabecalho `Authorization` para o endereco HTTPS
   configurado; redirecionamentos sao recusados;
@@ -176,7 +194,19 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
 - a deteccao de segredos cobre tambem chaves JSON entre aspas, valores sem
   aspas (`API_KEY=...`) e cabecalhos `Bearer`, inclusive valores com pontuacao
   (`!`, `@`, `#`, `$`, `&`) e com escapes (`\"`, `\!`). Referencias como
-  `${VAR}`, `<sua-chave>` e valores mascarados (`********`) nao contam;
+  `${VAR}`, `<sua-chave>` e valores mascarados (`********`) nao contam. Letra
+  e digito de qualquer escrita contam: uma senha so com caracteres chineses,
+  cirilicos ou acentuados e uma senha, e so um valor feito apenas de sinais e
+  tratado como mascarado;
+- o nome precisa guardar o segredo, e nao descreve-lo. Nome que termina numa
+  palavra como `file`, `path`, `url`, `name`, `field`, `type`, `ref` ou
+  `version`, separada por `_` ou pela maiuscula (`token_file`, `secret_name`,
+  `password_field`, `tokenUrl`), diz onde o segredo esta ou como ele e, e o
+  valor dele nao e julgado. Ficam fora dessa lista, de proposito, `id`,
+  `key`, `hash`, `value` e `header`, e o nome escrito sem separador
+  (`tokenfile`). Palavras que so contem a palavra-chave (`tokenizer`,
+  `tokenization`, `secretaria`) tambem nao sao nome de segredo, mas o resto
+  do nome ainda conta (`tokenizerApiKey`, `tokenizer_token`);
 - o nome do campo e ligado ao valor por `:` ou `=`, pelos operadores de
   atribuicao compostos (`:=`, `::=`, `?=`, `||=`, `??=`), pelo nome usado como
   indice (`config['password'] = ...`), por uma anotacao de tipo
@@ -190,6 +220,25 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
 - um valor sem aspas que so comeca com `$` ou `%` (`token: $Senha!1234...`,
   um hash `$2b$12$...`) conta como credencial. So fica de fora a referencia
   simples a variavel: `$NOME`, `$NOME/caminho`, `$objeto.campo` e `%NOME%`;
+- tambem so apontam para o valor, sem aspas: a leitura do ambiente ou de um
+  objeto de nome conhecido (`process.env.S3_SECRET_KEY`, `os.environ.X`,
+  `self.cliente.token`, `config.x`), a chamada de metodo
+  (`cliente.oauth2.fetch_token()`: nomes ligados por ponto diante de `(`) e o
+  caminho de arquivo que parte da pasta atual, da de cima ou de uma pasta
+  conhecida do sistema (`./segredos/token2.txt`,
+  `/home/user/.config/app/token2.txt`). As duas listas sao fechadas: um
+  token tambem pode ter so pontos e letras, e uma chave em base64 pode
+  comecar com `/`, e esses continuam detectados;
+- entre aspas, a referencia seguida de caminho ou de campos tambem so aponta
+  (`"$HOME/.config/app/token-2024.txt"`, `"${HOME}/.config/..."`,
+  `"$config.banco.senha"`). O campo e so nome: `"$tr0ng.Senha-2024-xyz"`
+  continua sendo uma senha. Cada trecho do valor e visto sozinho, antes de
+  qualquer emenda, e o que vem depois de outra referencia ainda e julgado
+  (`"$HOME/pasta${A}Senha...1234"`). Quando todas as chaves foram lidas e
+  sobram menos de 20 caracteres fora das referencias, o valor e feito de
+  referencias e nao conta (`"${XDG_CONFIG_HOME:-$HOME/.config}/app/x.txt"`);
+  com chaves que a leitura nao entende (`${VAR:?mensagem}`), o valor inteiro
+  continua julgado pelo tamanho, como antes;
 - uma referencia nao leva junto o texto literal colado nela: o que sobra do
   valor sem as referencias e julgado como qualquer outro valor. Vale para
   `%NOME%Senha...1234`, para o texto entre duas referencias
@@ -238,8 +287,13 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   cabecalho `Authorization`, sem esquema e sem um formato conhecido,
   credencial passada a uma funcao que monta o cabecalho
   (`setBearerAuth("...")`, `HTTPBasicAuth("usuario", "senha")`), senha
-  sem aspas com a forma exata de uma referencia (`$` seguido so de letras,
-  digitos e sublinhado), valor escrito inteiro dentro de um marcador de
+  com a forma exata de uma referencia, com ou sem aspas (`$` seguido so de
+  letras, digitos e sublinhado, e tambem `$nome/caminho` e `$nome.campo`),
+  valor sem aspas que comeca como leitura de objeto conhecido (`self.`,
+  `config.`, `process.env.`) ou como caminho (`./`, `../`, `/home/`, `/etc/`
+  e as outras pastas da lista), nomes ligados por ponto seguidos de `(`,
+  valor guardado num nome que termina em palavra descritiva
+  (`token_file = "Senha...1234"`), valor escrito inteiro dentro de um marcador de
   exemplo (`"<Senha...1234>"`, `"[Senha...1234]"`, `"{{Senha...1234}}"`),
   valor que comeca como endereco (`"esquema://..."`, sem usuario e senha),
   texto depois de `${NOME}/` ou `${NOME}.` (lido como caminho ou campo),
@@ -257,6 +311,21 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   execucao. So o Jev desligado de proposito roda sem essa verificacao, e o
   que vale e o estado dele na hora da decisao: desliga-lo em outro terminal
   durante a espera nao dispensa a verificacao de uma decisao ja tomada;
+- o Hermes nao le arquivos, mas pode receber texto que veio deles: como juiz
+  de uma comparacao, ao integrar as subtarefas do maestro e nas etapas de um
+  pipeline depois da primeira, o pedido traz respostas de agentes que leram o
+  projeto. Nesses papeis ele roda sem nenhuma ferramenta de rede (so a lista
+  de tarefas interna, `-t todo`), para que uma instrucao plantada num arquivo
+  nao consiga mandar o trecho citado para um endereco externo. As ferramentas
+  `web` e `search` ficam so para os papeis em que o pedido e a tarefa escrita
+  pela pessoa (plano do maestro, primeira etapa). Alem disso, ele roda numa
+  pasta vazia, criada para cada execucao e apagada no fim, e nao na pasta do
+  projeto: dentro dela ele carregaria o `AGENTS.md` do repositorio como
+  instrucao. Se a pasta nao puder ser criada, ele nao roda. Limites: isso
+  nao foi validado com um Hermes de verdade (a leitura foi do codigo-fonte
+  da versao 1.0.6); uma pasta de trabalho configurada no proprio Hermes
+  (`terminal.cwd`) continua valendo; e os outros agentes leem o projeto por
+  desenho, com as ferramentas de rede que a CLI de cada um tiver;
 - no painel, a confirmacao vale so para o que foi mostrado: o mesmo pedido,
   a mesma pasta e a mesma lista de modelos dos agentes que participam. Se a
   lista mudar entre o aviso e a confirmacao (outro modelo, outra ordem, lista

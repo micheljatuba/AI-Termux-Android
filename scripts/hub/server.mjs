@@ -110,7 +110,7 @@ export function createHub({
   now = () => Math.floor(Date.now() / 1000),
   memInfo = readMemInfo,
   gate = async () => ({ status: 'disabled' }),
-  secretCheck = async () => ({ secrets: [], unverified: '' }),
+  secretCheck = async () => ({ secrets: [], unverified: '', unverifiedId: '' }),
   modelPolicy = async () => ({}),
 }) {
   if (!/^[0-9a-f]{32,128}$/.test(token ?? '')) throw new Error('Token invalido: use de 32 a 128 caracteres hexadecimais');
@@ -118,14 +118,15 @@ export function createHub({
   const confirmations = new Map();
 
   // Guarda a decisao que pede confirmacao e devolve o codigo que a interface reenvia depois do "seguir mesmo assim".
-  // "unverified": o motivo, mostrado no aviso, de a verificacao local dos nomes de arquivos ter ficado incompleta.
-  function issueConfirmation(requestKey, unverified) {
+  // "unverifiedId": a identidade do que a verificacao local dos nomes de arquivos deixou sem conferir, segundo o aviso
+  // mostrado (vazia se ela estava completa).
+  function issueConfirmation(requestKey, unverifiedId) {
     const expires = Date.now() + CONFIRM_TTL_MS;
     for (const [id, pending] of confirmations) {
       if (pending.expires <= Date.now() || confirmations.size >= CONFIRM_LIMIT) confirmations.delete(id);
     }
     const id = randomBytes(16).toString('hex');
-    confirmations.set(id, { requestKey, expires, unverified });
+    confirmations.set(id, { requestKey, expires, unverifiedId });
     return id;
   }
 
@@ -305,7 +306,7 @@ export function createHub({
           if (blocked) return sendJson(res, 403, { error: message, jev: 'blocked' });
           const needsConfirmation = verdict.status === 'unavailable' || verdict.decision.verdict !== 'allow';
           if (needsConfirmation) {
-            return sendJson(res, 409, { error: message, jev: 'confirm', confirm: issueConfirmation(requestKey, verdict.unverified ?? '') });
+            return sendJson(res, 409, { error: message, jev: 'confirm', confirm: issueConfirmation(requestKey, verdict.unverifiedId ?? '') });
           }
         }
       }
@@ -315,8 +316,9 @@ export function createHub({
         // local e repetida logo antes de iniciar, tanto na tarefa liberada quanto na confirmada, sem nova consulta ao Jev.
         const late = await secretCheck({ task, dir });
         if (late.secrets.length > 0) return sendJson(res, 403, { error: describeLateSecret(late.secrets), jev: 'blocked' });
-        // Incompleta por um motivo que o aviso mostrado nao trazia: nada segue. Na proxima tentativa o aviso traz.
-        if (late.unverified && late.unverified !== confirmation?.unverified) {
+        // Incompleta sem que o aviso mostrado falasse disso, ou deixando sem conferir outras pastas: nada segue. Na
+        // proxima tentativa o aviso traz. Sem identidade do que ficou sem conferir nao ha como comparar: tambem para.
+        if (late.unverified && (!late.unverifiedId || late.unverifiedId !== confirmation?.unverifiedId)) {
           return sendJson(res, 403, { error: describeLateUnverified(late.unverified), jev: 'blocked' });
         }
       }

@@ -987,10 +987,11 @@ test('painel: verificacao local incompleta so segue com a pessoa avisada', async
     status: 'decided',
     decision: { ...decision, verdict: 'confirm', reasons: [`A verificação local não conferiu todos os nomes de arquivos da pasta: ${reason}`] },
     unverified: reason,
+    unverifiedId: 'id-src',
   };
   const offline = { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
   let answer = allowed;
-  let late = { secrets: [], unverified: reason };
+  let late = { secrets: [], unverified: reason, unverifiedId: 'id-src' };
   const checked = [];
   const env = await setup({
     gate: async () => answer,
@@ -1035,15 +1036,47 @@ test('painel: verificacao local incompleta so segue com a pessoa avisada', async
     assert.equal(env.agentCalls.length, calls);
 
     // Jev indisponivel e verificacao ja incompleta na decisao: avisada dos dois, a pessoa confirma e segue.
-    answer = { ...offline, unverified: reason };
+    answer = { ...offline, unverified: reason, unverifiedId: 'id-src' };
     res = await post(spec);
     assert.equal(res.status, 409);
     assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 202);
 
+    // O resumo mostrado e o mesmo ("src" e mais 1), mas as pastas sem conferir sao outras: o aviso aceito nao vale.
+    const summary = 'não foi possível ler a pasta "a" (EACCES) e mais 1';
+    answer = { ...warned, unverified: summary, unverifiedId: 'id-a-b' };
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    late = { secrets: [], unverified: summary, unverifiedId: 'id-a-c' };
+    calls = env.agentCalls.length;
+    const swapped = await post({ ...spec, confirmed: res.json.confirm });
+    assert.equal(swapped.status, 403);
+    assert.equal(swapped.json.jev, 'blocked');
+    assert.match(swapped.json.error, /Depois da decisão do Jev, a verificação local não conseguiu conferir/);
+    assert.equal(env.agentCalls.length, calls);
+    // Mesmo resumo e mesmas pastas: segue.
+    res = await post(spec);
+    late = { secrets: [], unverified: summary, unverifiedId: 'id-a-b' };
+    assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 202);
+    // Sem a identidade do que ficou sem conferir nao ha como comparar: nada roda, nem quando o aviso tambem nao a tem.
+    answer = { ...warned, unverified: summary, unverifiedId: undefined };
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    late = { secrets: [], unverified: summary };
+    calls = env.agentCalls.length;
+    assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 403);
+    // Identidade vazia dos dois lados nao e identidade igual: tambem para.
+    answer = { ...warned, unverified: summary, unverifiedId: '' };
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    late = { secrets: [], unverified: summary, unverifiedId: '' };
+    assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 403);
+    assert.equal(env.agentCalls.length, calls);
+    answer = { ...offline, unverified: reason, unverifiedId: 'id-src' };
+
     // Incompleta na hora de iniciar por um motivo que nao e o do aviso aceito: nada roda.
     res = await post(spec);
     assert.equal(res.status, 409);
-    late = { secrets: [], unverified: 'a pasta tem mais de 50000 itens' };
+    late = { secrets: [], unverified: 'a pasta tem mais de 50000 itens', unverifiedId: 'id-teto' };
     calls = env.agentCalls.length;
     const changed = await post({ ...spec, confirmed: res.json.confirm });
     assert.equal(changed.status, 403);
@@ -1051,14 +1084,14 @@ test('painel: verificacao local incompleta so segue com a pessoa avisada', async
     assert.equal(env.agentCalls.length, calls);
     // Completa na hora de iniciar, depois de um aviso aceito: segue.
     res = await post(spec);
-    late = { secrets: [], unverified: '' };
+    late = { secrets: [], unverified: '', unverifiedId: '' };
     assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 202);
-    late = { secrets: [], unverified: reason };
+    late = { secrets: [], unverified: reason, unverifiedId: 'id-src' };
 
     // Um segredo que aparece durante a espera vence o aviso ja aceito.
     res = await post(spec);
     assert.equal(res.status, 409);
-    late = { secrets: ['token GitHub'], unverified: reason };
+    late = { secrets: ['token GitHub'], unverified: reason, unverifiedId: 'id-src' };
     calls = env.agentCalls.length;
     const blocked = await post({ ...spec, confirmed: res.json.confirm });
     assert.equal(blocked.status, 403);

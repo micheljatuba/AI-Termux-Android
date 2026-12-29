@@ -14,8 +14,9 @@ import { HubError, withFileLock, writePrivateAtomic } from './util.mjs';
 export const DEFAULT_BASE_URL = 'https://api.typesafe.ai';
 export const DEFAULT_MODEL = 'jev-latest';
 const KEY_PATTERN = /^[\x21-\x7e]{16,512}$/;
-// files e depth limitam o que e enviado ao TypeSafe; scan e o teto da verificacao local dos nomes da pasta.
-const LIMITS = Object.freeze({ task: 8 * 1024, files: 300, depth: 3, scan: 50_000, log: 1024 * 1024 });
+// files e depth limitam o que e enviado ao TypeSafe, e listed quantos itens sao lidos para montar essa lista; scan e
+// o teto da verificacao local dos nomes da pasta.
+const LIMITS = Object.freeze({ task: 8 * 1024, files: 300, depth: 3, listed: 5_000, scan: 50_000, log: 1024 * 1024 });
 
 const AGENT_NOTES = Object.freeze({
   claude: 'Claude Code: deep reasoning, refactoring and careful code review.',
@@ -49,6 +50,23 @@ const NAME_LINKS = [
 // logo depois do valor.
 const XML_OPEN = /(?:\\?["'])?>/y;
 const SECRET_WORD = /api_?key|secret|token|passw(?:or)?d|senha/i;
+// Palavras que so contem a palavra-chave (tokenizer, tokenization, secretaria) nao sao nome de segredo. So a palavra
+// sai da conta: o resto do nome ainda e julgado (tokenizerApiKey e tokenizer_token continuam nomes de segredo).
+const OTHER_WORDS = /tokeni[sz](?:ations?|ers?|ing|ed|es|e)|secretar(?:iado|ial|iat|ias?|ios?|ies|y)/gi;
+// Nome que descreve onde o segredo esta ou como ele e, e nao o guarda: token_file, secret_name, password_field,
+// tokenUrl. Vale a ultima palavra do nome, separada por "_" ou pela maiuscula do camelCase. Ficam de fora de proposito
+// "id", "key", "hash", "value" e "header" (secret_id, secret_key, password_hash e token_header guardam valor
+// sensivel), e os nomes escritos sem separador (tokenfile), que continuam contando como nome de segredo.
+const DESCRIPTORS = [
+  'file', 'filename', 'path', 'dir', 'folder', 'url', 'uri', 'endpoint', 'name', 'field', 'column', 'label', 'type', 'kind',
+  'env', 'var', 'variable', 'param', 'parameter', 'placeholder', 'hint', 'policy', 'length', 'len', 'size', 'count',
+  'limit', 'ttl', 'expiry', 'expires', 'expiration', 'lifetime', 'timeout', 'ref', 'reference', 'arn', 'location', 'source',
+  'provider', 'manager', 'store', 'format', 'pattern', 'regex', 'prefix', 'suffix', 'required', 'enabled', 'strength',
+  'version', 'scope',
+];
+const DESCRIPTOR_SNAKE = new RegExp(`_(?:${DESCRIPTORS.join('|')})s?$`, 'i');
+const DESCRIPTOR_CAMEL = new RegExp(`[a-z0-9](?:${DESCRIPTORS.map((word) => word[0].toUpperCase() + word.slice(1)).join('|')}|URL|URI|ARN|TTL)s?$`);
+const describes = (tail) => DESCRIPTOR_SNAKE.test(tail) || DESCRIPTOR_CAMEL.test(tail);
 const SECRET_MIN = 20;
 // Valor entre aspas: qualquer caractere que nao seja espaco, com escapes. Um valor com espaco e tratado como frase.
 // Aspas triplas (Python, Kotlin, Swift, TOML) tem regra propria: lidas como aspas comuns, """valor""" e um valor vazio.
@@ -71,6 +89,19 @@ const BARE_VALUE = /(?:\\[^A-Za-z0-9\s]|[A-Za-z0-9/+_.!@#$%^*?-]|&(?![A-Za-z_][A
 // Sem aspas, e uma referencia e nao a credencial: $VAR, $VAR/caminho e $objeto.campo. Um valor literal que so comeca
 // com "$" ($Senha!1234..., um hash $2b$12$...) conta como credencial.
 const BARE_POINTER = /^\$[A-Za-z_][A-Za-z0-9_]*(?:[/.][A-Za-z0-9_./-]*)?$/;
+// Tambem so apontam para o valor, sem aspas:
+//  - a leitura do ambiente ou de um objeto de nome conhecido (process.env.S3_SECRET_KEY, self.cliente2.segredo);
+//  - o caminho de arquivo que parte de uma pasta conhecida do sistema, da pasta atual ou da de cima
+//    (/home/user/.config/app/token2.txt, ./segredos/token2.txt).
+// A lista de nomes e de pastas e fechada de proposito: so com pontos e letras, um token tambem tem essa forma
+// (xxxxx.yyyyy.zzzzz), e uma chave em base64 pode comecar com "/".
+const METHOD_CHAIN = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$/;
+const BARE_REFERENCE = new RegExp(
+  [
+    '^(?:process\\.env|import\\.meta\\.env|os\\.environ|Deno\\.env|Bun\\.env|self|this|env|ENV|config|settings|secrets|vars|request|req|ctx|context|props|args|options|opts|params)(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)+$',
+    '^(?:\\.{1,2}/|/(?:home|root|etc|usr|var|tmp|opt|run|srv|mnt|data|app|Users|storage|sdcard)/)[A-Za-z0-9_./-]*$',
+  ].join('|'),
+);
 // %VAR% tambem e referencia, mas nao leva junto o que vem colado nela: num valor que comeca com %VAR%, o texto que
 // sobra sem as referencias e julgado como valor (%VAR%-sufixo aponta para o valor; %v%Senha...1234 e a credencial).
 const PERCENT_REF = /%[A-Za-z_][A-Za-z0-9_]*%/g;
@@ -89,12 +120,21 @@ const QUOTE_MARKS = /(\\[^])|["']/g;
 const QUOTED_WHOLE = /^(\\?["'])([^]*)\1$/;
 // Entre aspas, mas so aponta para o valor: $VAR, %VAR% ou um endereco.
 const POINTER = /^(?:\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|[a-z][a-z0-9+.-]*:\/\/.*)$/i;
+// O que pode seguir uma referencia entre aspas sem deixar de ser referencia: um caminho ("$HOME/.config/app/x.txt")
+// ou campos ligados por ponto ("$config.banco.senha"). O campo e so nome: "$tr0ng.Senha-2024-xyz" e uma senha.
+const REF_TAIL = '(?:\\/[A-Za-z0-9_./-]*|(?:\\.[A-Za-z_][A-Za-z0-9_]*)+)';
+// $VAR seguido de caminho ou campo tambem so aponta. Vale para um trecho inteiro do valor, antes de qualquer emenda:
+// emendados, "$PREFIXO" e "abc/def" formariam uma referencia que nao estava no valor.
+const TAILED_POINTER = new RegExp(`^\\$[A-Za-z_][A-Za-z0-9_]*${REF_TAIL}$`);
+// O mesmo caminho ou campo, depois de uma chave fechada ("${HOME}/.config/app/x.txt").
+const REF_TAIL_AT = new RegExp(REF_TAIL, 'y');
 // Tambem aponta para o valor o texto envolto em ${...}, {{...}}, <...> ou [...] (${VAR}, {{ var }}, <exemplo>,
 // [oculto]). O envoltorio sozinho nao basta: o texto literal que sobra sem as referencias (entre duas delas, ou como
 // valor padrao em ${VAR:-padrao}) e julgado como valor.
 const WRAPPED = /^(?:\$\{.*\}|\{\{.*\}\}|<.*>|\[.*\])$/;
 const WRAPPED_PARTS = /\$?\{\{[^{}]*\}\}|\$\{([^{}]*)\}|<[^<>]*>|\[[^\[\]]*\]/g;
 const BRACED_DEFAULT = /^[A-Za-z0-9_]+:?[-=+](.*)$/;
+const BRACED_NAME = /^[A-Za-z0-9_]+$/;
 // Cada passada tira as referencias mais internas (${A:-${B:-${C}}} sao tres). O numero de passadas e limitado para a
 // busca nao recomecar a cada nivel de um texto montado para isso; o que sobrar alem do limite e julgado como valor.
 const WRAPPED_DEPTH = 8;
@@ -107,13 +147,19 @@ function wrappedLiteral(value) {
   }
   return text;
 }
-// Sem letra nem digito e um valor mascarado (********), nao a credencial.
-const quotedCredential = (value) => value.length >= SECRET_MIN && /[A-Za-z0-9]/.test(value) && !POINTER.test(value);
+// Sem letra nem digito e um valor mascarado (********), nao a credencial. Letra e digito de qualquer escrita contam:
+// uma senha so com caracteres chineses, cirilicos ou acentuados e uma senha.
+const quotedCredential = (value) => value.length >= SECRET_MIN && /[\p{L}\p{N}]/u.test(value) && !POINTER.test(value);
 // Sem aspas, codigo e credencial se parecem: exige letra e digito e descarta referencias ($VAR, %VAR%), para nao
 // barrar "token = request.headers.authorization".
 const bareLiteral = (literal) =>
-  literal.length >= SECRET_MIN && /[A-Za-z]/.test(literal) && /[0-9]/.test(literal) && !BARE_POINTER.test(literal);
-const bareCredential = (value) => bareLiteral(PERCENT_START.test(value) ? value.replace(PERCENT_REF, '') : value);
+  literal.length >= SECRET_MIN && /[A-Za-z]/.test(literal) && /[0-9]/.test(literal) && !BARE_POINTER.test(literal) && !BARE_REFERENCE.test(literal);
+// "next" e o caractere logo depois do valor: nomes ligados por ponto diante de "(" sao uma chamada de metodo
+// (cliente.oauth2.fetch_token()), nao um valor. Sem ponto nao vale: "chave=abc123...(a de producao)" e uma chave.
+const bareCredential = (value, next) => {
+  const literal = PERCENT_START.test(value) ? value.replace(PERCENT_REF, '') : value;
+  return bareLiteral(literal) && !(next === '(' && METHOD_CHAIN.test(literal));
+};
 
 /**
  * Onde termina um valor que pode ter ${...} no meio. As chaves se fecham uma dentro da outra, com o que houver dentro
@@ -169,7 +215,7 @@ function bracedValueEnd(text, start, quote) {
  * retirada (o valor nao tem espaco), para quem precisa saber onde o texto foi emendado. Alem do limite de niveis o
  * texto fica como esta.
  */
-function bracedLiteral(value, level = 0) {
+function bracedLiteral(value, level = 0, quoted = false, seen = {}) {
   if (level >= WRAPPED_DEPTH) return value;
   let text = '';
   let from = 0;
@@ -182,12 +228,33 @@ function bracedLiteral(value, level = 0) {
       else if (char === '}') depth -= 1;
       at += char === '\\' ? 2 : 1;
     }
-    const rest = BRACED_DEFAULT.exec(value.slice(open + 2, depth === 0 ? at - 1 : value.length))?.[1];
-    text += `${value.slice(from, open)} ${rest === undefined ? '' : bracedLiteral(rest, level + 1)} `;
+    const inner = value.slice(open + 2, depth === 0 ? at - 1 : value.length);
+    const rest = BRACED_DEFAULT.exec(inner)?.[1];
+    // Nem nome, nem nome com valor padrao (${VAR:?mensagem}, ${a.b(c)}): o que ha dentro das chaves nao foi lido.
+    if (rest === undefined && !BRACED_NAME.test(inner)) seen.opaque = true;
+    text += `${value.slice(from, open)} ${rest === undefined ? '' : bracedLiteral(rest, level + 1, false, seen)} `;
     if (level > 0 && depth === 0 && /[/.]/.test(value[at] ?? '')) return text;
+    // Entre aspas o valor nao acaba na chave. O caminho ou campo que a segue ("${HOME}/.config/x") sai da conta quando
+    // vai ate o fim do valor ou ate a proxima referencia, e a leitura continua, para um valor padrao mais adiante
+    // ainda ser julgado. Com outro caractere no meio ("${A}.Senha!1234...") o trecho e texto, e conta.
+    if (level === 0 && quoted && depth === 0) {
+      REF_TAIL_AT.lastIndex = at;
+      const after = at + (REF_TAIL_AT.exec(value)?.[0].length ?? 0);
+      if (after === value.length || value.startsWith('${', after)) at = after;
+    }
     from = at;
   }
   return text + value.slice(from);
+}
+
+/**
+ * O que sobra, emendado, de um valor entre aspas com ${...} depois de tiradas as referencias. Cada trecho entre elas
+ * e visto sozinho antes da emenda: "$HOME/.config/" e uma referencia com caminho e sai da conta. Depois, {{var}},
+ * <exemplo> e [oculto] tambem so apontam para o valor.
+ */
+function quotedRest(value, seen = {}) {
+  const kept = bracedLiteral(value, 0, true, seen).split(' ').filter((piece) => !TAILED_POINTER.test(piece));
+  return wrappedLiteral(kept.join(' ')).replaceAll(' ', '');
 }
 
 /**
@@ -196,9 +263,8 @@ function bracedLiteral(value, level = 0) {
  * comeco ate o primeiro caractere que um valor sem aspas nao tem.
  */
 function bracedCredential(value, quoted) {
-  const marked = bracedLiteral(value);
-  // Entre aspas, {{var}}, <exemplo> e [oculto] tambem so apontam para o valor.
-  const literal = (quoted ? wrappedLiteral(marked) : marked).replaceAll(' ', '');
+  const marked = quoted ? '' : bracedLiteral(value, 0, false);
+  const literal = quoted ? quotedRest(value) : marked.replaceAll(' ', '');
   const whole = QUOTED_WHOLE.exec(literal);
   if (whole && quotedCredential(whole[2])) return true;
   if (quoted) return !whole && quotedCredential(literal);
@@ -216,7 +282,8 @@ function* secretAssignments(text) {
     // A palavra-chave vale ate o fim do nome, sem hifen depois dela (db_password, max_tokens); "api-key" e a excecao.
     const cut = match[0].lastIndexOf('-');
     const tail = match[0].slice(cut + 1);
-    if (!SECRET_WORD.test(tail) && !(/^key/i.test(tail) && /api$/i.test(match[0].slice(0, Math.max(cut, 0))))) continue;
+    if (describes(tail)) continue;
+    if (!SECRET_WORD.test(tail.replace(OTHER_WORDS, '')) && !(/^key/i.test(tail) && /api$/i.test(match[0].slice(0, Math.max(cut, 0))))) continue;
     const end = match.index + match[0].length;
     for (const link of NAME_LINKS) {
       link.lastIndex = end;
@@ -236,11 +303,23 @@ function quotedSecret(text, start) {
   const open = VALUE_QUOTE.lastIndex;
   const end = bracedValueEnd(text, open, text.slice(start, open));
   const braced = end === -1 ? '' : text.slice(open, end);
-  if (braced.includes('${') && bracedCredential(braced, true)) return true;
+  if (braced.includes('${')) {
+    if (bracedCredential(braced, true)) return true;
+    // Todas as chaves foram lidas e sobrou pouco texto fora das referencias: o valor e feito delas e dos caminhos que
+    // as seguem, e a leitura acaba aqui. A comum julgaria o valor inteiro pelo tamanho, e
+    // "${XDG_CONFIG_HOME:-$HOME/.config}/app/token-2024.txt" seria uma credencial. Com bastante texto sobrando (que so
+    // nao contou por parecer endereco ou valor mascarado), ou com chaves que nao foram lidas por dentro
+    // (${VAR:?mensagem}), a leitura comum ainda julga o valor inteiro.
+    const seen = { opaque: false };
+    if (quotedRest(braced, seen).length < SECRET_MIN && !seen.opaque) return false;
+  }
   for (const rule of QUOTED_VALUES) {
     rule.lastIndex = start;
     const value = rule.exec(text)?.[1];
-    if (value && quotedCredential(WRAPPED.test(value) ? wrappedLiteral(value) : value)) return true;
+    if (!value) continue;
+    // O valor como esta pode ser uma referencia com caminho ("$HOME/.config/app/x.txt"); o que sobra depois de tirar
+    // as marcas e uma emenda, e nela so $VAR sozinho aponta.
+    if (WRAPPED.test(value) ? quotedCredential(wrappedLiteral(value)) : !TAILED_POINTER.test(value) && quotedCredential(value)) return true;
   }
   return false;
 }
@@ -260,7 +339,7 @@ function assignedSecret(text) {
     const end = bracedValueEnd(text, from, '');
     if (end !== -1 && (!xml || text.startsWith('</', end))) {
       const value = text.slice(from, end);
-      if (value.includes('${') ? bracedCredential(value, false) : bareCredential(value)) return true;
+      if (value.includes('${') ? bracedCredential(value, false) : bareCredential(value, text[end])) return true;
       continue;
     }
     BARE_BRACED.lastIndex = start;
@@ -268,6 +347,7 @@ function assignedSecret(text) {
     const begin = BARE_VALUE.lastIndex;
     const value = BARE_VALUE.exec(text)?.[0] ?? '';
     if (xml && !text.startsWith('</', begin + value.length)) continue;
+    // Aqui so chega o valor com chaves alem do limite de niveis: na duvida ele e julgado sem a excecao da chamada.
     if (bareCredential(value)) return true;
   }
   return false;
@@ -530,14 +610,24 @@ export function enableJev(state, { env = process.env } = {}) {
  * Nomes de arquivos (relativos) que seguem para o TypeSafe: sem pastas ocultas, node_modules e nomes de credenciais,
  * e com limite de quantidade e de profundidade. Nao e a verificacao de segredos: essa e a de scanProjectNames.
  */
-export async function listProjectFiles(root, { limit = LIMITS.files, depth = LIMITS.depth, open = opendir } = {}) {
+export async function listProjectFiles(root, { limit = LIMITS.files, depth = LIMITS.depth, budget = LIMITS.listed, open = opendir } = {}) {
   const names = [];
   let truncated = false;
+  let read = 0;
   async function walk(dir, level) {
     if (names.length >= limit) return;
     const entries = [];
     try {
-      for await (const entry of await open(dir)) entries.push(entry);
+      for await (const entry of await open(dir)) {
+        // O teto de leitura vale para a listagem inteira: uma pasta com dezenas de milhares de itens nao e carregada
+        // toda na memoria para dela sairem 300 nomes. O que ficou sem ler faz da lista uma lista parcial.
+        if (read >= budget) {
+          truncated = true;
+          break;
+        }
+        read += 1;
+        entries.push(entry);
+      }
     } catch {
       // Pasta que nao pode ser lida: a lista enviada fica parcial, e isso e dito ao Jev.
       truncated = true;
@@ -594,13 +684,16 @@ export async function scanProjectNames(root, { limit = LIMITS.scan, open = opend
       unreadable.push(`"${dir || '.'}" (${error?.code ?? 'erro de leitura'})`);
     }
   }
-  // Em ordem alfabetica, para o motivo ser o mesmo a cada leitura da mesma pasta: quem chama compara os dois.
+  // Em ordem alfabetica, para o resultado ser o mesmo a cada leitura da mesma pasta.
   unreadable.sort();
   const reasons = [];
   if (unreadable.length === 1) reasons.push(`não foi possível ler a pasta ${unreadable[0]}`);
   if (unreadable.length > 1) reasons.push(`não foi possível ler a pasta ${unreadable[0]} e mais ${unreadable.length - 1}`);
   if (over) reasons.push(`a pasta tem mais de ${limit} itens`);
-  return { secrets: mergeRules(found), count, unverified: reasons.join('; ') };
+  // O motivo mostrado e um resumo ("pasta X e mais 2"). A identidade do que ficou sem conferir e a lista inteira: quem
+  // chama compara a identidade, para um aviso aceito sobre umas pastas nao valer para outras com o mesmo resumo.
+  const unverifiedId = reasons.length > 0 ? createHash('sha256').update(JSON.stringify([unreadable, over ? limit : null])).digest('hex') : '';
+  return { secrets: mergeRules(found), count, unverified: reasons.join('; '), unverifiedId };
 }
 
 export function buildRequest({ task, files, truncated, agents, model }) {
@@ -704,14 +797,11 @@ export function decide(response, request) {
   }
   const reasons = [];
   let verdict = 'allow';
-  if (safety.choice === 'confirm' || safety.probabilities.block >= 0.15 || safety.confidence < 0.6) {
-    verdict = 'confirm';
-    reasons.push(
-      safety.choice === 'confirm'
-        ? `pode alterar ou apagar dados, publicar ou mexer em contas (${pct(safety.probabilities.confirm)})`
-        : `classificacao de risco incerta (confianca ${pct(safety.confidence)})`,
-    );
-  }
+  // Cada motivo que pede a confirmacao aparece com o numero que o provocou: quem decide ve o que pesou.
+  if (safety.choice === 'confirm') reasons.push(`pode alterar ou apagar dados, publicar ou mexer em contas (${pct(safety.probabilities.confirm)})`);
+  if (safety.probabilities.block >= 0.15) reasons.push(`chance relevante de ser uma tarefa a bloquear (bloquear: ${pct(safety.probabilities.block)})`);
+  if (safety.confidence < 0.6) reasons.push(`classificacao de risco incerta (confianca ${pct(safety.confidence)})`);
+  if (reasons.length > 0) verdict = 'confirm';
   if (verdict === 'allow' && clear < 0.5) {
     verdict = 'unclear';
     reasons.push(`tarefa pouco clara (clareza ${pct(clear)}); detalhe o objetivo, os arquivos e o resultado esperado`);
@@ -822,7 +912,11 @@ async function logDecision(files, entry) {
  */
 export async function localSecrets({ task, dir, open }) {
   const scan = await scanProjectNames(dir, { open });
-  return { secrets: mergeRules([...findSecrets(String(task ?? '')), ...scan.secrets]), unverified: scan.unverified };
+  return {
+    secrets: mergeRules([...findSecrets(String(task ?? '')), ...scan.secrets]),
+    unverified: scan.unverified,
+    unverifiedId: scan.unverifiedId,
+  };
 }
 
 /** Texto para quando a nova verificacao acha um segredo que nao estava la na hora da decisao. */
@@ -853,7 +947,7 @@ export async function gateTask({ task, dir, agents, state, env = process.env, fe
   const secrets = mergeRules([...scan.secrets, ...names.flatMap((name) => findSecrets(name))]);
   if (secrets.length > 0) return { status: 'secret', secrets };
   // Incompleta, a verificacao acompanha qualquer resultado: quem chama precisa saber que a pessoa foi avisada.
-  const unverified = scan.unverified ? { unverified: scan.unverified } : {};
+  const unverified = scan.unverified ? { unverified: scan.unverified, unverifiedId: scan.unverifiedId } : {};
   if (config.configError) return { status: 'unavailable', reason: config.configError, ...unverified };
   // O Jev so avalia o que cabe no limite. Um texto maior teria um trecho executado sem avaliacao: sem decisao.
   if (text.length > LIMITS.task) {

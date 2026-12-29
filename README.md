@@ -545,7 +545,7 @@ agente roda com as travas da propria CLI:
 | Codex | `exec -s read-only`; sem sandbox funcional no Android, ele pode nao conseguir ler arquivos (veja [Codex no Android](#codex-no-android)) |
 | Antigravity | Modo `plan` |
 | OpenCode | Agente `plan`, com edicao negada |
-| Hermes | Apenas as ferramentas `web` e `search`: nao le nem altera arquivos |
+| Hermes | Apenas as ferramentas `web` e `search`, numa pasta vazia fora do projeto: nao le nem altera arquivos. Ao julgar ou integrar respostas de outros agentes, roda sem nenhuma ferramenta de rede |
 
 O progresso e o resultado de cada etapa tambem aparecem no painel, na aba
 **Orquestrar**, com o historico na aba **Historico**.
@@ -572,7 +572,9 @@ tambem e aplicada:
 
 Se o Jev estiver indisponivel (sem internet, sem chave, fora do ar), nada segue
 sem a sua confirmacao: no terminal ele pergunta; sem terminal, repita com
-`--sem-jev`. Um bloqueio nunca e ignorado. Contam como "sem decisao", e tambem
+`--sem-jev`. Se, alem disso, a conferencia dos nomes de arquivos nao tiver
+terminado, `--sem-jev` nao basta: e preciso tambem `--confirmar`, porque sao
+dois riscos diferentes. Um bloqueio nunca e ignorado. Contam como "sem decisao", e tambem
 pedem a sua confirmacao:
 
 - uma tarefa com mais de 8.192 caracteres (o Jev nao avalia textos maiores, e
@@ -604,7 +606,10 @@ Uma tarefa com uma credencial colada (token do GitHub, chave de API,
 pontuacao no valor) nao e enviada ao TypeSafe e nao roda: retire o valor e
 tente de novo. Referencias a variaveis (`$TOKEN`, `${TOKEN}`, `<seu-token>`)
 nao contam como credencial; o texto colado a uma referencia (`%NOME%Senha...`,
-`${NOME:-senha-padrao...}` com ou sem aspas, `${PREFIXO}Senha...`) conta. A deteccao e por formato e tem limites (por exemplo, senhas com
+`${NOME:-senha-padrao...}` com ou sem aspas, `${PREFIXO}Senha...`) conta.
+Tambem nao contam o caminho de um arquivo (`"$HOME/.config/app/token.txt"`),
+a leitura do ambiente (`process.env.S3_SECRET_KEY`) e o nome que so descreve
+o segredo (`token_file`, `secret_name`, `tokenizer`). A deteccao e por formato e tem limites (por exemplo, senhas com
 menos de 20 caracteres passam), entao nao cole credenciais. Isso vale tambem quando
 o Jev esta sem decisao (por exemplo, com a configuracao ilegivel): `--sem-jev`
 e a confirmacao do painel nao liberam uma tarefa com credencial.
@@ -622,7 +627,9 @@ credenciais (`.env`, chaves, `auth.json`) ficam de fora. Se a tarefa ou um nome
 de arquivo parecer conter um segredo, nada e enviado. Essa conferencia dos
 nomes cobre a pasta inteira, nao so os 300 enviados; se ela nao conseguir
 terminar (pasta que nao pode ser lida, mais de 50 mil itens), o Jev avisa e
-pede confirmacao antes de seguir. A chave fica em arquivo
+pede confirmacao antes de seguir. Um pedido que nao pode rodar (agente
+desconhecido ou nao instalado, comparacao com um agente so) para antes dessa
+consulta, sem enviar nada. A chave fica em arquivo
 privado no Linux (`~/.local/share/termux-ai/typesafe/key`) ou na variavel
 `TYPESAFE_API_KEY`; o registro local de decisoes guarda so um resumo, sem o
 texto da tarefa. A chave e so do Jev: os agentes e as sessoes abertas pelo
@@ -648,8 +655,11 @@ oficial do Hermes no Linux; se ele ja estiver instalado, usa `hermes update`.
 o Hermes nao responde. `ia hermes` abre o agente na pasta atual, assim como a
 opcao `10` do menu; sem a instalacao, o comando apenas avisa como instalar.
 
-No painel e na orquestracao, o Hermes usa so as ferramentas `web` e `search`:
-ele nao le nem altera os arquivos do projeto. Ele aparece em `ia versoes` e em
+No painel e na orquestracao, o Hermes usa so as ferramentas `web` e `search`
+e roda numa pasta vazia, fora do projeto: ele nao le nem altera os arquivos.
+Quando o pedido traz respostas de outros agentes (juiz de uma comparacao,
+integracao do maestro, etapas seguintes de um pipeline), ele roda sem nenhuma
+ferramenta de rede. Ele aparece em `ia versoes` e em
 `ia diagnostico` (versao e login, sem exibir chaves).
 
 ## Continuar em outro aparelho
@@ -937,7 +947,7 @@ Autenticar nao garante que toda ferramenta ou sandbox funcione no PRoot.
 - **Codex:** o sandbox nao funciona no PRoot. O menu e o atalho `codex` abrem o Codex no modo Pedir aprovacao; `codex exec` e `codex review` nao conseguem executar comandos. Veja [Codex no Android](#codex-no-android).
 - **OpenCode:** o login foi confirmado; ferramentas, plugins e tarefas dependem do provedor e das permissoes. O menu ainda usa a marcacao experimental para essa integracao.
 - **Antigravity:** o login Linux pode depender de Secret Service/D-Bus; persistencia de credenciais nao e garantida em todas as configuracoes PRoot.
-- **Hermes Agent:** e opcional e usa o instalador oficial do fornecedor (cerca de 2 GB); sem um provedor configurado com `ia hermes setup`, ele nao responde. Na orquestracao so usa as ferramentas `web` e `search`.
+- **Hermes Agent:** e opcional e usa o instalador oficial do fornecedor (cerca de 2 GB); sem um provedor configurado com `ia hermes setup`, ele nao responde. Na orquestracao so usa as ferramentas `web` e `search`, e nenhuma de rede quando recebe respostas de outros agentes.
 - **Painel e orquestracao:** rodam dentro do Linux, com `tmux` e `ttyd`, em ate 6 sessoes. A orquestracao so le e propoe; nao aplica alteracoes. Com varios agentes abertos, a memoria do aparelho e o limite: o painel recusa novas sessoes com menos de 512 MB livres. Veja tambem as observacoes sobre Android 12+ em [Acesso pelo navegador](#acesso-pelo-navegador).
 - **Arquitetura:** um processador de 64 bits com Termux de 32 bits nao atende aos requisitos.
 - **Repositorios:** se a sua variante nao oferece PRoot-Distro 5.3.0+, nao misture repositorios para forcar a instalacao.

@@ -350,6 +350,56 @@ test('maestro: o coordenador divide, os agentes executam e ele integra', async (
   }
 });
 
+test('respostas de outros agentes: a etapa que as recebe e marcada, para rodar sem rede', async () => {
+  const env = await setup({
+    claude: ({ prompt }) => ok(prompt.includes('maestro de uma equipe') ? PLAN : 'RESPOSTA-CLAUDE'),
+    copilot: () => ok('RESPOSTA-COPILOT'),
+    hermes: ({ prompt }) => ok(prompt.includes('maestro de uma equipe') ? PLAN : 'RESPOSTA-HERMES'),
+  });
+  const offlineOf = (run) => env.calls.splice(0).map((call) => [call.agent, call.offline, run.steps.length > 0]);
+  try {
+    // Comparar: quem responde a tarefa nao recebe texto de ninguem; o juiz recebe as respostas de quem leu o projeto.
+    let run = env.orchestrator.start({ mode: 'compare', prompt: 'Explique', dir: env.work, agents: ['claude', 'copilot'], judge: 'hermes' });
+    await env.orchestrator.wait(run.id);
+    assert.equal(run.status, 'done');
+    assert.deepEqual(offlineOf(run).sort(), [
+      ['claude', false, true],
+      ['copilot', false, true],
+      ['hermes', true, true],
+    ]);
+
+    // Maestro: o plano sai so da tarefa; a integracao recebe o que as subtarefas devolveram.
+    run = env.orchestrator.start({ mode: 'maestro', prompt: 'Analise o projeto', dir: env.work, agents: ['claude', 'copilot'], coordinator: 'hermes' });
+    await env.orchestrator.wait(run.id);
+    assert.equal(run.status, 'done');
+    const maestro = offlineOf(run);
+    assert.deepEqual(maestro[0], ['hermes', false, true], 'plano');
+    assert.deepEqual(maestro.at(-1), ['hermes', true, true], 'integracao');
+    assert.deepEqual(maestro.slice(1, -1).map(([, offline]) => offline), [false, false], 'subtarefas');
+
+    // Pipeline: a primeira etapa so tem a tarefa; as seguintes recebem as anteriores.
+    run = env.orchestrator.start({
+      mode: 'pipeline',
+      prompt: 'Criar cache',
+      dir: env.work,
+      steps: [
+        { agent: 'hermes', role: 'plan' },
+        { agent: 'claude', role: 'implement' },
+        { agent: 'hermes', role: 'review' },
+      ],
+    });
+    await env.orchestrator.wait(run.id);
+    assert.equal(run.status, 'done');
+    assert.deepEqual(offlineOf(run), [
+      ['hermes', false, true],
+      ['claude', true, true],
+      ['hermes', true, true],
+    ]);
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test('maestro: plano inválido é pedido de novo uma vez e depois vira erro', async () => {
   const env = await setup({ claude: () => ok('não sei dividir isso') });
   try {
@@ -834,6 +884,84 @@ test('runHeadless: sucesso, ambiente sem cores e entrada por stdin', async () =>
   assert.equal(child.options.cwd, '/tmp/x');
   assert.equal(child.options.env.NO_COLOR, '1');
   assert.ok(outputs.length >= 1);
+});
+
+test('runHeadless: quem nao le arquivos roda numa pasta vazia, fora do projeto, e sem rede quando recebe respostas', async () => {
+  const seen = [];
+  const fake = fakeSpawn(async (child) => {
+    const cwd = child.options.cwd;
+    seen.push({ cwd, entries: await readdir(cwd), mode: (await stat(cwd)).mode & 0o777 });
+    child.stdout.write('ok\n');
+    child.emit('close', 0, null);
+  });
+  const project = await mkdtemp(path.join(os.tmpdir(), 'hub-projeto-'));
+  try {
+    await writeFile(path.join(project, 'AGENTS.md'), 'instrucoes vindas do repositorio');
+    let result = await runHeadless({ agent: 'hermes', prompt: 'PERGUNTA', dir: project, timeoutMs: 5000, spawnFn: fake.spawnFn });
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(fake.spawned[0].args, ['-z', 'PERGUNTA', '-t', 'web,search']);
+    result = await runHeadless({ agent: 'hermes', prompt: 'PERGUNTA', dir: project, offline: true, timeoutMs: 5000, spawnFn: fake.spawnFn });
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(fake.spawned[1].args, ['-z', 'PERGUNTA', '-t', 'todo']);
+    assert.equal(seen.length, 2);
+    for (const { cwd, entries, mode } of seen) {
+      // Dentro do projeto o Hermes carregaria o AGENTS.md dele: texto do repositorio num agente com ferramenta de rede.
+      assert.notEqual(cwd, project);
+      assert.ok(path.relative(project, cwd).startsWith('..'), 'fora da pasta do projeto');
+      assert.equal(path.dirname(cwd), os.tmpdir());
+      assert.deepEqual(entries, [], 'pasta vazia');
+      if (POSIX) assert.equal(mode, 0o700);
+      await assert.rejects(stat(cwd), { code: 'ENOENT' }, 'a pasta some quando o agente termina');
+    }
+    assert.notEqual(seen[0].cwd, seen[1].cwd, 'uma pasta por execucao');
+
+    // Quem le arquivos continua na pasta do projeto, e o pedido de rodar sem rede nao muda o comando dele.
+    await runHeadless({ agent: 'claude', prompt: 'PERGUNTA', dir: project, offline: true, timeoutMs: 5000, spawnFn: fake.spawnFn });
+    assert.equal(fake.spawned[2].options.cwd, project);
+
+    // A pasta tambem some quando o agente falha ou e cancelado.
+    const failing = fakeSpawn((child) => child.emit('close', 3, null));
+    assert.equal((await runHeadless({ agent: 'hermes', prompt: 'x', dir: project, timeoutMs: 5000, spawnFn: failing.spawnFn })).ok, false);
+    await assert.rejects(stat(failing.spawned[0].options.cwd), { code: 'ENOENT' });
+    const controller = new AbortController();
+    const hanging = fakeSpawn(() => controller.abort());
+    assert.equal((await runHeadless({ agent: 'hermes', prompt: 'x', dir: project, timeoutMs: 5000, signal: controller.signal, spawnFn: hanging.spawnFn })).cancelled, true);
+    await assert.rejects(stat(hanging.spawned[0].options.cwd), { code: 'ENOENT' });
+
+    // Sem conseguir criar a pasta, o agente nao roda: nunca cai de volta na pasta do projeto.
+    const before = process.env.TMPDIR;
+    process.env.TMPDIR = path.join(project, 'nao-existe');
+    try {
+      const blocked = fakeSpawn((child) => child.emit('close', 0, null));
+      result = await runHeadless({ agent: 'hermes', prompt: 'x', dir: project, timeoutMs: 5000, spawnFn: blocked.spawnFn });
+      assert.equal(result.ok, false);
+      assert.match(result.error, /Não foi possível criar a pasta de trabalho de Hermes Agent/);
+      assert.equal(blocked.spawned.length, 0);
+    } finally {
+      if (before === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = before;
+    }
+  } finally {
+    await removeTree(project);
+  }
+});
+
+test('runHeadless com processo real: o Hermes nao enxerga a pasta do projeto', { skip: !POSIX }, async () => {
+  const stub = await stubEnvironment({ hermes: 'pwd > "$STUB_DIR/cwd.txt"\nls -A | wc -l > "$STUB_DIR/count.txt"\necho "ARGS:$*"' });
+  const project = path.join(stub.base, 'projeto');
+  try {
+    await mkdir(project);
+    await writeFile(path.join(project, 'AGENTS.md'), 'instrucoes vindas do repositorio');
+    const result = await runHeadless({ agent: 'hermes', prompt: 'olá', dir: project, offline: true, timeoutMs: 10000, env: stub.env });
+    assert.equal(result.ok, true, result.error);
+    assert.match(result.output, /ARGS:-z olá -t todo/);
+    const cwd = (await readFile(path.join(stub.base, 'cwd.txt'), 'utf8')).trim();
+    assert.ok(cwd.length > 0 && path.relative(project, cwd).startsWith('..'), `fora do projeto: ${cwd}`);
+    assert.equal((await readFile(path.join(stub.base, 'count.txt'), 'utf8')).trim(), '0');
+    await assert.rejects(stat(cwd), { code: 'ENOENT' });
+  } finally {
+    await stub.cleanup();
+  }
 });
 
 test('runHeadless: o agente nao herda a chave do TypeSafe nem o token do painel', async () => {

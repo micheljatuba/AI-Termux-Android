@@ -2,7 +2,8 @@
 // pipeline e maestro) e guarda o historico em disco.
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdir, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { READONLY_PREAMBLE, describeAgents, getAgent, headlessCommand } from './agents.mjs';
 import { sanitizePolicy } from './models.mjs';
@@ -104,9 +105,28 @@ export function describeFailure(stdout, stderr, code) {
   return text ? `Saiu com código ${code}: ${text}` : `Saiu com código ${code} sem mensagem`;
 }
 
-// Executa um agente uma unica vez (headless, somente leitura).
-export function runHeadless({ agent, prompt, dir, model = null, timeoutMs, signal, onOutput, env = process.env, spawnFn = spawn }) {
-  const spec = headlessCommand(agent, { prompt, dir, model });
+// Executa um agente uma unica vez (headless, somente leitura). "offline": o pedido traz respostas de outros agentes.
+// Quem nao le arquivos (Hermes) roda numa pasta vazia, criada so para esta execucao: dentro do projeto ele carregaria
+// as instrucoes do repositorio (AGENTS.md), e texto controlado pelo repositorio chegaria a um agente com ferramentas
+// de rede.
+export async function runHeadless(options) {
+  if (getAgent(options.agent)?.reads !== false) return spawnHeadless(options, options.dir);
+  let empty;
+  try {
+    empty = await mkdtemp(path.join(os.tmpdir(), 'ia-hub-'));
+  } catch (error) {
+    const message = `Não foi possível criar a pasta de trabalho de ${labelOf(options.agent)}: ${error.message}`;
+    return { ok: false, output: '', error: message, code: null, timedOut: false, cancelled: false, durationMs: 0 };
+  }
+  try {
+    return await spawnHeadless(options, empty);
+  } finally {
+    await rm(empty, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function spawnHeadless({ agent, prompt, dir, model = null, offline = false, timeoutMs, signal, onOutput, env = process.env, spawnFn = spawn }, cwd) {
+  const spec = headlessCommand(agent, { prompt, dir, model, offline });
   const started = Date.now();
   const failure = (error, extra = {}) => ({
     ok: false,
@@ -166,7 +186,7 @@ export function runHeadless({ agent, prompt, dir, model = null, timeoutMs, signa
 
     try {
       child = spawnFn(spec.command, spec.args, {
-        cwd: dir,
+        cwd,
         // O agente nao herda as credenciais que so o hub usa (chave do TypeSafe, token do painel).
         env: { ...agentEnv(env), NO_COLOR: '1', FORCE_COLOR: '0', TERM: 'dumb' },
         detached: true,
@@ -660,7 +680,8 @@ export class Orchestrator extends EventEmitter {
     return step;
   }
 
-  async #runStep(run, signal, step, prompt) {
+  // "fed": o pedido desta etapa traz respostas de outros agentes (juiz, integracao, etapa seguinte do pipeline).
+  async #runStep(run, signal, step, prompt, { fed = false } = {}) {
     if (signal.aborted) {
       step.status = 'cancelled';
       this.#changed(run);
@@ -691,6 +712,7 @@ export class Orchestrator extends EventEmitter {
         model: step.model ?? null,
         prompt,
         dir: run.dir,
+        offline: fed,
         timeoutMs: run.options.timeoutSec * 1000,
         signal,
         onOutput: (text) => {
@@ -755,7 +777,7 @@ export class Orchestrator extends EventEmitter {
       run.result = answers[0].output;
       return;
     }
-    await this.#runStep(run, signal, judgeStep, judgePrompt(run.prompt, answers));
+    await this.#runStep(run, signal, judgeStep, judgePrompt(run.prompt, answers), { fed: true });
     if (judgeStep.status === 'done') run.result = judgeStep.output;
     else if (!signal.aborted) run.error = `O juiz falhou: ${judgeStep.error}`;
   }
@@ -770,7 +792,7 @@ export class Orchestrator extends EventEmitter {
     for (const { item, step } of steps) {
       const previous = done.at(-1) ?? null;
       const descriptor = { role: item.role, prompt: item.prompt, title: ROLE_TITLES[item.role] };
-      await this.#runStep(run, signal, step, stepPrompt(run.prompt, descriptor, previous, done));
+      await this.#runStep(run, signal, step, stepPrompt(run.prompt, descriptor, previous, done), { fed: previous !== null });
       if (step.status !== 'done') {
         if (!signal.aborted) run.error = `Etapa "${step.title}" falhou: ${step.error}`;
         return;
@@ -826,7 +848,7 @@ export class Orchestrator extends EventEmitter {
       run.error = 'Nenhuma subtarefa foi concluída';
       return;
     }
-    await this.#runStep(run, signal, integrate, integrationPrompt(run.prompt, results));
+    await this.#runStep(run, signal, integrate, integrationPrompt(run.prompt, results), { fed: true });
     if (integrate.status === 'done') run.result = integrate.output;
     else if (!signal.aborted) run.error = `A integração falhou: ${integrate.error}`;
   }
