@@ -45,6 +45,18 @@ test('todas as chamadas à API são relativas e ao menos as principais existem',
   }
 });
 
+test('a confirmação do Jev reenvia o código devolvido pelo servidor, nunca um "confirmado" genérico', () => {
+  assert.match(code, /const code = failure\.status === 409 \? failure\.data\?\.confirm : null;/);
+  assert.match(code, /if \(!code \|\| !window\.confirm\(/);
+  assert.match(code, /\{ \.\.\.spec, confirmed: code \}/);
+  assert.doesNotMatch(code, /confirmed:\s*true/);
+  assert.match(code, /throw new ApiError\(res\.status, data\?\.error \|\| `Erro \$\{res\.status\}`, data\);/);
+});
+
+test('o pipeline só envia instrução de etapa personalizada', () => {
+  assert.match(code, /role === 'custom' \? \{ role, agent, prompt: text \} : \{ role, agent \}/);
+});
+
 test('os terminais usam o ttyd pelo caminho relativo t/ e uma sessão por iframe', () => {
   assert.match(code, /src:\s*`t\/\?arg=\$\{encodeURIComponent\(name\)\}`/);
 });

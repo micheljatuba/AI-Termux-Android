@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -101,6 +101,51 @@ test('criar: nome, metadados, pasta de trabalho e menor número livre', { skip }
     const reused = await env.sessions.create({ agent: 'claude', dir: env.stub.work });
     assert.equal(reused.name, 'ia-claude-1', 'reaproveita o menor número livre');
     assert.deepEqual((await env.sessions.list()).map((session) => session.name), ['ia-claude-2', 'ia-shell-1', 'ia-claude-1'], 'a ordem segue a criação');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('as sessoes nao herdam a chave do TypeSafe nem o token do painel, nem de um tmux que ja as guardava', { skip }, async () => {
+  const env = await setup();
+  const secrets = { TYPESAFE_API_KEY: 'chave-do-hub', TERMUX_AI_HUB_TOKEN: 'token-do-painel' };
+  const hub = env.make({ env: { ...env.stub.env, ...secrets, OUTRA: 'fica' } });
+  // Agente de mentira: registra o que recebeu no ambiente cada vez que inicia.
+  const record = path.join(env.stub.logs, 'claude.env');
+  await writeFile(
+    path.join(env.stub.bin, 'claude'),
+    `#!/bin/sh\nprintf 'CHAVE=[%s] TOKEN=[%s] OUTRA=[%s]\\n' "$TYPESAFE_API_KEY" "$TERMUX_AI_HUB_TOKEN" "$OUTRA" >> "$STUB_DIR/claude.env"\nwhile IFS= read -r line; do :; done\n`,
+  );
+  await chmod(path.join(env.stub.bin, 'claude'), 0o755);
+  const starts = async (count) => {
+    let lines = [];
+    await waitUntil(
+      async () => {
+        lines = (await readFile(record, 'utf8').catch(() => '')).split('\n').filter(Boolean);
+        return lines.length >= count;
+      },
+      { message: `o agente deveria ter iniciado ${count} vez(es)` },
+    );
+    return lines;
+  };
+  // Poe as variaveis de volta no ambiente global do tmux: e o estado de um servidor iniciado com elas.
+  const taint = () => {
+    for (const [name, value] of Object.entries(secrets)) {
+      assert.equal(spawnSync('tmux', ['-L', env.socket, 'set-environment', '-g', name, value]).status, 0);
+    }
+  };
+  const clean = 'CHAVE=[] TOKEN=[] OUTRA=[fica]';
+  try {
+    // Servidor novo, iniciado pelo hub com as duas variaveis no ambiente.
+    const first = await hub.create({ agent: 'claude', dir: env.stub.work });
+    assert.deepEqual(await starts(1), [clean]);
+    // Servidor que ja guardava as variaveis: sessao nova e reinicio continuam limpos.
+    taint();
+    await hub.create({ agent: 'claude', dir: env.stub.work });
+    assert.deepEqual(await starts(2), [clean, clean]);
+    taint();
+    await hub.restart(first.name);
+    assert.deepEqual(await starts(3), [clean, clean, clean]);
   } finally {
     await env.cleanup();
   }

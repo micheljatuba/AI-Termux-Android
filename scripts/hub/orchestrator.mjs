@@ -2,10 +2,12 @@
 // pipeline e maestro) e guarda o historico em disco.
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdir, readFile, readdir, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { READONLY_PREAMBLE, describeAgents, getAgent, headlessCommand } from './agents.mjs';
-import { HubError, Semaphore, clampInt, randomId, stripAnsi, truncateBytes, writeJsonAtomic } from './util.mjs';
+import { sanitizePolicy } from './models.mjs';
+import { HubError, Semaphore, agentEnv, clampInt, randomId, stripAnsi, truncateBytes, writeJsonAtomic } from './util.mjs';
 
 export const MODES = Object.freeze(['compare', 'pipeline', 'maestro']);
 export const ROLES = Object.freeze(['plan', 'implement', 'review', 'custom']);
@@ -32,6 +34,25 @@ const ROLE_PROMPTS = {
 };
 
 const withPreamble = (text) => `${READONLY_PREAMBLE}\n\n${text}`;
+
+// Marcadores da etapa personalizada e o espaco da instrucao ja preenchida. O que o usuario escreveu nunca e cortado
+// (o final costuma ser a restricao: "nao apague nada"); quem encolhe e o texto inserido pelos marcadores, que divide
+// em partes iguais o espaco que sobra e e cortado com aviso visivel. A tarefa e o resultado da etapa anterior ja vao
+// inteiros no proprio pedido, acima da instrucao.
+const MARKER = /\{\{(tarefa|anterior|passo(\d))\}\}/g;
+const INSTRUCTION_ROOM = LIMITS.included * 2;
+const MARKER_MIN_SHARE = 2048;
+
+/** Quantos bytes cabem a cada marcador da instrucao; recusa a instrucao que nao deixa o minimo para cada um. */
+function markerShare(template, label = 'A etapa personalizada') {
+  const count = template.match(MARKER)?.length ?? 0;
+  if (count === 0) return 0;
+  const share = Math.floor((INSTRUCTION_ROOM - Buffer.byteLength(template.replace(MARKER, ''))) / count);
+  if (share < MARKER_MIN_SHARE) {
+    throw new HubError(400, `${label}: a instrução usa marcadores demais ({{tarefa}}, {{anterior}}, {{passoN}}) para o texto que tem; use menos marcadores`);
+  }
+  return share;
+}
 const included = (text, limit = LIMITS.included) => truncateBytes(text, limit);
 
 // Divide o espaco do prompt entre as respostas incluidas: um unico argumento do Linux nao passa de 128 KB.
@@ -84,9 +105,52 @@ export function describeFailure(stdout, stderr, code) {
   return text ? `Saiu com código ${code}: ${text}` : `Saiu com código ${code} sem mensagem`;
 }
 
-// Executa um agente uma unica vez (headless, somente leitura).
-export function runHeadless({ agent, prompt, dir, timeoutMs, signal, onOutput, env = process.env, spawnFn = spawn }) {
-  const spec = headlessCommand(agent, { prompt, dir });
+// O Hermes carrega as instrucoes do repositorio (AGENTS.md, .hermes.md) da raiz Git ate a pasta de trabalho. A pasta
+// vazia so isola se estiver fora do projeto e de qualquer repositorio: com TMPDIR apontando para dentro do projeto,
+// ela seria criada ali. Os caminhos sao comparados depois de resolvidos os atalhos.
+async function isolationProblem(folder, project) {
+  const real = await realpath(folder);
+  const projectReal = await realpath(project).catch(() => path.resolve(project));
+  const rel = path.relative(projectReal, real);
+  const outside = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  if (!outside) return 'fica dentro da pasta do projeto';
+  for (let current = real; ; current = path.dirname(current)) {
+    if (await lstat(path.join(current, '.git')).then(() => true, () => false)) return `fica dentro de um repositório Git (${current})`;
+    if (path.dirname(current) === current) return '';
+  }
+}
+
+// Executa um agente uma unica vez (headless, somente leitura). "offline": o pedido traz respostas de outros agentes.
+// Quem nao le arquivos (Hermes) roda numa pasta vazia, criada so para esta execucao: dentro do projeto ele carregaria
+// as instrucoes do repositorio (AGENTS.md), e texto controlado pelo repositorio chegaria a um agente com ferramentas
+// de rede.
+export async function runHeadless(options) {
+  const agent = getAgent(options.agent);
+  // Quem nao tem execucao automatica (o terminal) nem chega a ter pasta: a recusa vem de spawnHeadless.
+  if (agent?.reads !== false || !agent.headless) return spawnHeadless(options, options.dir);
+  const refused = (error) => ({ ok: false, output: '', error, code: null, timedOut: false, cancelled: false, durationMs: 0 });
+  let empty;
+  try {
+    empty = await mkdtemp(path.join(os.tmpdir(), 'ia-hub-'));
+  } catch (error) {
+    return refused(`Não foi possível criar a pasta de trabalho de ${labelOf(options.agent)}: ${error.message}`);
+  }
+  try {
+    // Sem conseguir conferir onde a pasta ficou (a leitura falha), a execucao acaba em erro: o agente nao roda.
+    const problem = await isolationProblem(empty, options.dir);
+    if (problem) {
+      return refused(
+        `${labelOf(options.agent)} não roda: a pasta temporária (${os.tmpdir()}) ${problem}. Aponte TMPDIR para uma pasta fora do projeto e de repositórios.`,
+      );
+    }
+    return await spawnHeadless(options, empty);
+  } finally {
+    await rm(empty, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function spawnHeadless({ agent, prompt, dir, model = null, offline = false, timeoutMs, signal, onOutput, env = process.env, spawnFn = spawn }, cwd) {
+  const spec = headlessCommand(agent, { prompt, dir, model, offline });
   const started = Date.now();
   const failure = (error, extra = {}) => ({
     ok: false,
@@ -99,6 +163,9 @@ export function runHeadless({ agent, prompt, dir, timeoutMs, signal, onOutput, e
     ...extra,
   });
   if (!spec) return Promise.resolve(failure(`${labelOf(agent)} não suporta execução automática`));
+  // Cancelada antes de comecar (por exemplo, enquanto a pasta de trabalho era criada): o processo nem e iniciado, e
+  // nenhuma chamada chega ao provedor.
+  if (signal?.aborted) return Promise.resolve(failure('Cancelado', { cancelled: true }));
 
   return new Promise((resolve) => {
     let stdout = '';
@@ -146,8 +213,9 @@ export function runHeadless({ agent, prompt, dir, timeoutMs, signal, onOutput, e
 
     try {
       child = spawnFn(spec.command, spec.args, {
-        cwd: dir,
-        env: { ...env, NO_COLOR: '1', FORCE_COLOR: '0', TERM: 'dumb' },
+        cwd,
+        // O agente nao herda as credenciais que so o hub usa (chave do TypeSafe, token do painel).
+        env: { ...agentEnv(env), NO_COLOR: '1', FORCE_COLOR: '0', TERM: 'dumb' },
         detached: true,
         stdio: [spec.stdin == null ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       });
@@ -223,18 +291,25 @@ function extractJson(text) {
 }
 
 // Valida o plano devolvido pelo coordenador do modo maestro.
-export function parseMaestroPlan(text, allowed, maxTasks) {
+export function parseMaestroPlan(text, allowed, maxTasks, models = {}) {
   const data = extractJson(text);
   const list = data?.tarefas ?? data?.tasks;
   if (!Array.isArray(list) || list.length === 0) return null;
   const tasks = [];
   for (const [index, item] of list.slice(0, maxTasks).entries()) {
     const prompt = typeof item?.prompt === 'string' ? item.prompt.trim() : '';
-    if (!prompt) return null;
+    // Instrucao longa demais invalida o plano (o coordenador e avisado do limite): cortar tiraria o final dela.
+    if (!prompt || prompt.length > LIMITS.subtaskPrompt) return null;
     const requested = String(item.agente ?? item.agent ?? '').toLowerCase();
     const agent = allowed.includes(requested) ? requested : allowed[index % allowed.length];
     const title = String(item.titulo ?? item.title ?? `Subtarefa ${index + 1}`).trim().slice(0, LIMITS.subtaskTitle);
-    tasks.push({ agent, title: title || `Subtarefa ${index + 1}`, prompt: prompt.slice(0, LIMITS.subtaskPrompt) });
+    // Agente com lista so roda com um modelo dela: se o coordenador omitir ou errar o nome, vale o primeiro da lista
+    // (a ordem e a preferencia de quem configurou), nunca o padrao da conta, que pode estar fora dela.
+    // Agente sem lista usa o padrao da conta.
+    const permitted = models[agent] ?? [];
+    const requestedModel = String(item.modelo ?? item.model ?? '').trim();
+    const model = permitted.includes(requestedModel) ? requestedModel : (permitted[0] ?? null);
+    tasks.push({ agent, ...(model ? { model } : {}), title: title || `Subtarefa ${index + 1}`, prompt });
   }
   return tasks;
 }
@@ -260,25 +335,32 @@ function judgePrompt(task, answers) {
   );
 }
 
-function stepPrompt(task, step, previous, results) {
+function customInstruction(template, task, previous, results) {
+  const share = markerShare(template);
   // uma unica passada: o texto inserido (tarefa, resultados) nunca e reinterpretado como marcador
-  const fill = (template) =>
-    template.replace(/\{\{(tarefa|anterior|passo(\d))\}\}/g, (_, key, number) => {
-      if (key === 'tarefa') return task;
-      if (key === 'anterior') return previous ? included(previous.output) : '';
-      return included(results[Number(number) - 1]?.output ?? '');
-    });
+  return template.replace(MARKER, (_, key, number) => {
+    const source = key === 'tarefa' ? task : key === 'anterior' ? previous?.output : results[Number(number) - 1]?.output;
+    return truncateBytes(source ?? '', share);
+  });
+}
+
+function stepPrompt(task, step, previous, results) {
   const lines = ['## Tarefa', task];
   if (previous) lines.push('', `## Resultado da etapa anterior (${previous.title})`, included(previous.output));
-  const instruction = step.role === 'custom' ? truncateBytes(fill(step.prompt || ''), LIMITS.included * 2) : ROLE_PROMPTS[step.role];
+  const instruction = step.role === 'custom' ? customInstruction(step.prompt || '', task, previous, results) : ROLE_PROMPTS[step.role];
   lines.push('', `## Sua etapa: ${step.title}`, instruction);
   return withPreamble(lines.join('\n'));
 }
 
-function coordinatorPrompt(task, workers, maxTasks) {
-  const team = workers.map((id) => `- ${id}: ${labelOf(id)}`).join('\n');
+function coordinatorPrompt(task, workers, maxTasks, models = {}, { retry = false } = {}) {
+  const team = workers
+    .map((id) => `- ${id}: ${labelOf(id)}${models[id]?.length ? ` (modelos permitidos: ${models[id].join(', ')})` : ''}`)
+    .join('\n');
+  const withModels = workers.some((id) => models[id]?.length);
   return withPreamble(
     [
+      // Cada chamada e independente: a nova tentativa repete o pedido inteiro, com a equipe e os modelos permitidos.
+      ...(retry ? ['Sua resposta anterior não era um JSON válido no formato pedido. Siga o formato abaixo à risca.', ''] : []),
       'Você é o maestro de uma equipe de agentes de IA (todos somente leitura).',
       `Divida a tarefa abaixo em no máximo ${maxTasks} subtarefas independentes, que possam ser executadas em paralelo.`,
       '',
@@ -287,9 +369,14 @@ function coordinatorPrompt(task, workers, maxTasks) {
       '',
       '## Regras',
       '- Use apenas os agentes listados e escolha o mais adequado para cada subtarefa.',
-      '- Cada prompt deve ser completo e autocontido (o agente não vê as outras subtarefas).',
+      ...(withModels
+        ? ['- Quando o agente tiver modelos permitidos, escolha em "modelo" o mais adequado à subtarefa (o mais capaz só quando a subtarefa for difícil); se você omitir, vale o primeiro da lista. Sem lista, omita "modelo".']
+        : []),
+      `- Cada prompt deve ser completo e autocontido (o agente não vê as outras subtarefas), com no máximo ${LIMITS.subtaskPrompt} caracteres.`,
       '- Responda SOMENTE com JSON válido, sem texto fora do JSON, neste formato:',
-      '{"tarefas":[{"agente":"<id>","titulo":"<título curto>","prompt":"<instrução completa>"}]}',
+      withModels
+        ? '{"tarefas":[{"agente":"<id>","modelo":"<modelo permitido ou omitido>","titulo":"<título curto>","prompt":"<instrução completa>"}]}'
+        : '{"tarefas":[{"agente":"<id>","titulo":"<título curto>","prompt":"<instrução completa>"}]}',
       '',
       '## Tarefa',
       task,
@@ -320,6 +407,11 @@ function integrationPrompt(task, tasks) {
   );
 }
 
+// Limite de tamanho da tarefa. Quem recebe o texto de fora (a linha de comando, pela entrada padrao) confere antes de
+// qualquer outra leitura dele: a verificacao de segredos percorre o texto inteiro.
+export const TASK_BYTES = LIMITS.task;
+export const TASK_TOO_LARGE = 'A tarefa é grande demais (máximo 32 KB)';
+
 // Valida e normaliza o pedido de uma execucao.
 export function normalizeSpec(spec, installed) {
   const fail = (message) => {
@@ -330,7 +422,7 @@ export function normalizeSpec(spec, installed) {
   if (!MODES.includes(mode)) fail('Modo inválido: use comparar, pipeline ou maestro');
   const prompt = typeof spec.prompt === 'string' ? spec.prompt.trim() : '';
   if (!prompt) fail('Escreva a tarefa para os agentes');
-  if (Buffer.byteLength(prompt) > LIMITS.task) fail('A tarefa é grande demais (máximo 32 KB)');
+  if (Buffer.byteLength(prompt) > LIMITS.task) fail(TASK_TOO_LARGE);
 
   const ready = new Set(installed);
   const pick = (id, label) => {
@@ -365,8 +457,13 @@ export function normalizeSpec(spec, installed) {
     const defaults = ['plan', 'implement', 'review'];
     options.steps = raw.map((item, index) => {
       const role = ROLES.includes(item?.role) ? item.role : defaults[Math.min(index, defaults.length - 1)];
-      const custom = typeof item?.prompt === 'string' ? item.prompt.trim().slice(0, LIMITS.subtaskPrompt) : '';
+      // So a etapa personalizada executa (e guarda) a propria instrucao; nas outras, um texto enviado e descartado.
+      const custom = role === 'custom' && typeof item?.prompt === 'string' ? item.prompt.trim() : '';
       if (role === 'custom' && !custom) fail(`Etapa ${index + 1}: escreva a instrução da etapa personalizada`);
+      // Recusa em vez de cortar: uma instrucao cortada perderia justamente o final ("nao apague nada").
+      if (custom.length > LIMITS.subtaskPrompt) fail(`Etapa ${index + 1}: a instrução é longa demais (máximo de ${LIMITS.subtaskPrompt} caracteres)`);
+      // O mesmo vale depois de preenchida: se os marcadores nao deixam espaco para o texto inserido, recusa ja aqui.
+      markerShare(custom, `Etapa ${index + 1}`);
       return { agent: pick(item?.agent, `Etapa ${index + 1}`), role, prompt: custom };
     });
   } else {
@@ -375,7 +472,16 @@ export function normalizeSpec(spec, installed) {
     options.coordinator = pick(spec.coordinator || options.agents[0], 'Coordenador');
     options.maxTasks = clampInt(spec.maxTasks, 1, 6, 4);
   }
+  // A lista de modelos vale em todos os modos e para todo agente que participa (juiz e coordenador inclusive).
+  const involved = new Set([...options.agents, options.judge, options.coordinator, ...options.steps.map((step) => step.agent)]);
+  options.models = Object.fromEntries(Object.entries(sanitizePolicy(spec.models)).filter(([agent]) => involved.has(agent)));
   return { prompt, options };
+}
+
+// Grava o estado de uma execucao na pasta dela.
+async function saveRunFile(folder, run) {
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  await writeJsonAtomic(path.join(folder, 'run.json'), run);
 }
 
 export class Orchestrator extends EventEmitter {
@@ -385,6 +491,7 @@ export class Orchestrator extends EventEmitter {
     installedAgents = () => describeAgents().filter((agent) => agent.installed && agent.orchestrable).map((agent) => agent.id),
     maxParallel = 4,
     persistDelayMs = 700,
+    saveRun = saveRunFile,
   }) {
     super();
     this.dir = dir;
@@ -392,10 +499,12 @@ export class Orchestrator extends EventEmitter {
     this.installedAgents = installedAgents;
     this.semaphore = new Semaphore(maxParallel);
     this.persistDelayMs = persistDelayMs;
+    this.saveRun = saveRun;
     this.active = new Map();
     this.controllers = new Map();
     this.completions = new Map();
     this.timers = new Map();
+    this.writes = new Map();
     this.index = new Map();
   }
 
@@ -481,9 +590,15 @@ export class Orchestrator extends EventEmitter {
     return run;
   }
 
-  start(spec) {
-    const { prompt, options } = normalizeSpec(spec, this.installedAgents());
+  /** O que seria executado: valida o pedido como o "start" e devolve a tarefa e as opcoes normalizadas, sem iniciar nada. */
+  plan(spec) {
+    const planned = normalizeSpec(spec, this.installedAgents());
     if (!spec.dir || typeof spec.dir !== 'string') throw new HubError(400, 'Pasta de trabalho ausente');
+    return planned;
+  }
+
+  start(spec) {
+    const { prompt, options } = this.plan(spec);
     const run = {
       id: randomId(),
       rev: 0,
@@ -517,15 +632,23 @@ export class Orchestrator extends EventEmitter {
     return this.completions.get(id) ?? Promise.resolve();
   }
 
+  // Em andamento neste processo. Entre o resultado e o fim da gravacao dele a execucao continua em "active" (e de la
+  // que ela e lida), mas ja terminou: cancelar e apagar seguem o estado que a pessoa ve.
+  #running(id) {
+    return this.active.get(id)?.status === 'running';
+  }
+
   cancel(id) {
     const controller = this.controllers.get(id);
-    if (!controller) throw new HubError(409, 'A execução já terminou');
+    if (!controller || !this.#running(id)) throw new HubError(409, 'A execução já terminou');
     controller.abort();
   }
 
   async remove(id) {
     if (!RUN_ID.test(id)) throw new HubError(404, 'Execução não encontrada');
-    if (this.active.has(id)) throw new HubError(409, 'Cancele a execução antes de apagar');
+    if (this.#running(id)) throw new HubError(409, 'Cancele a execução antes de apagar');
+    // Terminou, mas o resultado ainda pode estar sendo gravado: espera a gravacao, que recriaria a pasta apagada.
+    await this.wait(id).catch(() => {});
     await rm(path.join(this.dir, id), { recursive: true, force: true });
     this.index.delete(id);
   }
@@ -555,10 +678,25 @@ export class Orchestrator extends EventEmitter {
     }
   }
 
-  async #persist(run) {
-    const folder = path.join(this.dir, run.id);
-    await mkdir(folder, { recursive: true, mode: 0o700 });
-    await writeJsonAtomic(path.join(folder, 'run.json'), run);
+  // Para cada execucao, uma gravacao por vez e na ordem dos pedidos. Duas ao mesmo tempo podiam terminar fora de
+  // ordem, com um estado antigo por cima do resultado, e uma gravacao atrasada podia recriar a pasta de uma execucao
+  // ja apagada. O estado e lido quando a gravacao comeca: o pedido que chega com outra ainda na fila e atendido por
+  // ela, entao a fila nunca passa de uma gravacao em andamento e uma esperando.
+  #persist(run) {
+    const slot = this.writes.get(run.id) ?? { tail: Promise.resolve(), queued: null };
+    if (slot.queued) return slot.queued;
+    const write = slot.tail.then(() => {
+      slot.queued = null;
+      return this.saveRun(path.join(this.dir, run.id), run);
+    });
+    const tail = write.catch(() => {});
+    slot.queued = write;
+    slot.tail = tail;
+    this.writes.set(run.id, slot);
+    tail.then(() => {
+      if (slot.tail === tail) this.writes.delete(run.id);
+    });
+    return write;
   }
 
   #changed(run, { immediate = false } = {}) {
@@ -595,11 +733,20 @@ export class Orchestrator extends EventEmitter {
       durationMs: null,
       ...extra,
     };
+    // Agente com lista de modelos so roda com um deles. Onde ninguem escolhe (comparar, pipeline, juiz, coordenador),
+    // vale o primeiro da lista, nunca o padrao da conta, que pode estar fora dela.
+    const listed = run.options.models?.[agent]?.[0];
+    if (step.model == null && listed) {
+      step.model = listed;
+      step.title = `${title} (${listed})`;
+    }
     run.steps.push(step);
     return step;
   }
 
-  async #runStep(run, signal, step, prompt) {
+  // "fed": o pedido desta etapa traz texto escrito por outros agentes (juiz, integracao, etapa seguinte do pipeline,
+  // subtarefa escrita por um coordenador que le arquivos).
+  async #runStep(run, signal, step, prompt, { fed = false } = {}) {
     if (signal.aborted) {
       step.status = 'cancelled';
       this.#changed(run);
@@ -627,8 +774,10 @@ export class Orchestrator extends EventEmitter {
       let lastLive = 0;
       const result = await this.runAgent({
         agent: step.agent,
+        model: step.model ?? null,
         prompt,
         dir: run.dir,
+        offline: fed,
         timeoutMs: run.options.timeoutSec * 1000,
         signal,
         onOutput: (text) => {
@@ -693,7 +842,7 @@ export class Orchestrator extends EventEmitter {
       run.result = answers[0].output;
       return;
     }
-    await this.#runStep(run, signal, judgeStep, judgePrompt(run.prompt, answers));
+    await this.#runStep(run, signal, judgeStep, judgePrompt(run.prompt, answers), { fed: true });
     if (judgeStep.status === 'done') run.result = judgeStep.output;
     else if (!signal.aborted) run.error = `O juiz falhou: ${judgeStep.error}`;
   }
@@ -708,7 +857,7 @@ export class Orchestrator extends EventEmitter {
     for (const { item, step } of steps) {
       const previous = done.at(-1) ?? null;
       const descriptor = { role: item.role, prompt: item.prompt, title: ROLE_TITLES[item.role] };
-      await this.#runStep(run, signal, step, stepPrompt(run.prompt, descriptor, previous, done));
+      await this.#runStep(run, signal, step, stepPrompt(run.prompt, descriptor, previous, done), { fed: previous !== null });
       if (step.status !== 'done') {
         if (!signal.aborted) run.error = `Etapa "${step.title}" falhou: ${step.error}`;
         return;
@@ -720,24 +869,21 @@ export class Orchestrator extends EventEmitter {
 
   async #maestro(run, signal) {
     const { agents, coordinator, maxTasks } = run.options;
+    const models = run.options.models ?? {};
     const plan = this.#addStep(run, 'coordinator', coordinator, `Plano · ${labelOf(coordinator)}`);
     const integrate = this.#addStep(run, 'integrate', coordinator, `Integração · ${labelOf(coordinator)}`);
     this.#changed(run);
 
     let tasks = null;
-    let prompt = coordinatorPrompt(run.prompt, agents, maxTasks);
+    let prompt = coordinatorPrompt(run.prompt, agents, maxTasks, models);
     for (let attempt = 0; attempt < 2 && !tasks && !signal.aborted; attempt += 1) {
       await this.#runStep(run, signal, plan, prompt);
       if (plan.status !== 'done') {
         if (!signal.aborted) run.error = `O coordenador falhou: ${plan.error}`;
         return;
       }
-      tasks = parseMaestroPlan(plan.output, agents, maxTasks);
-      if (!tasks) {
-        prompt = withPreamble(
-          `Sua resposta anterior não era um JSON válido no formato pedido. Responda SOMENTE com o JSON {"tarefas":[{"agente","titulo","prompt"}]} para a tarefa:\n\n${run.prompt}\n\nAgentes permitidos: ${agents.join(', ')}.`,
-        );
-      }
+      tasks = parseMaestroPlan(plan.output, agents, maxTasks, models);
+      if (!tasks) prompt = coordinatorPrompt(run.prompt, agents, maxTasks, models, { retry: true });
     }
     if (signal.aborted) return;
     if (!tasks) {
@@ -747,7 +893,10 @@ export class Orchestrator extends EventEmitter {
 
     const workers = tasks.map((task) => ({
       task,
-      step: this.#addStep(run, 'worker', task.agent, `${task.title} · ${labelOf(task.agent)}`, { subtask: task.title }),
+      step: this.#addStep(run, 'worker', task.agent, `${task.title} · ${labelOf(task.agent)}${task.model ? ` (${task.model})` : ''}`, {
+        subtask: task.title,
+        model: task.model ?? null,
+      }),
     }));
     // as subtarefas entram antes da integracao na linha do tempo
     run.steps.splice(run.steps.indexOf(integrate), 1);
@@ -757,14 +906,17 @@ export class Orchestrator extends EventEmitter {
     });
     this.#changed(run);
 
-    await Promise.all(workers.map(({ task, step }) => this.#runStep(run, signal, step, withPreamble(task.prompt))));
+    // O texto de cada subtarefa foi escrito pelo coordenador. Se ele le arquivos, esse texto pode trazer o que estava
+    // no repositorio, e quem o recebe roda sem rede, como quem recebe respostas de outros agentes.
+    const fed = getAgent(coordinator)?.reads !== false;
+    await Promise.all(workers.map(({ task, step }) => this.#runStep(run, signal, step, withPreamble(task.prompt), { fed })));
     if (signal.aborted) return;
     const results = workers.map(({ task, step }) => ({ ...task, status: step.status, output: step.output, error: step.error }));
     if (!results.some((entry) => entry.status === 'done')) {
       run.error = 'Nenhuma subtarefa foi concluída';
       return;
     }
-    await this.#runStep(run, signal, integrate, integrationPrompt(run.prompt, results));
+    await this.#runStep(run, signal, integrate, integrationPrompt(run.prompt, results), { fed: true });
     if (integrate.status === 'done') run.result = integrate.output;
     else if (!signal.aborted) run.error = `A integração falhou: ${integrate.error}`;
   }

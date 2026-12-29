@@ -1,6 +1,6 @@
 // Utilitarios compartilhados do painel (sem dependencias externas).
 import { randomBytes } from 'node:crypto';
-import { realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { chmod, readlink, realpath, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export class HubError extends Error {
@@ -9,6 +9,17 @@ export class HubError extends Error {
     this.name = 'HubError';
     this.status = status;
   }
+}
+
+// Credenciais que so o hub usa: a chave do TypeSafe (consultas ao Jev) e o token do painel. Um agente e o programa
+// de outro provedor e nao precisa delas: recebe uma copia do ambiente sem essas variaveis. O ambiente do hub nao e
+// alterado, entao as consultas ao Jev continuam com a chave.
+export const HUB_ONLY_ENV = Object.freeze(['TYPESAFE_API_KEY', 'TERMUX_AI_HUB_TOKEN']);
+
+export function agentEnv(env = process.env) {
+  const copy = { ...env };
+  for (const name of HUB_ONLY_ENV) delete copy[name];
+  return copy;
 }
 
 const ANSI = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
@@ -58,14 +69,112 @@ export function randomId(now = new Date()) {
   return `${stamp}-${randomBytes(3).toString('hex')}`;
 }
 
-export async function writeJsonAtomic(file, data) {
-  const temp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+/**
+ * Grava um arquivo privado (600) de uma vez: escreve num temporario que so esta gravacao usa e o troca pelo definitivo.
+ * Duas gravacoes ao mesmo tempo nunca dividem o temporario, e quem le ve o arquivo antigo ou o novo, inteiro.
+ */
+export async function writePrivateAtomic(file, text) {
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   try {
-    await writeFile(temp, JSON.stringify(data), { mode: 0o600 });
+    await writeFile(temp, text, { mode: 0o600, flag: 'wx' });
+    await chmod(temp, 0o600);
     await rename(temp, file);
   } catch (error) {
     await unlink(temp).catch(() => {});
     throw error;
+  }
+}
+
+export async function writeJsonAtomic(file, data) {
+  await writePrivateAtomic(file, JSON.stringify(data));
+}
+
+const LOCK_WAIT_MS = 5000;
+const LOCK_POLL_MS = 20;
+
+// A trava e um link simbolico cujo destino diz quem a segura ("<pid>.<aleatorio>"): criar o link e exclusivo e ja
+// traz o dono, sem um instante em que a trava existe vazia.
+const lockOwner = async (lock) => {
+  try {
+    return await readlink(lock);
+  } catch {
+    return null;
+  }
+};
+
+// Trava abandonada e a de um processo que nao existe mais. Dono fora do formato que este programa grava conta como
+// vivo: nao se mexe numa trava que nao da para reconhecer.
+const LOCK_OWNER = /^[1-9][0-9]{0,6}\.[0-9a-f]{16}$/;
+function ownerAlive(owner) {
+  if (!LOCK_OWNER.test(owner)) return true;
+  const pid = Number.parseInt(owner, 10);
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== 'ESRCH';
+  }
+}
+
+/**
+ * Remove a trava de um processo que morreu; devolve true se removeu. Quem remove segura antes uma segunda trava: sem
+ * ela, dois que esperam poderiam remover, um a trava morta e o outro a trava nova de quem acabou de entrar. Com ela, a
+ * trava morta so sai pelas maos de um processo por vez, e so se ainda for a mesma que ele viu.
+ */
+async function removeDeadLock(lock, me, beforeRemove) {
+  const seen = await lockOwner(lock);
+  if (seen === null || ownerAlive(seen)) return false;
+  const guard = `${lock}.limpando`;
+  try {
+    await symlink(me, guard);
+  } catch {
+    return false;
+  }
+  try {
+    await beforeRemove?.();
+    if ((await lockOwner(lock)) !== seen) return false;
+    await unlink(lock);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await unlink(guard).catch(() => {});
+  }
+}
+
+/**
+ * Executa "work" com exclusividade sobre "file", entre processos: quem le, altera e grava de volta nao se intercala
+ * com outra alteracao. Se a trava nao sair no prazo, nada e alterado e o erro diz como remove-la.
+ * "beforeRemove" existe para os testes: roda logo antes de uma trava morta ser removida, onde outro processo poderia
+ * ter entrado.
+ */
+export async function withFileLock(file, work, { waitMs = LOCK_WAIT_MS, beforeRemove } = {}) {
+  const lock = `${file}.lock`;
+  const me = `${process.pid}.${randomBytes(8).toString('hex')}`;
+  const limit = Date.now() + waitMs;
+  for (;;) {
+    try {
+      await symlink(me, lock);
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') {
+        throw new HubError(500, `Não foi possível criar a trava de ${path.basename(file)} (${lock}): ${error?.code ?? 'erro'}`);
+      }
+    }
+    if (await removeDeadLock(lock, me, beforeRemove)) continue;
+    if (Date.now() >= limit) {
+      throw new HubError(
+        503,
+        `Outra alteração de ${path.basename(file)} está em andamento ou foi interrompida; nada foi alterado. ` +
+          `Se nenhum outro comando "ia" estiver rodando, apague a trava e tente de novo: rm -f '${lock}' '${lock}.limpando'`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS + Math.floor(Math.random() * LOCK_POLL_MS)));
+  }
+  try {
+    return await work();
+  } finally {
+    if ((await lockOwner(lock)) === me) await unlink(lock).catch(() => {});
   }
 }
 

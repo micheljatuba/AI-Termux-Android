@@ -2,42 +2,102 @@
 
 # AI Termux Android
 
-**Programe com IA direto do seu Android.**
+### Seu Android virou uma estacao de programacao com IA.
 
+**Cinco agentes de IA de verdade, um menu, nenhum PC.**
 GitHub Copilot &middot; Claude Code &middot; Codex &middot; Antigravity &middot; OpenCode &middot; Hermes (opcional)
 
 [![Shell Checks](https://github.com/micheljatuba/AI-Termux-Android/actions/workflows/checks.yml/badge.svg)](https://github.com/micheljatuba/AI-Termux-Android/actions/workflows/checks.yml)
 ![Android 11 ou superior](https://img.shields.io/badge/Android-11%2B-3DDC84?logo=android&logoColor=white)
+![Sem root](https://img.shields.io/badge/root-nao_precisa-198754)
 ![Arquiteturas de 64 bits](https://img.shields.io/badge/64_bits-ARM64_%7C_x86__64-0969DA)
-[![Testado no Android](https://img.shields.io/badge/Testado-no_Android-198754)](#compatibilidade)
+[![Licenca MIT](https://img.shields.io/badge/licenca-MIT-blue)](LICENSE)
+[![Seguranca](https://img.shields.io/badge/seguranca-politica_publica-8250df)](SECURITY.md)
 
-[Instalar](#instalacao) &middot; [Primeiro uso](#primeiro-uso) &middot; [Na tela](#na-tela) &middot; [Painel](#acesso-pelo-navegador) &middot; [Orquestrar](#orquestracao-de-agentes) &middot; [Hermes](#hermes-agent-opcional) &middot; [Continuar em outro aparelho](#continuar-em-outro-aparelho) &middot; [Atualizar](#atualizar) &middot; [Diagnostico](#diagnostico) &middot; [Compatibilidade](#compatibilidade) &middot; [Ajuda](#ajuda) &middot; [English](README.en.md)
+<img src="docs/images/menu-android.png" width="720" alt="Menu do AI Termux Android com os agentes, o terminal Linux, o EmbeddingGemma, versoes e atualizacoes, diagnostico, o Hermes Agent opcional e o painel web">
+
+<sub>Digite <code>ia</code>. Escolha o numero. Comece a programar.</sub>
+
+**[Instalar em 3 comandos](#instalacao)** &middot; [Ver funcionando](#veja-funcionando) &middot; [Recursos](#o-que-ele-faz) &middot; [Seguranca](#seguranca-em-primeiro-lugar) &middot; [English](README.en.md)
 
 </div>
 
-Da ideia ao codigo, sem abrir um notebook. Tenha **Copilot, Claude Code, Codex,
-Antigravity e OpenCode** no mesmo ambiente, junto com Git, GitHub CLI e Node.js.
-Escolha seu agente, abra um projeto e continue de onde estiver.
+---
 
-Quer mais? Abra **varios agentes ao mesmo tempo** em um
-[painel no navegador](#acesso-pelo-navegador), [orquestre-os](#orquestracao-de-agentes)
-para comparar respostas, encadear etapas ou dividir uma tarefa e, se quiser,
-instale o [Hermes Agent](#hermes-agent-opcional).
+## Por que isso existe
 
-**Cinco agentes. Um menu. Seus projetos no Android.** Sem root no Android e
-sem depender de um PC no uso diario.
+A ideia aparece no onibus, na fila, longe do computador. Ate agora, programar
+com IA exigia um notebook ou um app preso a um unico provedor.
 
-<p align="center">
-    <img src="docs/images/menu-android.png" width="760" alt="Menu do AI Termux Android com os agentes, o terminal Linux, o EmbeddingGemma, versoes e atualizacoes, diagnostico, o Hermes Agent opcional e o painel web">
-    <br>
-    <sub>Abra com ia. Escolha pelo numero. Comece no seu projeto.</sub>
-</p>
+**AI Termux Android coloca os agentes de linha de comando oficiais dentro do seu
+celular ou tablet**, num Linux de verdade, com Git, GitHub CLI e Node.js. Voce
+abre a pasta do projeto, escolhe o agente e trabalha, e no proximo aparelho
+continua de onde parou.
+
+> **Sem root. Sem PC. Sem cabo USB.** So o Termux, a sua conta no provedor de IA
+> e alguns minutos de instalacao.
+
+## Veja funcionando
+
+Capturas reais das CLIs oficiais no Android, antes do login:
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/claude-entry.png" alt="Claude Code aberto no Android com a escolha do metodo de login"><br><sub><b>Claude Code</b></sub></td>
+    <td width="50%"><img src="docs/images/copilot-entry.png" alt="GitHub Copilot CLI aberto no Android antes do login"><br><sub><b>GitHub Copilot CLI</b></sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/codex-entry.png" alt="Codex aberto no Android com as opcoes de conexao"><br><sub><b>Codex</b></sub></td>
+    <td width="50%"><img src="docs/images/antigravity-entry.png" alt="Antigravity CLI aberto no Android com as opcoes de login Google"><br><sub><b>Google Antigravity CLI</b></sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/opencode-entry.png" alt="OpenCode aberto no Android com a selecao de provedor"><br><sub><b>OpenCode</b></sub></td>
+    <td width="50%"><img src="docs/images/agents-versions.png" alt="Versoes de Copilot, Claude, Codex, Antigravity e OpenCode no Android"><br><sub><b>Os cinco instalados, lado a lado</b></sub></td>
+  </tr>
+</table>
+
+## O que ele faz
+
+| | Recurso | Na pratica |
+| :---: | --- | --- |
+| 🤖 | **Cinco agentes, um menu** | `ia` abre o menu; `claude`, `copilot`, `codex`, `agy` e `opencode` abrem direto, sempre na pasta atual. |
+| 🖥️ | **[Painel no navegador](#acesso-pelo-navegador)** | Varios agentes ao vivo lado a lado, com terminal interativo em cada cartao. Envie a mesma pergunta para todos de uma vez. |
+| 🎼 | **[Orquestracao](#orquestracao-de-agentes)** | Compare respostas, encadeie *planejar &rarr; implementar &rarr; revisar* ou deixe um "maestro" dividir a tarefa entre os agentes. Somente leitura: nada e alterado sem voce. |
+| 🧑‍✈️ | **[Modo auto](#modo-auto-o-jev-decide-o-hermes-conduz)** | O Jev decide, o Hermes coordena e escolhe o agente e o modelo de cada parte: Claude numa, Codex noutra. Voce confirma o plano. *(experimental)* |
+| 📲 | **[Continue em outro aparelho](#continuar-em-outro-aparelho)** | `ia handoff` no celular, `ia continuar` no tablet. Seu trabalho viaja por um branch privado, com qualquer agente. *(experimental)* |
+| 🧭 | **[Frente de decisao](#frente-de-decisao-com-typesafe-jev-opcional)** | Com o TypeSafe Jev, cada tarefa e avaliada antes: risco, clareza e qual agente usar. *(opcional, experimental)* |
+| 🧠 | **[Hermes Agent](#hermes-agent-opcional) e [EmbeddingGemma 2](#embeddinggemma-2-opcional)** | Um agente generalista com memoria e busca semantica local nos seus arquivos, se voce quiser. *(opcionais)* |
+| 🔄 | **[Atualizacoes](#atualizar) e [diagnostico](#diagnostico)** | `ia versoes`, `ia atualizar` e `ia diagnostico` mostram o que esta desatualizado e o que precisa de atencao. |
+
+## Seguranca em primeiro lugar
+
+Agentes de IA tem acesso aos seus arquivos. Por isso o projeto trata seguranca
+como recurso, nao como rodape:
+
+- 🔒 **Servicos locais com token.** Painel, terminal web e EmbeddingGemma escutam so em `127.0.0.1` e exigem um token privado, porque outros apps do Android tambem alcancam `127.0.0.1`.
+- 🛡️ **Nada e desligado escondido.** Sandboxes e aprovacoes dos agentes ficam no padrao de cada fornecedor; o Codex abre no modo *Pedir aprovacao*.
+- 🔑 **Segredos nao vazam.** O handoff so envia para repositorio privado e para ao encontrar tokens ou chaves; a frente de decisao nunca envia o conteudo dos seus arquivos.
+- 🚦 **Falha fechada.** Se uma verificacao nao pode ser feita, nada segue sem a sua confirmacao.
+- 🧪 **Testado de verdade.** Centenas de verificacoes automaticas a cada mudanca, incluindo testes que tentam quebrar as protecoes de proposito.
+
+Detalhes, limites conhecidos e como relatar uma falha: [SECURITY.md](SECURITY.md).
+
+## Comece agora
+
+No [Termux oficial](#1-prepare-o-termux):
+
+```sh
+pkg update && pkg install -y git
+git clone https://github.com/micheljatuba/AI-Termux-Android.git ~/AI-Termux-Android
+cd ~/AI-Termux-Android && bash install.sh
+```
+
+Depois digite `ia`. O passo a passo completo esta em [Instalacao](#instalacao).
 
 **Testado no Android:** instalacao, menu, atalhos e acesso aos cinco agentes
-com login e API. Veja os [requisitos e limites](#compatibilidade).
-
-Os modelos em nuvem precisam de **internet e uma conta no provedor escolhido**.
-Assinaturas, creditos e limites de uso nao estao incluidos neste projeto.
+com login e API. Veja os [requisitos e limites](#compatibilidade). Os modelos em
+nuvem precisam de **internet e uma conta no provedor escolhido**; assinaturas,
+creditos e limites de uso nao estao incluidos neste projeto.
 
 ## O que voce pode criar
 
@@ -46,11 +106,17 @@ Assinaturas, creditos e limites de uso nao estao incluidos neste projeto.
 | Um script que resolve uma tarefa repetitiva | Descreva a tarefa ao agente, revise o codigo e teste no terminal |
 | Um projeto que voce quer entender | Abra a pasta e peca uma explicacao da estrutura e dos pontos principais |
 | Uma correcao que nao pode esperar | Investigue o erro, revise a sugestao e execute os testes do projeto |
-| Uma segunda opiniao sobre seu codigo | Alterne entre os agentes na mesma pasta e compare as propostas |
+| Uma segunda opiniao sobre seu codigo | Rode `ia orquestrar comparar` e veja as propostas de varios agentes lado a lado |
 | Um projeto pronto para compartilhar | Use Git e GitHub CLI para revisar alteracoes e publicar seu trabalho |
 
 O agente muda. **A pasta do projeto continua a mesma.** Cada CLI mantem sua
 propria conta e conversa; voce escolhe a ferramenta para cada etapa.
+
+<div align="center">
+
+**Curtiu? Deixe uma ⭐ para encontrar o projeto depois e ajudar mais gente a descobrir.**
+
+</div>
 
 ## Instalacao
 
@@ -396,6 +462,55 @@ ia orquestrar maestro -a claude,copilot,opencode "Mapear o projeto e listar risc
 | **Comparar** | Os agentes respondem a mesma tarefa em paralelo; um juiz opcional compara as respostas (`-j auto` escolhe o melhor disponivel) |
 | **Pipeline** | Linha de montagem de 2 a 6 etapas (planejar, implementar, revisar); cada etapa recebe a tarefa e o resultado da anterior |
 | **Maestro** | Um coordenador divide a tarefa em ate 6 subtarefas, os agentes as executam em paralelo e ele integra os resultados |
+| **Auto** | O [Jev](#frente-de-decisao-com-typesafe-jev-opcional) decide (risco, clareza e modo) e o **Hermes**, se instalado, coordena: escolhe o agente e o modelo de cada subtarefa e integra o resultado |
+
+### Modo auto: o Jev decide, o Hermes conduz
+
+```sh
+ia orquestrar modelos claude opus,sonnet      # modelos que o coordenador pode escolher
+ia orquestrar auto "Revisar a seguranca do login e propor correcoes"
+```
+
+1. **O Jev decide:** bloqueia tarefas perigosas, pede confirmacao ou mais detalhes e escolhe o modo.
+2. **O Hermes coordena** (ou o agente indicado pelo Jev, se o Hermes nao estiver instalado): divide a tarefa e escolhe, para cada parte, o agente e o modelo.
+3. **Voce ve o plano numa linha e confirma** (`--sim` sem terminal). Se o plano difere do que o Jev indicou, a linha diz por que: por exemplo, quando ele indica o Hermes, que nao le arquivos, o Hermes so coordena e a linha diz quem executa.
+4. Claude, Codex, Copilot, OpenCode e Antigravity executam as partes em paralelo; o Hermes integra a resposta final.
+
+O Hermes so escolhe modelos da lista que voce definir com `ia orquestrar modelos`;
+sem lista, cada agente usa o modelo padrao da sua conta. Com lista, o agente
+nunca roda fora dela, **em nenhum modo**: no maestro o coordenador escolhe
+dentro dela, e onde ninguem escolhe (comparar, pipeline, juiz, o proprio
+coordenador, ou quando o coordenador omite ou erra o modelo) vale o
+**primeiro da lista**, entao coloque primeiro o que voce prefere. A mesma lista
+vale no terminal e no painel, e cada etapa mostra o modelo com que rodou.
+Se o arquivo da lista ficar ilegivel, nada roda ate voce refaze-la
+(`ia orquestrar modelos limpar` apaga todas e volta ao padrao da conta).
+Dois terminais alterando a lista ao mesmo tempo nao perdem a alteracao um do
+outro.
+Aceitam modelo: Claude Code
+(`--model`), Codex (`-m`), Copilot (`--model`) e OpenCode (`-m
+provedor/modelo`). O modo auto exige o Jev ativo e segue em **somente leitura**:
+os agentes propoem, voce aplica.
+
+Tres limites do modo auto:
+
+- **O plano e do Jev e do coordenador.** As opcoes de escolha manual (`-a`,
+  `-j`, `-e`, `-c`, `-n`) nao valem no auto: o comando para em vez de ignora-las,
+  para a tarefa nao ir a um agente que voce quis deixar de fora. Para escolher
+  os agentes, use `comparar`, `pipeline` ou `maestro`.
+- **Sem decisao do Jev, nao ha plano.** Se o Jev estiver fora do ar ou a chave
+  for recusada, o modo auto para, mesmo com `--sem-jev`. Escolha o modo voce
+  mesmo (`comparar`, `pipeline` ou `maestro`) ou tente de novo.
+- **No pipeline nao ha coordenador.** Quando o Jev escolhe `pipeline`, as etapas
+  planejar, implementar e revisar sao fixas e ninguem escolhe o modelo: o agente
+  com lista usa o primeiro dela e os demais, o padrao da conta. O Hermes entra
+  no `maestro` e, como juiz, no `comparar`.
+
+O plano mostrado antes da confirmacao diz o que vai rodar. Quando o Jev indica
+`direto`, a tarefa fica com o agente que ele indicou (o coordenador so escreve o
+pedido e escolhe o modelo). Se o plano precisar diferir do que o Jev indicou
+(agente que nao le arquivos neste aparelho, ou `comparar` com um unico agente),
+a linha do plano avisa e diz por que.
 
 > [!NOTE]
 > **Somente leitura, sempre.** Na orquestracao os agentes leem e analisam o
@@ -406,6 +521,7 @@ ia orquestrar maestro -a claude,copilot,opencode "Mapear o projeto e listar risc
 | Comando ou opcao | O que faz |
 | --- | --- |
 | `ia orquestrar agentes` | Lista os agentes e o que cada um consegue fazer |
+| `ia orquestrar modelos [agente lista\|limpar]` | Mostra ou define os modelos permitidos por agente (valem em todos os modos); `ia orquestrar modelos limpar` apaga todas as listas |
 | `ia orquestrar historico` | Lista as ultimas execucoes (as 50 mais recentes ficam salvas) |
 | `ia orquestrar ver ID [--tudo]` | Mostra o resultado de uma execucao; `--tudo` inclui cada etapa |
 | `-d PASTA`, `-t SEGUNDOS`, `--json` | Pasta de trabalho (padrao: a atual), tempo limite por etapa (30 a 1800; padrao 600) e saida em JSON |
@@ -429,12 +545,103 @@ agente roda com as travas da propria CLI:
 | Codex | `exec -s read-only`; sem sandbox funcional no Android, ele pode nao conseguir ler arquivos (veja [Codex no Android](#codex-no-android)) |
 | Antigravity | Modo `plan` |
 | OpenCode | Agente `plan`, com edicao negada |
-| Hermes | Apenas as ferramentas `web` e `search`: nao le nem altera arquivos |
+| Hermes | Apenas as ferramentas `web` e `search`, numa pasta vazia fora do projeto e de qualquer repositorio: nao le nem altera arquivos. Ao julgar ou integrar respostas de outros agentes, ou ao receber uma subtarefa escrita por um coordenador que le arquivos, roda sem nenhuma ferramenta de rede |
 
 O progresso e o resultado de cada etapa tambem aparecem no painel, na aba
 **Orquestrar**, com o historico na aba **Historico**.
 
 </details>
+
+## Frente de decisao com TypeSafe Jev (opcional)
+
+> [!NOTE]
+> **Experimental.** O cliente segue o SDK oficial `@typesafe-ai/sdk` e foi
+> testado contra um servidor simulado; a chamada a API real ainda precisa ser
+> validada no aparelho.
+
+Com o [TypeSafe Jev](https://console.typesafe.ai) ativado, toda orquestracao
+(`ia orquestrar` e o painel) passa antes por uma decisao rapida. No
+[modo auto](#modo-auto-o-jev-decide-o-hermes-conduz), a decisao de modo do Jev
+tambem e aplicada:
+
+| O Jev avalia | O que acontece |
+| --- | --- |
+| **Risco** | Tarefa perigosa (roubo de credenciais, malware, ataque) e **bloqueada**, sem atalho para ignorar. Tarefa que pode apagar dados, publicar ou mexer em contas **pede confirmacao**. |
+| **Clareza** | Tarefa vaga para e pede mais detalhes antes de gastar os agentes. |
+| **Roteamento** | Sugere o agente (inclusive o Hermes) e o modo: direto, comparar, pipeline ou maestro. A escolha final e sua. |
+
+Se o Jev estiver indisponivel (sem internet, sem chave, fora do ar), nada segue
+sem a sua confirmacao: no terminal ele pergunta; sem terminal, repita com
+`--sem-jev`. Se, alem disso, a conferencia dos nomes de arquivos nao tiver
+terminado, `--sem-jev` nao basta: e preciso tambem `--confirmar`, porque sao
+dois riscos diferentes. Um bloqueio nunca e ignorado. Contam como "sem decisao", e tambem
+pedem a sua confirmacao:
+
+- uma tarefa com mais de 8.192 caracteres (o Jev nao avalia textos maiores, e
+  avaliar so o comeco deixaria o resto passar sem analise);
+- um arquivo de configuracao do Jev ilegivel, corrompido ou sem o campo
+  `enabled` (ele nao desliga a frente de decisao em silencio; refaca com
+  `ia typesafe ativar`);
+- uma resposta do Jev fora do formato esperado, incluindo uma avaliacao de risco
+  sem a probabilidade de cada rotulo.
+
+Uma avaliacao de risco que se contradiz (a escolha diz "sem risco" e as
+probabilidades da mesma resposta dizem "pedir confirmacao") pede confirmacao e
+mostra os dois numeros: vale sempre a leitura mais cautelosa.
+
+No painel, as instrucoes das etapas personalizadas do pipeline sao avaliadas
+junto com a tarefa, e o "seguir mesmo assim" vale so para o pedido e a decisao
+mostrados na tela: se a tarefa mudar, a pergunta volta. Cada instrucao tem ate
+4000 caracteres; acima disso o pedido e recusado em vez de cortado, para o
+agente nunca receber uma instrucao sem o final. Os marcadores `{{tarefa}}`,
+`{{anterior}}` e `{{passo1}}` inserem os textos na hora de rodar: se nao
+couberem, quem encolhe e o texto inserido (com aviso), nunca o que voce
+escreveu.
+
+> [!IMPORTANT]
+> **Reinicie o painel depois de atualizar.** Um painel que ja estava aberto
+> continua rodando o codigo antigo, que nao consulta o Jev. O instalador,
+> `ia web start`, `ia web status` e `ia typesafe configurar` avisam quando isso
+> acontece. Reiniciar encerra as sessoes de agente abertas no painel, por isso
+> nada e reiniciado sozinho: quando puder, rode `ia web stop && ia web start`.
+
+Uma tarefa com uma credencial colada (token do GitHub, chave de API,
+`API_KEY=...`, `{"api_key":"..."}`, `Authorization: Bearer ...` ou `Basic ...`, com ou sem
+pontuacao no valor) nao e enviada ao TypeSafe e nao roda: retire o valor e
+tente de novo. Referencias a variaveis (`$TOKEN`, `${TOKEN}`, `<seu-token>`)
+nao contam como credencial; o texto colado a uma referencia (`%NOME%Senha...`,
+`${NOME:-senha-padrao...}` com ou sem aspas, `${PREFIXO}Senha...`) conta.
+Tambem nao contam o caminho de um arquivo (`"$HOME/.config/app/token.txt"`),
+a leitura do ambiente (`process.env.S3_SECRET_KEY`) e o nome que so descreve
+o segredo (`token_file`, `secret_name`, `tokenizer`). Num endereco, a senha que e so uma referencia ou um valor
+mascarado (`postgres://app:${DB_PASSWORD}@db`, `postgres://app:********@db`)
+tambem nao conta; a senha escrita, sim. Senhas em outra escrita (acentos,
+cirilico, chines) contam com ou sem aspas. A deteccao e por formato e tem limites (por exemplo, senhas com
+menos de 20 caracteres passam), entao nao cole credenciais. Isso vale tambem quando
+o Jev esta sem decisao (por exemplo, com a configuracao ilegivel): `--sem-jev`
+e a confirmacao do painel nao liberam uma tarefa com credencial.
+
+```sh
+ia typesafe configurar      # cole a chave criada em console.typesafe.ai (nao aparece na tela)
+ia typesafe testar          # confere chave e conexao, sem enviar dados do projeto
+ia decidir "Adicionar cache ao cliente HTTP"   # so a decisao, sem executar agentes
+ia typesafe desativar       # volta ao comportamento sem o Jev
+```
+
+**O que sai do aparelho:** o texto da tarefa e os **nomes** de ate 300 arquivos
+da pasta, nunca o conteudo. Pastas ocultas, `node_modules` e nomes de
+credenciais (`.env`, chaves, `auth.json`) ficam de fora. Se a tarefa ou um nome
+de arquivo parecer conter um segredo, nada e enviado. Essa conferencia dos
+nomes cobre a pasta inteira, nao so os 300 enviados; se ela nao conseguir
+terminar (pasta que nao pode ser lida, mais de 50 mil itens), o Jev avisa e
+pede confirmacao antes de seguir. Um pedido que nao pode rodar (agente
+desconhecido ou nao instalado, comparacao com um agente so) para antes dessa
+consulta, sem enviar nada. A chave fica em arquivo
+privado no Linux (`~/.local/share/termux-ai/typesafe/key`) ou na variavel
+`TYPESAFE_API_KEY`; o registro local de decisoes guarda so um resumo, sem o
+texto da tarefa. A chave e so do Jev: os agentes e as sessoes abertas pelo
+painel nao recebem essa variavel (num terminal do painel, vale a chave salva
+em arquivo).
 
 ## Hermes Agent (opcional)
 
@@ -455,8 +662,18 @@ oficial do Hermes no Linux; se ele ja estiver instalado, usa `hermes update`.
 o Hermes nao responde. `ia hermes` abre o agente na pasta atual, assim como a
 opcao `10` do menu; sem a instalacao, o comando apenas avisa como instalar.
 
-No painel e na orquestracao, o Hermes usa so as ferramentas `web` e `search`:
-ele nao le nem altera os arquivos do projeto. Ele aparece em `ia versoes` e em
+Na orquestracao (`ia orquestrar` e a aba **Orquestrar** do painel), o Hermes
+usa so as ferramentas `web` e `search` e roda numa pasta vazia, fora do
+projeto: ele nao le nem altera os arquivos. Isso nao vale para a sessao
+interativa: `ia hermes`, a opcao `10` do menu e um cartao do Hermes no painel
+abrem o agente na pasta escolhida, com as ferramentas dele, como os outros
+agentes.
+Quando o pedido traz respostas de outros agentes (juiz de uma comparacao,
+integracao do maestro, etapas seguintes de um pipeline) ou uma subtarefa
+escrita por um coordenador que le arquivos, ele roda sem nenhuma ferramenta
+de rede. Se a pasta temporaria (`TMPDIR`) ficar dentro do projeto ou de um
+repositorio Git, o Hermes nao roda na orquestracao e a mensagem diz o que
+ajustar. Ele aparece em `ia versoes` e em
 `ia diagnostico` (versao e login, sem exibir chaves).
 
 ## Continuar em outro aparelho
@@ -744,7 +961,7 @@ Autenticar nao garante que toda ferramenta ou sandbox funcione no PRoot.
 - **Codex:** o sandbox nao funciona no PRoot. O menu e o atalho `codex` abrem o Codex no modo Pedir aprovacao; `codex exec` e `codex review` nao conseguem executar comandos. Veja [Codex no Android](#codex-no-android).
 - **OpenCode:** o login foi confirmado; ferramentas, plugins e tarefas dependem do provedor e das permissoes. O menu ainda usa a marcacao experimental para essa integracao.
 - **Antigravity:** o login Linux pode depender de Secret Service/D-Bus; persistencia de credenciais nao e garantida em todas as configuracoes PRoot.
-- **Hermes Agent:** e opcional e usa o instalador oficial do fornecedor (cerca de 2 GB); sem um provedor configurado com `ia hermes setup`, ele nao responde. Na orquestracao so usa as ferramentas `web` e `search`.
+- **Hermes Agent:** e opcional e usa o instalador oficial do fornecedor (cerca de 2 GB); sem um provedor configurado com `ia hermes setup`, ele nao responde. Na orquestracao so usa as ferramentas `web` e `search`, e nenhuma de rede quando recebe respostas de outros agentes.
 - **Painel e orquestracao:** rodam dentro do Linux, com `tmux` e `ttyd`, em ate 6 sessoes. A orquestracao so le e propoe; nao aplica alteracoes. Com varios agentes abertos, a memoria do aparelho e o limite: o painel recusa novas sessoes com menos de 512 MB livres. Veja tambem as observacoes sobre Android 12+ em [Acesso pelo navegador](#acesso-pelo-navegador).
 - **Arquitetura:** um processador de 64 bits com Termux de 32 bits nao atende aos requisitos.
 - **Repositorios:** se a sua variante nao oferece PRoot-Distro 5.3.0+, nao misture repositorios para forcar a instalacao.

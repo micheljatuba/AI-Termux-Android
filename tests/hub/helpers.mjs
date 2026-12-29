@@ -5,8 +5,23 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+/**
+ * Os testes nao podem depender do HOME de quem os roda. Aponta HOME para uma pasta descartavel cuja lista de modelos
+ * esta corrompida: um teste que caia no estado padrao (~/.local/share/termux-ai) falha em vez de ler a maquina.
+ */
+export function trapRealHome() {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'hub-home-'));
+  const state = path.join(home, '.local', 'share', 'termux-ai');
+  mkdirSync(state, { recursive: true });
+  writeFileSync(path.join(state, 'modelos.json'), '{"claude":');
+  process.env.HOME = home;
+  process.on('exit', () => rmSync(home, { recursive: true, force: true }));
+  return home;
+}
 
 export const hasCommand = (name, args = ['-V']) => spawnSync(name, args, { stdio: 'ignore' }).status === 0;
 

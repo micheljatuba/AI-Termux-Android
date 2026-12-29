@@ -4,14 +4,42 @@ set -euo pipefail
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 setup_script="$project_root/scripts/setup-linux.sh"
 test_root="$(mktemp -d)"
+# Processos de mentira que o teste criou, como "PID:instante de inicio". O numero sozinho nao basta: depois que o
+# processo termina, o sistema pode dar o mesmo PID a outro, e a limpeza no fim mandaria SIGKILL a quem nao e do teste.
 fake_pids=()
+proc_start() {
+    local stat fields
+    { read -r stat < "/proc/$1/stat"; } 2> /dev/null || return 1
+    # O nome do processo, entre parenteses, pode ter espaco: o instante de inicio e o campo 22, o vigesimo depois dele.
+    read -r -a fields <<< "${stat##*) }"
+    printf '%s\n' "${fields[19]}"
+}
+track_fake_pid() {
+    fake_pids+=("$1:$(proc_start "$1" || true)")
+}
+# Para um processo que o teste ja encerrou e recolheu.
+forget_fake_pid() {
+    local entry kept=()
+    for entry in ${fake_pids[@]+"${fake_pids[@]}"}; do
+        [[ ${entry%%:*} == "$1" ]] || kept+=("$entry")
+    done
+    fake_pids=(${kept[@]+"${kept[@]}"})
+}
+kill_fake_pids() {
+    local entry pid started
+    for entry in ${fake_pids[@]+"${fake_pids[@]}"}; do
+        pid="${entry%%:*}"
+        started="${entry#*:}"
+        if [[ -n $started && "$(proc_start "$pid" || true)" == "$started" ]]; then
+            kill -KILL "$pid" 2> /dev/null || true
+        fi
+    done
+}
 cleanup_tests() {
     if [[ -n ${port_blocker:-} ]]; then
         kill "$port_blocker" 2> /dev/null || true
     fi
-    if ((${#fake_pids[@]} > 0)); then
-        kill -KILL "${fake_pids[@]}" 2> /dev/null || true
-    fi
+    kill_fake_pids
     if [[ -f ${panel_state:-/nonexistent}/webui.sh ]]; then
         run_panel_webui stop todos > /dev/null 2>&1 || true
     fi
@@ -262,6 +290,14 @@ assert_equal "$launch_status" 127 'a missing handoff ends with the command-not-f
 grep -Fq 'bash install.sh' "$test_root/handoff-missing.log"
 printf '%s\n' 'PASS handoff dispatch and update hint'
 
+for decision_command in decidir typesafe; do
+    bash "$project_root/bin/ia" "$decision_command" 'two words'
+    mapfile -d '' -t actual_args < "$TERMUX_AI_TEST_ARGS"
+    assert_equal "${actual_args[11]}" "$decision_command" "routes ia $decision_command to the panel CLI in the guest"
+    assert_equal "${actual_args[12]}" 'two words' "keeps the ia $decision_command argument"
+done
+printf '%s\n' 'PASS TypeSafe decision commands run inside the Linux guest'
+
 bash "$project_root/bin/ia" orquestrar comparar --agentes claude,copilot 'two words'
 mapfile -d '' -t actual_args < "$TERMUX_AI_TEST_ARGS"
 assert_equal "${actual_args[2]}" --user 'runs the orchestrator as the dedicated user'
@@ -466,7 +502,7 @@ cmp "$assets_home/.local/bin/embeddinggemma" "$project_root/scripts/embeddinggem
 cmp "$assets_home/.local/bin/ia-handoff" "$project_root/scripts/handoff.sh"
 test -x "$assets_home/.local/bin/ia-handoff" || fail_test 'the handoff command is not executable in the guest'
 assert_equal "$(readlink "$assets_home/.local/bin/embedding")" embeddinggemma 'installs the guest compatibility link'
-for hub_file in util.mjs agents.mjs orchestrator.mjs sessions.mjs server.mjs cli.mjs index.html attach.sh tmux.conf; do
+for hub_file in util.mjs agents.mjs jev.mjs models.mjs orchestrator.mjs sessions.mjs server.mjs cli.mjs index.html attach.sh tmux.conf; do
     cmp "$assets_home/.local/share/termux-ai/hub/$hub_file" "$project_root/scripts/hub/$hub_file"
 done
 printf '%s\n' 'PASS Linux guest assets and optional command installation'
@@ -542,11 +578,183 @@ grep -Fq 'painel ativo (PID' <<< "$panel_overview" || fail_test "the overview do
 if grep -Fq "$panel_token" <<< "$panel_overview"; then
     fail_test 'the status overview leaked the panel token'
 fi
+# Painel aberto antes de uma atualizacao: o processo segue com o codigo antigo. Avisa, sem reiniciar sozinho.
+panel_notice='Aviso: o painel aberto ainda roda o codigo de antes da ultima atualizacao'
+panel_note='[codigo de antes da ultima atualizacao; reinicie: ia web stop && ia web start]'
+panel_pid_before="$(< "$panel_state/web/painel.pid")"
+# O primeiro argumento e so um marcador: com "node -e", argv[1] apontando para o cli.mjs o faria rodar como comando.
+panel_build_js="$(env PATH="$real_path" node --input-type=module -e 'const { panelBuild } = await import(process.argv[2]); console.log(await panelBuild());' modulo "$panel_state/hub/cli.mjs")"
+assert_equal "$(< "$panel_state/web/painel.build")" "$panel_build_js" 'records the build of the running panel, same value in shell and Node'
+[[ $panel_build_js =~ ^[0-9a-f]{64}$ ]] || fail_test "unexpected panel build: $panel_build_js"
+if grep -Fq "$panel_notice" <<< "$panel_again"; then
+    fail_test 'a panel running the installed code was reported as outdated'
+fi
+if grep -Fq "$panel_note" <<< "$panel_overview"; then
+    fail_test 'the status marked an up-to-date panel as outdated'
+fi
+update_out="$(HOME="$panel_home" PATH="$real_path" bash "$setup_script" install-assets "$project_root")"
+[[ -z $update_out ]] || fail_test "reinstalling the same code warned about the panel: $update_out"
+# A atualizacao troca um arquivo que o painel carrega.
+printf '\n// atualizacao simulada\n' >> "$panel_state/hub/jev.mjs"
+outdated_start="$(run_panel_webui start painel)"
+grep -Fq "$panel_notice" <<< "$outdated_start" || fail_test "a start over an outdated panel did not warn: $outdated_start"
+grep -Fq 'ia web stop && ia web start' <<< "$outdated_start" || fail_test 'the warning does not say how to restart'
+grep -Fxq "Painel: $panel_url" <<< "$outdated_start" || fail_test 'the outdated panel lost its link'
+assert_equal "$(< "$panel_state/web/painel.pid")" "$panel_pid_before" 'does not restart an outdated panel on its own (sessions stay open)'
+grep -Fq "$panel_note" <<< "$(run_panel_webui status)" || fail_test 'the overview does not mark the outdated panel'
+grep -Fq "$panel_note" <<< "$(run_panel_webui status painel)" || fail_test 'status painel does not mark the outdated panel'
+grep -Fq "$panel_notice" <<< "$(run_panel_webui aviso-atualizacao)" || fail_test 'the installer check did not warn about the outdated panel'
+# O instalador repoe o arquivo: o codigo volta a ser o que o painel carregou e o aviso some.
+update_out="$(HOME="$panel_home" PATH="$real_path" bash "$setup_script" install-assets "$project_root")"
+[[ -z $update_out ]] || fail_test "the panel was still reported as outdated after the code matched again: $update_out"
+# Painel de uma versao que ainda nao gravava painel.build (o caso da atualizacao que traz o Jev).
+rm "$panel_state/web/painel.build"
+update_out="$(HOME="$panel_home" PATH="$real_path" bash "$setup_script" install-assets "$project_root")"
+grep -Fq "$panel_notice" <<< "$update_out" || fail_test "the installer did not warn about a panel from an older version: $update_out"
+grep -Fq "$panel_notice" <<< "$(run_panel_webui start painel)" || fail_test 'a panel without a recorded build was not treated as outdated'
+[[ ! -e "$panel_state/web/painel.build" ]] || fail_test 'a start over a running panel recorded a build it did not load'
+assert_equal "$(< "$panel_state/web/painel.pid")" "$panel_pid_before" 'keeps the old panel running until the person restarts it'
 panel_stopped="$(run_panel_webui stop painel)"
 grep -Fxq 'painel encerrado.' <<< "$panel_stopped"
 grep -Fxq 'painel-ttyd encerrado.' <<< "$panel_stopped"
+[[ -z "$(run_panel_webui aviso-atualizacao)" ]] || fail_test 'the installer check warned with the panel stopped'
+restart_out="$(run_panel_webui start painel)"
+if grep -Fq "$panel_notice" <<< "$restart_out"; then
+    fail_test 'a freshly restarted panel was reported as outdated'
+fi
+assert_equal "$(< "$panel_state/web/painel.build")" "$panel_build_js" 'records the build again after the restart'
+panel_stopped="$(run_panel_webui stop painel)"
+[[ ! -e "$panel_state/web/painel.build" ]] || fail_test 'stopping the panel left its build record behind'
+# Uma atualizacao troca arquivos enquanto o painel sobe: o processo ja carregou o codigo antigo. Gravar a identidade
+# do codigo novo esconderia o aviso, entao nada e gravado e o painel fica marcado como desatualizado.
+race_bin="$test_root/race-bin"
+race_done="$test_root/race-done"
+real_curl="$(PATH="$real_path" command -v curl)"
+mkdir -p "$race_bin"
+# O painel so responde depois de carregar os modulos: a "atualizacao" entra logo apos a primeira resposta.
+cat > "$race_bin/curl" <<EOF
+#!/usr/bin/env bash
+if [[ ! -e "$race_done" ]] && "$real_curl" --fail --silent --max-time 2 --output /dev/null "\${@: -1}"; then
+    printf '\n// atualizacao no meio da subida\n' >> "$panel_state/hub/jev.mjs"
+    : > "$race_done"
+fi
+exec "$real_curl" "\$@"
+EOF
+chmod +x "$race_bin/curl"
+# Registro deixado por um painel que morreu sem "stop": tambem nao pode sobrar.
+printf '%s\n' "$panel_build_js" > "$panel_state/web/painel.build"
+race_out="$(cd "$panel_work" && env HOME="$panel_home" PATH="$race_bin:$real_path" TERMUX_AI_PANEL_PORT="$panel_port" \
+    TERMUX_AI_PANEL_TTYD_PORT="$panel_ttyd_port" bash "$panel_state/webui.sh" start painel)"
+[[ -e $race_done ]] || fail_test 'the update during the panel start was not simulated'
+[[ ! -e "$panel_state/web/painel.build" ]] || fail_test 'a panel that started during an update recorded the new code as its own'
+grep -Fq 'Aviso: os arquivos do painel mudaram enquanto ele subia' <<< "$race_out" \
+    || fail_test "a start during an update did not warn: $race_out"
+grep -Fq 'ia web stop && ia web start' <<< "$race_out" || fail_test 'the warning about the update during the start does not say how to restart'
+grep -Fxq "Painel: $panel_url" <<< "$race_out" || fail_test 'the panel started during an update lost its link'
+grep -Fq "$panel_note" <<< "$(run_panel_webui status)" || fail_test 'the overview does not mark the panel started during an update'
+grep -Fq "$panel_notice" <<< "$(run_panel_webui aviso-atualizacao)" || fail_test 'the installer check did not warn about the panel started during an update'
+# Mesmo com o codigo de volta ao que era, nao ha registro do que o processo carregou: so o reinicio limpa o aviso.
+update_out="$(HOME="$panel_home" PATH="$real_path" bash "$setup_script" install-assets "$project_root")"
+grep -Fq "$panel_notice" <<< "$update_out" || fail_test "the panel started during an update was cleared without a restart: $update_out"
+run_panel_webui stop painel > /dev/null
+restart_out="$(run_panel_webui start painel)"
+if grep -Fq 'Aviso:' <<< "$restart_out"; then
+    fail_test "a clean restart after the update still warned: $restart_out"
+fi
+assert_equal "$(< "$panel_state/web/painel.build")" "$panel_build_js" 'records the build after a clean restart'
+run_panel_webui stop painel > /dev/null
 assert_equal "$(run_panel_webui status painel)" 'painel parado' 'reports the stopped panel'
 assert_equal "$(panel_status_code "$panel_url")" 000 'stops answering after the panel stops'
+
+# Um "ia web start" ou "ia web stop" por vez. Com a vez nas maos de outro (aqui, o proprio teste segura a trava), o
+# start espera em vez de iniciar um segundo processo ao lado do primeiro, e o "status", que so le, nao espera.
+web_lock="$panel_state/web/lock"
+lock_release="$test_root/lock-release"
+# Quem segura a trava e um processo do teste: ele entra na lista da limpeza e larga a trava sozinho depois de um minuto,
+# para um teste que falhe (ou seja morto) com a trava presa nao deixar ninguem esperando por ela, e nao escreve na
+# saida do teste, que quem a captura esperaria fechar.
+hold_web_lock() {
+    rm -f -- "$lock_release"
+    (
+        env PATH="$real_path" flock 9
+        for _ in {1..600}; do
+            [[ ! -e $lock_release ]] || break
+            sleep 0.1
+        done
+    ) 9> "$web_lock" > /dev/null 2>&1 &
+    lock_holder=$!
+    track_fake_pid "$lock_holder"
+    for _ in {1..100}; do
+        env PATH="$real_path" flock -n "$web_lock" true 2> /dev/null || return 0
+        sleep 0.05
+    done
+    fail_test 'the test could not hold the start/stop lock'
+}
+release_web_lock() {
+    : > "$lock_release"
+    wait "$lock_holder"
+    forget_fake_pid "$lock_holder"
+}
+hold_web_lock
+# Com um segundo de prazo, um "status" que esperasse a vez desistiria com erro em vez de responder.
+assert_equal "$(TERMUX_AI_WEB_LOCK_WAIT=1 run_panel_webui status painel 2>&1)" 'painel parado' \
+    'status does not wait for a start or stop in progress'
+run_panel_webui start painel > "$test_root/lock-start.log" 2>&1 &
+lock_start=$!
+sleep 1.5
+if compgen -G "$panel_state/web/*.pid" > /dev/null; then
+    fail_test 'a start did not wait for another start or stop to finish'
+fi
+kill -0 "$lock_start" 2> /dev/null || fail_test "a start gave up instead of waiting its turn: $(< "$test_root/lock-start.log")"
+release_web_lock
+wait "$lock_start" || fail_test "the start that waited its turn failed: $(< "$test_root/lock-start.log")"
+grep -Fq "painel iniciado em 127.0.0.1:$panel_port" "$test_root/lock-start.log" \
+    || fail_test "the start that waited its turn did not start the panel: $(< "$test_root/lock-start.log")"
+# Os servicos seguem ativos depois do script e nao ficam com a trava: o proximo start ou stop nao espera por eles.
+env PATH="$real_path" flock -n "$web_lock" true || fail_test 'a running service kept the start/stop lock'
+# Quem nao consegue a vez no prazo desiste com um erro claro, sem mexer em nada.
+hold_web_lock
+TERMUX_AI_WEB_LOCK_WAIT=1 expect_failure 'a stop ignored a start or stop still in progress' run_panel_webui stop painel
+grep -Fq 'ainda esta em andamento' "$test_root/expected-failure.log" \
+    || fail_test "the stop that gave up did not say why: $(< "$test_root/expected-failure.log")"
+kill -0 "$(< "$panel_state/web/painel.pid")" 2> /dev/null || fail_test 'a stop that did not get its turn stopped the panel anyway'
+release_web_lock
+run_panel_webui stop painel > /dev/null
+
+# Onde o flock nao funciona nao ha trava, e outro "ia web start painel" pode iniciar o painel entre a conferencia e a
+# subida desta chamada. Se uma atualizacao troca um arquivo logo depois, a identidade lida por esta chamada e a do
+# codigo novo, que o processo (iniciado pela outra) nao carregou. So quem iniciou o processo grava a identidade.
+solo_bin="$test_root/solo-bin"
+solo_done="$test_root/solo-done"
+real_cat="$(PATH="$real_path" command -v cat)"
+mkdir -p "$solo_bin"
+printf '%s\n' '#!/usr/bin/env bash' 'exit 1' > "$solo_bin/flock"
+# A outra chamada entra quando esta le os arquivos do painel para calcular a identidade, ja depois de ter visto o
+# painel parado; a atualizacao vem logo em seguida, antes da leitura.
+cat > "$solo_bin/cat" <<EOF
+#!/usr/bin/env bash
+if [[ ! -e "$solo_done" && "\$*" == *server.mjs* ]]; then
+    : > "$solo_done"
+    (cd "$panel_work" && env HOME="$panel_home" PATH="$real_path" TERMUX_AI_PANEL_PORT="$panel_port" \\
+        TERMUX_AI_PANEL_TTYD_PORT="$panel_ttyd_port" bash "$panel_state/webui.sh" start painel) > "$test_root/solo-other.log" 2>&1
+    printf '\n<!-- atualizacao logo depois da subida -->\n' >> "$panel_state/hub/index.html"
+fi
+exec "$real_cat" "\$@"
+EOF
+chmod +x "$solo_bin/flock" "$solo_bin/cat"
+solo_out="$(cd "$panel_work" && env HOME="$panel_home" PATH="$solo_bin:$real_path" TERMUX_AI_PANEL_PORT="$panel_port" \
+    TERMUX_AI_PANEL_TTYD_PORT="$panel_ttyd_port" bash "$panel_state/webui.sh" start painel)"
+[[ -e $solo_done ]] || fail_test 'the other start during a panel start was not simulated'
+grep -Fq "painel iniciado em 127.0.0.1:$panel_port" "$test_root/solo-other.log" \
+    || fail_test "the other start did not start the panel: $(< "$test_root/solo-other.log")"
+grep -Fq 'painel ja esta ativo' <<< "$solo_out" || fail_test "the start found no panel started by the other one: $solo_out"
+assert_equal "$(< "$panel_state/web/painel.build")" "$panel_build_js" 'keeps the build recorded by the start that created the panel'
+grep -Fq "$panel_notice" <<< "$solo_out" || fail_test "a start over a panel created by another start did not warn about the update: $solo_out"
+grep -Fxq "Painel: $panel_url" <<< "$solo_out" || fail_test 'the start over a panel created by another start lost its link'
+# O registro e o do codigo que o processo carregou: com os arquivos de volta ao que eram, o aviso some.
+update_out="$(HOME="$panel_home" PATH="$real_path" bash "$setup_script" install-assets "$project_root")"
+[[ -z $update_out ]] || fail_test "the panel created by the other start was still reported as outdated: $update_out"
+run_panel_webui stop painel > /dev/null
 
 env PATH="$real_path" node -e 'require("node:net").createServer().listen(Number(process.argv[1]), "127.0.0.1");' "$panel_port" &
 port_blocker=$!
@@ -591,16 +799,51 @@ fi
 printf '%s\n' 'PASS real panel service: private token, loopback terminal bridge, restarts, port conflicts and token rotation'
 
 # Terminal com menu: so atende com o token no caminho; uma instancia antiga sem token e substituida.
+# O ttyd de mentira grava os argumentos so depois de iniciar: espera a gravacao antes de conferir.
+wait_ttyd_args() {
+    for _ in {1..50}; do
+        grep -Fq -- "$1" "$TERMUX_AI_TEST_TTYD_ARGS" 2> /dev/null && return 0
+        sleep 0.1
+    done
+    return 1
+}
 terminal_out="$(run_panel_webui start terminal)"
 terminal_token="$(< "$panel_state/web/token")"
+wait_ttyd_args '-i lo -p 7680 -b /' || fail_test 'the menu terminal did not start'
 grep -Fq -- "-i lo -p 7680 -b /$terminal_token/menu -W -O -m 1 " "$TERMUX_AI_TEST_TTYD_ARGS" \
     || fail_test "the menu terminal is not behind the token: $(< "$TERMUX_AI_TEST_TTYD_ARGS")"
 grep -Fxq "Terminal: http://127.0.0.1:7680/$terminal_token/menu/" <<< "$terminal_out" || fail_test "the terminal link is missing: $terminal_out"
-if run_panel_webui status | grep -Fq "$terminal_token"; then
+# A saida vai para uma variavel: "status | grep -q" com pipefail da SIGPIPE no status quando o grep acerta antes da ultima
+# linha, e a checagem passaria mesmo com o token impresso.
+status_out="$(run_panel_webui status)"
+if grep -Fq -- "$terminal_token" <<< "$status_out"; then
     fail_test 'the general status printed the token'
 fi
-run_panel_webui status terminal | grep -Fq "http://127.0.0.1:7680/$terminal_token/menu/" || fail_test 'status terminal did not show the link'
+grep -Fq 'terminal ativo em 127.0.0.1:7680 ' <<< "$status_out" || fail_test "the general status did not report the terminal: $status_out"
+status_out="$(run_panel_webui status terminal)"
+grep -Fq -- "http://127.0.0.1:7680/$terminal_token/menu/" <<< "$status_out" || fail_test 'status terminal did not show the link'
+# Um terminal que ja esta atras do token e mantido: iniciar de novo nao o reinicia.
+terminal_pid="$(< "$panel_state/web/terminal.pid")"
+terminal_out="$(run_panel_webui start terminal)"
+grep -Fq 'terminal ja esta ativo' <<< "$terminal_out" || fail_test "a second start did not keep the terminal: $terminal_out"
+if grep -Fq 'rodava sem token' <<< "$terminal_out"; then
+    fail_test 'a terminal that already had the token was restarted'
+fi
+assert_equal "$(< "$panel_state/web/terminal.pid")" "$terminal_pid" 'keeps the running terminal on a second start'
 run_panel_webui stop terminal > /dev/null
+# PID reaproveitado: o arquivo aponta para um processo vivo que nao e o servico. Ele nao conta como ativo nem e encerrado.
+env PATH="$real_path" sleep 300 &
+unrelated_pid=$!
+track_fake_pid "$unrelated_pid"
+printf '%s\n' "$unrelated_pid" > "$panel_state/web/terminal.pid"
+status_out="$(run_panel_webui status terminal)"
+grep -Fxq 'terminal parado' <<< "$status_out" || fail_test "a foreign process counted as the terminal: $status_out"
+terminal_out="$(run_panel_webui stop terminal)"
+grep -Fxq 'terminal nao esta ativo.' <<< "$terminal_out" || fail_test "stop acted on a foreign process: $terminal_out"
+kill -0 "$unrelated_pid" 2> /dev/null || fail_test 'stop killed a process that is not the terminal'
+kill "$unrelated_pid" 2> /dev/null || true
+wait "$unrelated_pid" 2> /dev/null || true
+forget_fake_pid "$unrelated_pid"
 (
     cd "$panel_work"
     env HOME="$panel_home" PATH="$real_path" nohup bash "$panel_home/.local/bin/ttyd" -i lo -p 7680 -W -O -m 1 \
@@ -608,14 +851,11 @@ run_panel_webui stop terminal > /dev/null
     printf '%s\n' "$!" > "$panel_state/web/terminal.pid"
 )
 legacy_pid="$(< "$panel_state/web/terminal.pid")"
-for _ in {1..50}; do
-    grep -Fq -- '-p 7680 -W' "$TERMUX_AI_TEST_TTYD_ARGS" 2> /dev/null && break
-    sleep 0.1
-done
+wait_ttyd_args '-p 7680 -W' || fail_test 'the old terminal did not start'
 terminal_out="$(run_panel_webui start terminal)"
 grep -Fq 'rodava sem token' <<< "$terminal_out" || fail_test "an old terminal without token was kept: $terminal_out"
 ! kill -0 "$legacy_pid" 2> /dev/null || fail_test 'the old terminal without token is still running'
-grep -Fq -- "-b /$terminal_token/menu" "$TERMUX_AI_TEST_TTYD_ARGS" || fail_test 'the restarted terminal is not behind the token'
+wait_ttyd_args "-b /$terminal_token/menu" || fail_test 'the restarted terminal is not behind the token'
 run_panel_webui stop terminal > /dev/null
 grep -Fq -- '--host 127.0.0.1 --port 8085 --token-file "$web_dir/token"' "$project_root/scripts/webui.sh" \
     || fail_test 'the EmbeddingGemma service is started without the token file'
@@ -659,7 +899,7 @@ fake_process() {
     done
     [[ -s $pid_file ]] || fail_test "the stand-in process did not start: $name"
     fake_pid="$(< "$pid_file")"
-    fake_pids+=("$fake_pid")
+    track_fake_pid "$fake_pid"
     for _ in {1..50}; do
         cmdline="$(tr '\0' ' ' < "/proc/$fake_pid/cmdline" 2> /dev/null || true)"
         if [[ $cmdline == "$name "* ]]; then
@@ -1277,7 +1517,7 @@ expect_incomplete_download() {
     test ! -e "$TERMUX_AI_TEST_INSTALL_LOG"
     test ! -e "$HOME/.local"
 }
-for hub_file in util.mjs agents.mjs orchestrator.mjs sessions.mjs server.mjs cli.mjs index.html attach.sh tmux.conf; do
+for hub_file in util.mjs agents.mjs jev.mjs models.mjs orchestrator.mjs sessions.mjs server.mjs cli.mjs index.html attach.sh tmux.conf; do
     held_file="$test_root/held-hub-file"
     mv "$download_copy/scripts/hub/$hub_file" "$held_file"
     expect_incomplete_download "the installer accepted a download without scripts/hub/$hub_file" 'Baixe o repositorio completo'
@@ -2406,7 +2646,7 @@ for relative_path in install.sh bin/ia scripts/setup-linux.sh scripts/menu.bash 
         exit 1
     fi
 done
-for relative_path in scripts/hub/util.mjs scripts/hub/agents.mjs scripts/hub/orchestrator.mjs scripts/hub/sessions.mjs scripts/hub/server.mjs scripts/hub/cli.mjs scripts/hub/index.html scripts/hub/tmux.conf; do
+for relative_path in scripts/hub/util.mjs scripts/hub/agents.mjs scripts/hub/jev.mjs scripts/hub/models.mjs scripts/hub/orchestrator.mjs scripts/hub/sessions.mjs scripts/hub/server.mjs scripts/hub/cli.mjs scripts/hub/index.html scripts/hub/tmux.conf; do
     if LC_ALL=C grep -q $'\r' "$project_root/$relative_path"; then
         printf 'FAIL: CRLF in %s\n' "$relative_path" >&2
         exit 1

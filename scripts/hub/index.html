@@ -376,9 +376,10 @@ const S = {
 
 /* ---------- API ---------- */
 class ApiError extends Error {
-  constructor(status, message) {
+  constructor(status, message, data = null) {
     super(message);
     this.status = status;
+    this.data = data;
   }
 }
 
@@ -402,7 +403,7 @@ async function api(method, path, body) {
   } catch {
     data = null;
   }
-  if (!res.ok) throw new ApiError(res.status, data?.error || `Erro ${res.status}`);
+  if (!res.ok) throw new ApiError(res.status, data?.error || `Erro ${res.status}`, data);
   return data;
 }
 
@@ -1324,7 +1325,8 @@ function buildSpec() {
       if (!isReady(stage.agent)) return { error: `Etapa ${index + 1}: escolha um agente instalado.` };
       if (stage.role === 'custom' && !stage.prompt.trim()) return { error: `Etapa ${index + 1}: escreva a instrução da etapa personalizada.` };
     }
-    spec.steps = O.stages.map(({ role, agent, prompt: text }) => ({ role, agent, prompt: text }));
+    // So a etapa personalizada leva instrucao: o texto que sobrou ao trocar o tipo da etapa nao e enviado.
+    spec.steps = O.stages.map(({ role, agent, prompt: text }) => (role === 'custom' ? { role, agent, prompt: text } : { role, agent }));
   } else {
     const agents = chosen(O.workers).filter(isReady);
     if (!agents.length) return { error: 'Escolha pelo menos 1 agente instalado para executar as subtarefas.' };
@@ -1344,7 +1346,16 @@ async function startRun() {
   starting = true;
   orch.go.disabled = true;
   try {
-    const run = await api('POST', 'api/runs', spec);
+    let run;
+    try {
+      run = await api('POST', 'api/runs', spec);
+    } catch (failure) {
+      // A frente de decisao (Jev) pede confirmacao: o servidor devolve um codigo que vale so para este pedido e para
+      // a decisao mostrada aqui.
+      const code = failure.status === 409 ? failure.data?.confirm : null;
+      if (!code || !window.confirm(`${failure.message}\n\nSeguir mesmo assim?`)) throw failure;
+      run = await api('POST', 'api/runs', { ...spec, confirmed: code });
+    }
     noteServerTime(run.serverTime);
     persistOrch();
     openRun(run.id, run);

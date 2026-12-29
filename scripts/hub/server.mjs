@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describeAgents, findExecutable } from './agents.mjs';
+import { describeGate, describeLateSecret, describeLateUnverified, gateTask, localSecrets, taskText } from './jev.mjs';
+import { loadModelPolicy } from './models.mjs';
 import { Orchestrator } from './orchestrator.mjs';
 import { SESSION_NAME, Sessions, readMemInfo } from './sessions.mjs';
 import { HubError, clampInt, resolveWithin } from './util.mjs';
@@ -17,6 +19,9 @@ const BODY_LIMIT = 64 * 1024;
 const DRAIN_LIMIT = 1024 * 1024;
 const HOST_PATTERN = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
 const WORKING_WINDOW_SEC = 4;
+// Confirmacoes pedidas pela frente de decisao: valem uma vez, por pouco tempo e so para o mesmo pedido.
+const CONFIRM_TTL_MS = 5 * 60 * 1000;
+const CONFIRM_LIMIT = 32;
 
 const digest = (value) => createHash('sha256').update(String(value)).digest();
 
@@ -93,6 +98,14 @@ function decorate(session, now) {
   return { ...session, idleSec, state };
 }
 
+// Um pedido que traz uma confirmacao que nao vale (vencida, ja usada, ou dada para outro pedido ou outra lista de
+// modelos) nunca inicia uma execucao: quem confirma acha que esta aceitando a decisao que viu, e o que rodaria ja e
+// outra coisa. Ele recebe a decisao nova para confirmar, quando ha uma, ou o pedido para enviar de novo.
+const STALE_CONFIRMATION =
+  'A confirmação não vale mais (venceu, já foi usada ou o pedido mudou, o que inclui a lista de modelos). Nada foi executado; envie o pedido de novo.';
+const STALE_JEV_OFF =
+  'A confirmação não vale mais (venceu, já foi usada ou o pedido mudou) e o Jev foi desligado nesse meio tempo. Nada foi executado; envie o pedido de novo.';
+
 export function createHub({
   token,
   root,
@@ -104,9 +117,35 @@ export function createHub({
   version = 'dev',
   now = () => Math.floor(Date.now() / 1000),
   memInfo = readMemInfo,
+  gate = async () => ({ status: 'disabled' }),
+  secretCheck = async () => ({ secrets: [], unverified: '', unverifiedId: '' }),
+  modelPolicy = async () => ({}),
 }) {
   if (!/^[0-9a-f]{32,128}$/.test(token ?? '')) throw new Error('Token invalido: use de 32 a 128 caracteres hexadecimais');
   const sockets = new Set();
+  const confirmations = new Map();
+
+  // Guarda a decisao que pede confirmacao e devolve o codigo que a interface reenvia depois do "seguir mesmo assim".
+  // "unverifiedId": a identidade do que a verificacao local dos nomes de arquivos deixou sem conferir, segundo o aviso
+  // mostrado (vazia se ela estava completa).
+  function issueConfirmation(requestKey, unverifiedId) {
+    const expires = Date.now() + CONFIRM_TTL_MS;
+    for (const [id, pending] of confirmations) {
+      if (pending.expires <= Date.now() || confirmations.size >= CONFIRM_LIMIT) confirmations.delete(id);
+    }
+    const id = randomBytes(16).toString('hex');
+    confirmations.set(id, { requestKey, expires, unverifiedId });
+    return id;
+  }
+
+  // O codigo so vale para o pedido que gerou a decisao mostrada, uma unica vez e dentro do prazo.
+  function redeemConfirmation(id, requestKey) {
+    if (typeof id !== 'string') return null;
+    const pending = confirmations.get(id);
+    if (!pending) return null;
+    confirmations.delete(id);
+    return pending.expires > Date.now() && pending.requestKey === requestKey ? pending : null;
+  }
 
   async function state() {
     let tmuxError = null;
@@ -243,7 +282,64 @@ export function createHub({
     if (rest === '/api/runs' && method === 'POST') {
       const body = await readJson(req);
       const dir = await resolveWithin(root, body.dir || root);
-      return sendJson(res, 202, { ...orchestrator.start({ ...body, dir }), serverTime: Date.now() });
+      // Frente de decisao (TypeSafe Jev): conferida aqui no servidor, nao so na interface.
+      const agents = describeAgents(sessions.searchPath)
+        .filter((agent) => agent.installed && agent.orchestrable)
+        .map((agent) => agent.id);
+      const { confirmed, models: _models, ...spec } = body;
+      // Modelos permitidos vem so da configuracao local, nunca do navegador. Lidos antes da consulta ao Jev e do uso
+      // do codigo de confirmacao: com a lista ilegivel a execucao para aqui, sem enviar a tarefa nem gastar o codigo.
+      const models = await modelPolicy();
+      // A frente de decisao avalia o que sera executado de fato. O pedido e validado antes (um pedido invalido para
+      // aqui, sem envio) e o texto vem do pedido normalizado: etapas que sobraram de outro modo nao rodam e por isso
+      // nao saem do aparelho.
+      const planned = orchestrator.plan({ ...spec, dir, models });
+      const task = taskText({ mode: planned.options.mode, prompt: planned.prompt, steps: planned.options.steps });
+      // A confirmacao fica presa ao pedido e a decisao que a pessoa viu: o Jev nao e consultado de novo (a segunda
+      // resposta poderia ser outra, nunca mostrada), e um pedido diferente exige nova decisao. Entra tambem a lista de
+      // modelos dos agentes que participam, ja normalizada: se ela mudar entre o aviso e a confirmacao, a tarefa iria
+      // para outro modelo (no OpenCode, para outro provedor) com uma confirmacao dada antes da mudanca.
+      const requestKey = digest(JSON.stringify([spec, dir, planned.options.models])).toString('hex');
+      // So o Jev desligado de proposito roda sem a verificacao local de segredo. Uma confirmacao so existe para uma
+      // decisao tomada com o Jev ativo: desliga-lo durante a espera nao dispensa a verificacao.
+      let jevActive = true;
+      const offered = confirmed != null && confirmed !== false;
+      const confirmation = redeemConfirmation(confirmed, requestKey);
+      if (!confirmation) {
+        const verdict = await gate({ task, dir, agents });
+        if (verdict.status === 'disabled') {
+          // O pedido trouxe uma confirmacao que nao vale (vencida, ja usada ou de outro pedido), entao houve um aviso
+          // de uma decisao tomada com o Jev ativo, e a pessoa acha que esta confirmando aquela decisao. Tratar isso
+          // como pedido novo com o Jev desligado iniciaria a execucao sem a verificacao local de segredos.
+          if (offered) return sendJson(res, 409, { error: STALE_JEV_OFF, jev: 'stale' });
+          jevActive = false;
+        } else {
+          const message = describeGate(verdict);
+          const blocked = verdict.status === 'secret' || (verdict.status === 'decided' && verdict.decision.verdict === 'block');
+          if (blocked) return sendJson(res, 403, { error: message, jev: 'blocked' });
+          const needsConfirmation = verdict.status === 'unavailable' || verdict.decision.verdict !== 'allow';
+          if (needsConfirmation) {
+            return sendJson(res, 409, { error: message, jev: 'confirm', confirm: issueConfirmation(requestKey, verdict.unverifiedId ?? '') });
+          }
+          // A decisao nova libera o pedido, mas ele chegou como confirmacao de um aviso que ja nao vale. Se a lista de
+          // modelos mudou depois do aviso, a tarefa iria para outro modelo (no OpenCode, outro provedor) sem que a
+          // pessoa visse: o pedido volta, e enviado de novo, sem confirmacao, segue pela decisao em vigor.
+          if (offered) return sendJson(res, 409, { error: STALE_CONFIRMATION, jev: 'stale' });
+        }
+      }
+      if (jevActive) {
+        // Segredo nao tem atalho: entre a verificacao feita antes da consulta e este ponto houve espera (a resposta do
+        // TypeSafe, ou a confirmacao da pessoa), e a pasta pode ter ganho um arquivo com segredo no nome. A verificacao
+        // local e repetida logo antes de iniciar, tanto na tarefa liberada quanto na confirmada, sem nova consulta ao Jev.
+        const late = await secretCheck({ task, dir });
+        if (late.secrets.length > 0) return sendJson(res, 403, { error: describeLateSecret(late.secrets), jev: 'blocked' });
+        // Incompleta sem que o aviso mostrado falasse disso, ou deixando sem conferir outras pastas: nada segue. Na
+        // proxima tentativa o aviso traz. Sem identidade do que ficou sem conferir nao ha como comparar: tambem para.
+        if (late.unverified && (!late.unverifiedId || late.unverifiedId !== confirmation?.unverifiedId)) {
+          return sendJson(res, 403, { error: describeLateUnverified(late.unverified), jev: 'blocked' });
+        }
+      }
+      return sendJson(res, 202, { ...orchestrator.start({ ...spec, dir, models }), serverTime: Date.now() });
     }
 
     const runRoute = /^\/api\/runs\/([^/]+)(?:\/(cancel|send))?$/.exec(rest);
@@ -378,6 +474,15 @@ export function createHub({
   };
 }
 
+/** As protecoes do painel que leem a configuracao local: frente de decisao, nova verificacao de segredos e lista de modelos. */
+export function localGuards({ state, env = process.env }) {
+  return {
+    gate: (request) => gateTask({ ...request, state, env }),
+    secretCheck: (request) => localSecrets(request),
+    modelPolicy: () => loadModelPolicy(state),
+  };
+}
+
 async function main() {
   const env = process.env;
   const state = env.TERMUX_AI_HUB_STATE || path.join(os.homedir(), '.local', 'share', 'termux-ai');
@@ -409,6 +514,7 @@ async function main() {
     ttydPort: clampInt(env.TERMUX_AI_HUB_TTYD_PORT, 1024, 65535, 7681),
     html: await readFile(path.join(HERE, 'index.html'), 'utf8'),
     version: env.TERMUX_AI_VERSION || 'dev',
+    ...localGuards({ state, env }),
   });
   await new Promise((resolve, reject) => {
     hub.server.once('error', reject);

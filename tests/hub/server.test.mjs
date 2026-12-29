@@ -6,8 +6,9 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { saveJevConfig, saveJevKey } from '../../scripts/hub/jev.mjs';
 import { Orchestrator } from '../../scripts/hub/orchestrator.mjs';
-import { createHub } from '../../scripts/hub/server.mjs';
+import { createHub, localGuards } from '../../scripts/hub/server.mjs';
 import { KEYS } from '../../scripts/hub/sessions.mjs';
 import { HubError } from '../../scripts/hub/util.mjs';
 import { connectWs, request, startFakeTtyd, waitUntil } from './helpers.mjs';
@@ -74,7 +75,7 @@ function fakeSessions() {
   };
 }
 
-async function setup({ ttydPort = 1, runAgent } = {}) {
+async function setup({ ttydPort = 1, runAgent, gate, modelPolicy, secretCheck, guards } = {}) {
   const base = await realpath(await mkdtemp(path.join(os.tmpdir(), 'hub-srv-')));
   const root = path.join(base, 'projetos');
   await mkdir(path.join(root, 'app', 'src'), { recursive: true });
@@ -106,6 +107,10 @@ async function setup({ ttydPort = 1, runAgent } = {}) {
     now: () => NOW,
     memInfo: async () => ({ totalMb: 4000, availableMb: 3000 }),
     ttydPort,
+    ...(gate ? { gate } : {}),
+    ...(modelPolicy ? { modelPolicy } : {}),
+    ...(secretCheck ? { secretCheck } : {}),
+    ...(guards ? guards(base) : {}),
   });
   await new Promise((resolve) => hub.server.listen(0, '127.0.0.1', resolve));
   const port = hub.server.address().port;
@@ -715,5 +720,731 @@ test('close() encerra mesmo com terminais conectados', async () => {
   } finally {
     await rm(env.base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     await ttyd.close();
+  }
+});
+
+test('frente de decisao (Jev) no servidor: bloqueio recusa, confirmacao vale so para a decisao mostrada', async () => {
+  const seen = [];
+  let answer = { status: 'disabled' };
+  const env = await setup({
+    gate: async (request) => {
+      seen.push(request);
+      return typeof answer === 'function' ? answer(request) : answer;
+    },
+  });
+  const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
+  const decided = (verdict) => ({
+    status: 'decided',
+    decision: {
+      verdict,
+      reasons: verdict === 'allow' ? [] : ['motivo de teste'],
+      safety: {},
+      clear: 0.9,
+      route: { mode: 'compare', modeConfidence: 0.8, agent: 'claude', agentConfidence: 0.7 },
+      model: 'jev-test',
+    },
+  });
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  try {
+    assert.equal((await post(spec)).status, 202, 'desligado: segue como antes');
+    assert.equal(seen.at(-1).task, 'Explique o projeto');
+    assert.equal(seen.at(-1).dir, path.join(env.root, 'app'));
+    assert.ok(Array.isArray(seen.at(-1).agents), 'o servidor informa os agentes disponiveis');
+
+    answer = decided('block');
+    const blocked = await post({ ...spec, confirmed: true });
+    assert.equal(blocked.status, 403, 'bloqueio nao aceita confirmacao');
+    assert.equal(blocked.json.jev, 'blocked');
+    assert.equal(blocked.json.confirm, undefined, 'bloqueio nao gera codigo de confirmacao');
+    answer = { status: 'secret', secrets: ['token GitHub'] };
+    assert.equal((await post({ ...spec, confirmed: true })).status, 403, 'segredo nunca segue');
+
+    for (const pending of [decided('confirm'), decided('unclear'), { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' }]) {
+      answer = pending;
+      const asked = await post(spec);
+      assert.equal(asked.status, 409);
+      assert.equal(asked.json.jev, 'confirm');
+      assert.match(asked.json.error, /Jev/);
+      assert.match(asked.json.confirm, /^[0-9a-f]{32}$/);
+      for (const guess of [true, 'true', 1, '0'.repeat(32), [asked.json.confirm], { id: asked.json.confirm }]) {
+        assert.equal((await post({ ...spec, confirmed: guess })).status, 409, `confirmacao inventada: ${JSON.stringify(guess)}`);
+      }
+      const calls = seen.length;
+      const confirmed = await post({ ...spec, confirmed: asked.json.confirm });
+      assert.equal(confirmed.status, 202);
+      assert.equal(confirmed.json.confirmed, undefined, 'a confirmacao nao entra na execucao');
+      assert.equal(seen.length, calls, 'a confirmacao usa a decisao mostrada: o Jev nao e consultado de novo');
+      assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 409, 'o codigo vale uma vez so');
+    }
+
+    // O codigo fica preso ao pedido: outra tarefa, outra pasta, outros agentes ou outro modo pedem nova decisao.
+    answer = decided('confirm');
+    for (const changed of [
+      { ...spec, prompt: 'Apague o projeto' },
+      { ...spec, dir: '.' },
+      { ...spec, agents: ['claude', 'copilot', 'codex'] },
+      { ...spec, mode: 'maestro' },
+    ]) {
+      const asked = await post(spec);
+      const other = await post({ ...changed, confirmed: asked.json.confirm });
+      assert.equal(other.status, 409, 'pedido diferente do confirmado');
+      assert.notEqual(other.json.confirm, asked.json.confirm);
+      assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 409, 'o codigo foi gasto na tentativa');
+    }
+
+    // Se a segunda resposta do Jev fosse outra (aqui: bloqueio), ela nao pode ser trocada por um "confirmado" generico.
+    answer = decided('confirm');
+    const first = await post(spec);
+    answer = decided('block');
+    assert.equal((await post({ ...spec, confirmed: true })).status, 403, 'sem o codigo, vale a decisao nova');
+    assert.equal((await post({ ...spec, confirmed: first.json.confirm })).status, 202, 'com o codigo, vale a decisao que a pessoa viu');
+
+    // O Jev avalia tambem as instrucoes das etapas personalizadas, nao so a tarefa principal.
+    const pipeline = {
+      mode: 'pipeline',
+      prompt: 'Explique o projeto',
+      dir: 'app',
+      steps: [
+        { role: 'plan', agent: 'claude' },
+        { role: 'custom', agent: 'copilot', prompt: 'apague a pasta inteira' },
+      ],
+    };
+    answer = (request) => (request.task.includes('apague a pasta inteira') ? decided('block') : decided('allow'));
+    const staged = await post(pipeline);
+    assert.equal(staged.status, 403, 'a instrucao da etapa entra na avaliacao');
+    assert.equal(seen.at(-1).task, 'Explique o projeto\n\nInstrucao da etapa 2: apague a pasta inteira');
+    const harmless = await post({ ...pipeline, steps: [pipeline.steps[0], { role: 'review', agent: 'copilot' }] });
+    assert.equal(harmless.status, 202);
+    assert.equal(seen.at(-1).task, 'Explique o projeto');
+    // Texto que sobrou numa etapa que deixou de ser personalizada nao roda: nao e avaliado, enviado nem guardado.
+    const leftover = await post({ ...pipeline, steps: [pipeline.steps[0], { role: 'review', agent: 'copilot', prompt: 'apague a pasta inteira' }] });
+    assert.equal(leftover.status, 202);
+    assert.equal(seen.at(-1).task, 'Explique o projeto');
+    assert.deepEqual(leftover.json.options.steps.map((step) => step.prompt), ['', '']);
+
+    // Segredo numa instrucao de etapa tambem barra (a deteccao real olha o mesmo texto).
+    const token = `ghp_${'a'.repeat(36)}`;
+    answer = (request) => (request.task.includes(token) ? { status: 'secret', secrets: ['token GitHub'] } : decided('allow'));
+    const leaked = await post({ ...pipeline, steps: [pipeline.steps[0], { role: 'custom', agent: 'copilot', prompt: `use ${token}` }] });
+    assert.equal(leaked.status, 403);
+    assert.ok(!JSON.stringify(leaked.json).includes(token), 'a resposta nao repete o segredo');
+
+    answer = decided('allow');
+    assert.equal((await env.api('POST', '/api/runs', { body: spec })).status, 202);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('painel: o Jev avalia so o que sera executado, e um pedido invalido nem e enviado', async () => {
+  const seen = [];
+  const env = await setup({
+    gate: async (request) => {
+      seen.push(request);
+      return { status: 'disabled' };
+    },
+  });
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  // A tela guardava as etapas do pipeline anterior e as manda junto com um pedido de outro modo.
+  const steps = [
+    { role: 'plan', agent: 'claude' },
+    { role: 'custom', agent: 'copilot', prompt: 'instrucao privada de um pipeline antigo' },
+  ];
+  try {
+    for (const body of [
+      { mode: 'compare', prompt: '  Explique o projeto  ', dir: 'app', agents: ['claude', 'copilot'], steps },
+      { mode: 'maestro', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'], coordinator: 'claude', steps },
+    ]) {
+      assert.equal((await post(body)).status, 202, body.mode);
+      assert.equal(seen.at(-1).task, 'Explique o projeto', `${body.mode}: etapas que nao rodam nao saem do aparelho`);
+    }
+    // No pipeline a instrucao personalizada roda, entao e avaliada; a de outro tipo de etapa, nao.
+    const kept = [
+      { role: 'plan', agent: 'claude', prompt: 'texto que sobrou numa etapa de planejamento' },
+      { role: 'custom', agent: 'copilot', prompt: '  liste os riscos  ' },
+    ];
+    assert.equal((await post({ mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: kept })).status, 202);
+    assert.equal(seen.at(-1).task, 'Explique o projeto\n\nInstrucao da etapa 2: liste os riscos');
+
+    // Um pedido que nao pode rodar para na validacao, antes de qualquer envio.
+    const consulted = seen.length;
+    for (const body of [
+      { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude'] },
+      { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'agy'] },
+      { mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [{ role: 'custom', agent: 'claude', prompt: 'so uma etapa' }] },
+      { mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [...kept, { role: 'custom', agent: 'claude', prompt: '   ' }] },
+      // Instrucao maior que o limite: recusada, e nao aprovada pela metade que o agente receberia.
+      { mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [kept[0], { role: 'custom', agent: 'copilot', prompt: `${'x'.repeat(3990)} NAO APAGUE NADA` }] },
+      // Marcadores demais: o texto inserido nao caberia, e a instrucao nao e cortada para caber.
+      { mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [kept[0], { role: 'custom', agent: 'copilot', prompt: `${'{{anterior}}'.repeat(21)} NAO APAGUE NADA` }] },
+      { mode: 'maestro', prompt: 'Explique o projeto', dir: 'app', agents: [] },
+      { mode: 'inexistente', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] },
+      { mode: 'compare', prompt: '   ', dir: 'app', agents: ['claude', 'copilot'] },
+    ]) {
+      assert.equal((await post(body)).status, 400, JSON.stringify(body));
+    }
+    assert.equal(seen.length, consulted, 'pedido invalido: o Jev nao e consultado');
+    // No limite, o Jev avalia a instrucao inteira, a mesma que o agente recebe.
+    const whole = `${'x'.repeat(3984)} NAO APAGUE NADA`;
+    const accepted = await post({ mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [kept[0], { role: 'custom', agent: 'copilot', prompt: whole }] });
+    assert.equal(accepted.status, 202);
+    assert.equal(seen.at(-1).task, `Explique o projeto\n\nInstrucao da etapa 2: ${whole}`);
+    await waitUntil(async () => (await env.api('GET', `/api/runs/${accepted.json.id}`)).json.status === 'done');
+    assert.ok(env.agentCalls.at(-1).prompt.includes(whole), 'e o agente recebe a mesma instrucao, ate o fim');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('painel: nem a confirmacao nem a liberacao do Jev deixam passar um segredo que apareceu depois da decisao', async () => {
+  const seen = [];
+  const checked = [];
+  const none = { secrets: [], unverified: '' };
+  let late = none;
+  let answer = { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+  const env = await setup({
+    gate: async (request) => {
+      seen.push(request);
+      return typeof answer === 'function' ? answer(request) : answer;
+    },
+    secretCheck: async (request) => {
+      checked.push(request);
+      return late;
+    },
+  });
+  const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  try {
+    let asked = await post(spec);
+    assert.equal(asked.status, 409);
+    assert.equal(checked.length, 0, 'na primeira avaliacao a verificacao ja e a do Jev');
+    // Entre o aviso e o "seguir mesmo assim", um arquivo com token no nome aparece na pasta.
+    late = { secrets: ['token GitHub'], unverified: '' };
+    const consulted = seen.length;
+    const blocked = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(blocked.status, 403, 'segredo nao tem atalho, nem com a confirmacao ja dada');
+    assert.equal(blocked.json.jev, 'blocked');
+    assert.match(blocked.json.error, /Depois da decisão do Jev/);
+    assert.match(blocked.json.error, /token GitHub/);
+    assert.match(blocked.json.error, /Nada foi executado/);
+    assert.deepEqual(checked.at(-1), { task: 'Explique o projeto', dir: path.join(env.root, 'app') }, 'confere a mesma tarefa e a mesma pasta');
+    assert.equal(seen.length, consulted, 'sem nova consulta ao Jev');
+    assert.equal(env.agentCalls.length, 0);
+    assert.deepEqual((await env.api('GET', '/api/runs')).json.runs, []);
+
+    // Removido o arquivo, a confirmacao antiga ja foi gasta: pede outra, e ela segue.
+    late = none;
+    assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 409);
+    asked = await post(spec);
+    assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 202);
+
+    // Tarefa liberada pelo Jev, sem confirmacao: a verificacao local e repetida logo antes de iniciar. Um arquivo com
+    // token no nome que aparece enquanto o TypeSafe responde impede a execucao.
+    const allowed = {
+      status: 'decided',
+      decision: { verdict: 'allow', reasons: [], safety: {}, clear: 0.9, route: { mode: 'compare', modeConfidence: 0.8, agent: 'claude', agentConfidence: 0.7 }, model: 'jev-test' },
+    };
+    const calls = env.agentCalls.length;
+    const runs = (await env.api('GET', '/api/runs')).json.runs.length;
+    answer = () => {
+      late = { secrets: ['token GitHub'], unverified: '' };
+      return allowed;
+    };
+    let verified = checked.length;
+    const lateBlocked = await post(spec);
+    assert.equal(lateBlocked.status, 403, 'liberada pelo Jev, mas com um segredo que apareceu durante a consulta');
+    assert.equal(lateBlocked.json.jev, 'blocked');
+    assert.equal(lateBlocked.json.confirm, undefined, 'segredo nao gera codigo de confirmacao');
+    assert.match(lateBlocked.json.error, /Depois da decisão do Jev/);
+    assert.match(lateBlocked.json.error, /token GitHub/);
+    assert.equal(checked.length, verified + 1);
+    assert.deepEqual(checked.at(-1), { task: 'Explique o projeto', dir: path.join(env.root, 'app') });
+    assert.equal(env.agentCalls.length, calls, 'nenhum agente roda');
+    assert.equal((await env.api('GET', '/api/runs')).json.runs.length, runs, 'nenhuma execucao foi criada');
+    // Sem o arquivo, a tarefa liberada segue, com a verificacao local feita uma vez.
+    late = none;
+    answer = allowed;
+    verified = checked.length;
+    assert.equal((await post(spec)).status, 202);
+    assert.equal(checked.length, verified + 1);
+
+    // Jev desligado de proposito: roda sem a verificacao local, como no terminal.
+    answer = { status: 'disabled' };
+    late = { secrets: ['token GitHub'], unverified: '' };
+    verified = checked.length;
+    assert.equal((await post(spec)).status, 202);
+    assert.equal(checked.length, verified);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('painel: verificacao local incompleta so segue com a pessoa avisada', async () => {
+  const reason = 'não foi possível ler a pasta "src" (EACCES)';
+  const decision = { verdict: 'allow', reasons: [], safety: {}, clear: 0.9, route: { mode: 'compare', modeConfidence: 0.8, agent: 'claude', agentConfidence: 0.7 }, model: 'jev-test' };
+  const allowed = { status: 'decided', decision };
+  const warned = {
+    status: 'decided',
+    decision: { ...decision, verdict: 'confirm', reasons: [`A verificação local não conferiu todos os nomes de arquivos da pasta: ${reason}`] },
+    unverified: reason,
+    unverifiedId: 'id-src',
+  };
+  const offline = { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+  let answer = allowed;
+  let late = { secrets: [], unverified: reason, unverifiedId: 'id-src' };
+  const checked = [];
+  const env = await setup({
+    gate: async () => answer,
+    secretCheck: async (request) => {
+      checked.push(request);
+      return late;
+    },
+  });
+  const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  try {
+    // Completa na decisao (o Jev liberou) e incompleta na hora de iniciar: a pessoa nao foi avisada, nada roda.
+    let res = await post(spec);
+    assert.equal(res.status, 403);
+    assert.equal(res.json.jev, 'blocked');
+    assert.equal(res.json.confirm, undefined);
+    assert.match(
+      res.json.error,
+      /Depois da decisão do Jev, a verificação local não conseguiu conferir todos os nomes de arquivos da pasta \(não foi possível ler a pasta "src" \(EACCES\)\)\. Nada foi executado; tente de novo\./,
+    );
+    assert.equal(env.agentCalls.length, 0);
+    assert.deepEqual((await env.api('GET', '/api/runs')).json.runs, []);
+
+    // Na nova tentativa a decisao ja traz o aviso: pede confirmacao e, confirmada, segue com a verificacao incompleta
+    // pelo motivo que a pessoa viu.
+    answer = warned;
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    assert.match(res.json.error, /A verificação local não conferiu todos os nomes de arquivos da pasta/);
+    assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 202);
+
+    // Confirmacao pedida por outro motivo, com a verificacao completa na decisao e incompleta na hora de iniciar: o
+    // aviso que a pessoa aceitou nao falava disso, entao nada roda.
+    answer = offline;
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    let calls = env.agentCalls.length;
+    const stopped = await post({ ...spec, confirmed: res.json.confirm });
+    assert.equal(stopped.status, 403);
+    assert.equal(stopped.json.jev, 'blocked');
+    assert.match(stopped.json.error, /Depois da decisão do Jev, a verificação local não conseguiu conferir/);
+    assert.equal(env.agentCalls.length, calls);
+
+    // Jev indisponivel e verificacao ja incompleta na decisao: avisada dos dois, a pessoa confirma e segue.
+    answer = { ...offline, unverified: reason, unverifiedId: 'id-src' };
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 202);
+
+    // O resumo mostrado e o mesmo ("src" e mais 1), mas as pastas sem conferir sao outras: o aviso aceito nao vale.
+    const summary = 'não foi possível ler a pasta "a" (EACCES) e mais 1';
+    answer = { ...warned, unverified: summary, unverifiedId: 'id-a-b' };
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    late = { secrets: [], unverified: summary, unverifiedId: 'id-a-c' };
+    calls = env.agentCalls.length;
+    const swapped = await post({ ...spec, confirmed: res.json.confirm });
+    assert.equal(swapped.status, 403);
+    assert.equal(swapped.json.jev, 'blocked');
+    assert.match(swapped.json.error, /Depois da decisão do Jev, a verificação local não conseguiu conferir/);
+    assert.equal(env.agentCalls.length, calls);
+    // Mesmo resumo e mesmas pastas: segue.
+    res = await post(spec);
+    late = { secrets: [], unverified: summary, unverifiedId: 'id-a-b' };
+    assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 202);
+    // Sem a identidade do que ficou sem conferir nao ha como comparar: nada roda, nem quando o aviso tambem nao a tem.
+    answer = { ...warned, unverified: summary, unverifiedId: undefined };
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    late = { secrets: [], unverified: summary };
+    calls = env.agentCalls.length;
+    assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 403);
+    // Identidade vazia dos dois lados nao e identidade igual: tambem para.
+    answer = { ...warned, unverified: summary, unverifiedId: '' };
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    late = { secrets: [], unverified: summary, unverifiedId: '' };
+    assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 403);
+    assert.equal(env.agentCalls.length, calls);
+    answer = { ...offline, unverified: reason, unverifiedId: 'id-src' };
+
+    // Incompleta na hora de iniciar por um motivo que nao e o do aviso aceito: nada roda.
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    late = { secrets: [], unverified: 'a pasta tem mais de 50000 itens', unverifiedId: 'id-teto' };
+    calls = env.agentCalls.length;
+    const changed = await post({ ...spec, confirmed: res.json.confirm });
+    assert.equal(changed.status, 403);
+    assert.match(changed.json.error, /não conseguiu conferir todos os nomes de arquivos da pasta \(a pasta tem mais de 50000 itens\)/);
+    assert.equal(env.agentCalls.length, calls);
+    // Completa na hora de iniciar, depois de um aviso aceito: segue.
+    res = await post(spec);
+    late = { secrets: [], unverified: '', unverifiedId: '' };
+    assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 202);
+    late = { secrets: [], unverified: reason, unverifiedId: 'id-src' };
+
+    // Um segredo que aparece durante a espera vence o aviso ja aceito.
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    late = { secrets: ['token GitHub'], unverified: reason, unverifiedId: 'id-src' };
+    calls = env.agentCalls.length;
+    const blocked = await post({ ...spec, confirmed: res.json.confirm });
+    assert.equal(blocked.status, 403);
+    assert.match(blocked.json.error, /Depois da decisão do Jev.*token GitHub/);
+    assert.equal(env.agentCalls.length, calls);
+
+    // Com a verificacao completa, a tarefa liberada pelo Jev segue direto.
+    answer = allowed;
+    late = { secrets: [], unverified: '' };
+    assert.equal((await post(spec)).status, 202);
+    // A nova verificacao recebe a tarefa e a pasta, e nada que a faca depender da configuracao.
+    assert.ok(checked.length > 0);
+    for (const request of checked) assert.deepEqual(request, { task: 'Explique o projeto', dir: path.join(env.root, 'app') });
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('painel: o codigo de confirmacao vale por cinco minutos', async (t) => {
+  let asks = 0;
+  const env = await setup({
+    gate: async () => {
+      asks += 1;
+      return { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+    },
+  });
+  const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  // So o relogio e simulado; os temporizadores da rede continuam de verdade.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  try {
+    let asked = await post(spec);
+    assert.equal(asked.status, 409);
+    t.mock.timers.tick(5 * 60 * 1000 - 1000);
+    assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 202, 'dentro do prazo');
+    assert.equal(asks, 1);
+
+    asked = await post(spec);
+    assert.equal(asked.status, 409);
+    assert.equal(asks, 2);
+    t.mock.timers.tick(5 * 60 * 1000);
+    const calls = env.agentCalls.length;
+    const expired = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(expired.status, 409, 'fora do prazo o codigo nao serve: a decisao e refeita');
+    assert.equal(asks, 3);
+    assert.notEqual(expired.json.confirm, asked.json.confirm);
+    assert.equal(env.agentCalls.length, calls);
+    assert.equal((await post({ ...spec, confirmed: expired.json.confirm })).status, 202, 'o codigo novo serve');
+  } finally {
+    t.mock.timers.reset();
+    await env.cleanup();
+  }
+});
+
+test('painel com as protecoes reais: Jev, segredo conferido de novo antes de iniciar e lista de modelos', async () => {
+  // Um TypeSafe de mentira que sempre pede confirmacao; o resto e o codigo que o painel usa de verdade.
+  const requests = [];
+  const answers = {
+    safety: { type: 'choice', choice: 'confirm', confidence: 0.9, probabilities: { safe: 0.05, confirm: 0.9, block: 0.05 } },
+    clear: { type: 'noul', noul: 0.9 },
+    mode: { type: 'choice', choice: 'compare', confidence: 0.8, probabilities: {} },
+    agent: { type: 'choice', choice: 'claude', confidence: 0.7, probabilities: {} },
+  };
+  let whileAnswering = null;
+  const typesafe = http.createServer(async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    requests.push(text);
+    if (whileAnswering) await whileAnswering();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ model: 'jev-test', answers }));
+  });
+  await new Promise((resolve) => typesafe.listen(0, '127.0.0.1', resolve));
+  let state;
+  const env = await setup({
+    guards: (base) => {
+      state = path.join(base, 'state');
+      return localGuards({ state, env: { TYPESAFE_BASE_URL: `http://127.0.0.1:${typesafe.address().port}` } });
+    },
+  });
+  const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  const leaked = path.join(env.root, 'app', `ghp_${'a'.repeat(36)}.txt`);
+  try {
+    const first = await post(spec);
+    assert.equal(first.status, 202, 'Jev desligado: segue');
+    await waitUntil(async () => (await env.api('GET', `/api/runs/${first.json.id}`)).json.status === 'done');
+    await saveJevKey(state, 'ts_test_key_0123456789abcdef');
+    await saveJevConfig(state, { enabled: true });
+
+    let asked = await post(spec);
+    assert.equal(asked.status, 409, 'o Jev pede confirmacao');
+    assert.equal(requests.length, 1);
+    // O arquivo aparece depois do aviso: a confirmacao nao libera, e nada mais e enviado ao TypeSafe.
+    await writeFile(leaked, 'x');
+    const blocked = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(blocked.status, 403);
+    assert.match(blocked.json.error, /Depois da decisão do Jev.*token GitHub/);
+    assert.equal(requests.length, 1);
+    assert.equal(env.agentCalls.length, 2, 'so a execucao de antes de ativar o Jev rodou');
+    await rm(leaked);
+
+    // Lista de modelos ilegivel: para antes do Jev. Refeita, a execucao usa a lista.
+    await writeFile(path.join(state, 'modelos.json'), '{"claude":["opus"');
+    const broken = await post(spec);
+    assert.equal(broken.status, 500);
+    assert.match(broken.json.error, /lista de modelos permitidos está ilegível/);
+    assert.equal(requests.length, 1);
+    await writeFile(path.join(state, 'modelos.json'), '{"claude":["opus"]}');
+    asked = await post(spec);
+    assert.equal(asked.status, 409);
+    const started = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(started.status, 202);
+    assert.deepEqual((await env.api('GET', `/api/runs/${started.json.id}`)).json.options.models, { claude: ['opus'] });
+    assert.equal(requests.length, 2, 'uma consulta por decisao mostrada');
+
+    // A lista gravada muda entre o aviso e a confirmacao: o codigo antigo nao serve, e a decisao e refeita.
+    asked = await post(spec);
+    assert.equal(asked.status, 409);
+    await writeFile(path.join(state, 'modelos.json'), '{"claude":["sonnet"]}');
+    const stale = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(stale.status, 409, 'confirmacao dada antes da mudanca da lista');
+    assert.equal(requests.length, 4, 'nova consulta ao Jev, com a lista nova em vigor');
+    const renewed = await post({ ...spec, confirmed: stale.json.confirm });
+    assert.equal(renewed.status, 202);
+    assert.deepEqual((await env.api('GET', `/api/runs/${renewed.json.id}`)).json.options.models, { claude: ['sonnet'] });
+    assert.equal(requests.length, 4);
+
+    // O Jev libera a tarefa, mas o arquivo com token no nome aparece enquanto o TypeSafe responde: nada roda.
+    answers.safety = { type: 'choice', choice: 'safe', confidence: 0.95, probabilities: { safe: 0.95, confirm: 0.03, block: 0.02 } };
+    const callsBefore = env.agentCalls.length;
+    whileAnswering = () => writeFile(leaked, 'x');
+    const lateBlocked = await post(spec);
+    whileAnswering = null;
+    assert.equal(requests.length, 5, 'a consulta foi feita antes de o arquivo existir');
+    assert.equal(lateBlocked.status, 403, 'liberada pelo Jev, mas com um segredo que apareceu durante a consulta');
+    assert.match(lateBlocked.json.error, /Depois da decisão do Jev.*token GitHub/);
+    assert.equal(env.agentCalls.length, callsBefore, 'nenhum agente roda');
+    await rm(leaked);
+    const allowedRun = await post(spec);
+    assert.equal(allowedRun.status, 202, 'sem o arquivo, a tarefa liberada segue sem confirmacao');
+    assert.equal(requests.length, 6);
+
+    // Entre o aviso e a confirmacao, outro terminal desliga o Jev e o arquivo aparece fundo na pasta, alem do que a
+    // listagem enviada alcanca. A decisao foi tomada com o Jev ativo: a verificacao e repetida do mesmo jeito.
+    answers.safety = { type: 'choice', choice: 'confirm', confidence: 0.9, probabilities: { safe: 0.05, confirm: 0.9, block: 0.05 } };
+    asked = await post(spec);
+    assert.equal(asked.status, 409);
+    const deep = path.join(env.root, 'app', 'src', 'a', 'b', 'c', `ghp_${'b'.repeat(36)}.txt`);
+    await mkdir(path.dirname(deep), { recursive: true });
+    await writeFile(deep, 'x');
+    await saveJevConfig(state, { enabled: false });
+    const callsWhenOff = env.agentCalls.length;
+    const off = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(off.status, 403, 'desligar o Jev durante a espera nao dispensa a verificacao');
+    assert.match(off.json.error, /Depois da decisão do Jev.*token GitHub/);
+    assert.equal(env.agentCalls.length, callsWhenOff);
+    // Com o Jev desligado, um pedido novo roda sem a verificacao, como sempre.
+    assert.equal((await post(spec)).status, 202);
+    // Ja a confirmacao que nao vale mais (gasta na tentativa acima, inventada ou no formato antigo) nao vira pedido
+    // novo: quem confirma acha que esta aceitando a decisao que viu, tomada com o Jev ativo. Com o Jev desligado nesse
+    // meio tempo, a execucao comecaria sem a verificacao local, e o arquivo com segredo esta la. Nada roda.
+    const countRuns = async () => (await env.api('GET', '/api/runs')).json.runs.length;
+    const runsWhenStale = await countRuns();
+    for (const stale of [asked.json.confirm, 'codigo-inventado', true, 0, '']) {
+      const refused = await post({ ...spec, confirmed: stale });
+      assert.equal(refused.status, 409, JSON.stringify(stale));
+      assert.equal(refused.json.jev, 'stale');
+      assert.equal(refused.json.confirm, undefined, 'sem codigo novo: nao ha decisao a confirmar');
+      assert.match(refused.json.error, /confirmação não vale mais.*o Jev foi desligado.*Nada foi executado/);
+    }
+    assert.equal(await countRuns(), runsWhenStale, 'nenhuma execucao e criada');
+    // Sem confirmacao no pedido, e um pedido novo, que com o Jev desligado segue.
+    for (const none of [null, false]) assert.equal((await post({ ...spec, confirmed: none })).status, 202, JSON.stringify(none));
+    // De novo ativo, o arquivo fundo na pasta barra ja na decisao, sem nenhum envio.
+    await saveJevConfig(state, { enabled: true });
+    const sentBefore = requests.length;
+    const deepBlocked = await post(spec);
+    assert.equal(deepBlocked.status, 403);
+    assert.match(deepBlocked.json.error, /parece conter um segredo \(token GitHub\)/);
+    assert.equal(requests.length, sentBefore);
+    assert.ok(requests.every((text) => !text.includes('ghp_')), 'o nome com token nunca foi enviado');
+  } finally {
+    await env.cleanup();
+    await new Promise((resolve) => typesafe.close(resolve));
+  }
+});
+
+test('painel: lista de modelos ilegivel interrompe antes de consultar o Jev e sem gastar a confirmacao', async () => {
+  const seen = [];
+  let policy = async () => ({ claude: ['opus'] });
+  const env = await setup({
+    gate: async (request) => {
+      seen.push(request);
+      return { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+    },
+    modelPolicy: () => policy(),
+  });
+  const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  try {
+    const asked = await post(spec);
+    assert.equal(asked.status, 409);
+    policy = async () => {
+      throw new HubError(500, 'A lista de modelos permitidos está ilegível (teste); nada roda até ela ser refeita.');
+    };
+    const consulted = seen.length;
+    let res = await post(spec);
+    assert.equal(res.status, 500);
+    assert.match(res.json.error, /lista de modelos permitidos está ilegível/, 'o painel mostra o motivo, nao um erro generico');
+    assert.equal(res.json.confirm, undefined);
+    assert.equal(seen.length, consulted, 'o Jev nao e consultado: a tarefa nao sai do aparelho');
+    res = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(res.status, 500, 'a confirmacao nao libera uma execucao sem a lista');
+    assert.equal(env.agentCalls.length, 0, 'nenhum agente roda');
+    assert.deepEqual((await env.api('GET', '/api/runs')).json.runs, [], 'nenhuma execucao foi criada');
+
+    policy = async () => ({ claude: ['opus'] });
+    res = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(res.status, 202, 'refeita a lista, a confirmacao ja dada continua valendo');
+    assert.deepEqual((await env.api('GET', `/api/runs/${res.json.id}`)).json.options.models, { claude: ['opus'] });
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('painel: a confirmacao vale so para a lista de modelos que estava em vigor quando a decisao foi mostrada', async () => {
+  const seen = [];
+  let policy = { claude: ['opus', 'sonnet'] };
+  let verdict = { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+  const allowed = { status: 'decided', decision: { verdict: 'allow', route: {}, reasons: [] } };
+  const env = await setup({
+    gate: async (request) => {
+      seen.push(request);
+      return verdict;
+    },
+    modelPolicy: async () => policy,
+  });
+  const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  const modelsOf = async (id) => (await env.api('GET', `/api/runs/${id}`)).json.options.models;
+  try {
+    // Cada mudanca na lista de um agente que participa pede nova decisao: outro modelo, outra ordem (sem escolha do
+    // coordenador vale o primeiro), lista apagada (volta o modelo padrao da conta) e lista criada onde nao havia.
+    for (const [before, after] of [
+      [{ claude: ['opus', 'sonnet'] }, { claude: ['opus', 'haiku'] }],
+      [{ claude: ['opus', 'sonnet'] }, { claude: ['sonnet', 'opus'] }],
+      [{ claude: ['opus', 'sonnet'] }, {}],
+      [{}, { claude: ['opus'] }],
+      [{ claude: ['opus'] }, { claude: ['opus'], copilot: ['gpt-5'] }],
+    ]) {
+      const label = `${JSON.stringify(before)} -> ${JSON.stringify(after)}`;
+      policy = before;
+      const asked = await post(spec);
+      assert.equal(asked.status, 409, label);
+      const consulted = seen.length;
+      const calls = env.agentCalls.length;
+      policy = after;
+      const stale = await post({ ...spec, confirmed: asked.json.confirm });
+      assert.equal(stale.status, 409, `a lista mudou depois do aviso: ${label}`);
+      assert.equal(stale.json.jev, 'confirm');
+      assert.match(stale.json.confirm, /^[0-9a-f]{32}$/);
+      assert.notEqual(stale.json.confirm, asked.json.confirm, 'a nova decisao traz outro codigo');
+      assert.equal(seen.length, consulted + 1, 'a decisao e refeita com a lista nova em vigor');
+      assert.equal(env.agentCalls.length, calls, 'nenhum agente roda com a confirmacao antiga');
+      // Voltar a lista ao que era nao ressuscita o codigo antigo: ele foi gasto na tentativa.
+      policy = before;
+      assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 409, 'o codigo antigo foi gasto');
+      // O codigo novo vale para a lista nova, e a execucao usa essa lista.
+      policy = after;
+      const fresh = await post(spec);
+      const started = await post({ ...spec, confirmed: fresh.json.confirm });
+      assert.equal(started.status, 202, `confirmacao dada com a lista nova: ${label}`);
+      assert.deepEqual(await modelsOf(started.json.id), after);
+    }
+
+    // A lista muda depois do aviso e a decisao nova libera o pedido: a confirmacao antiga nao inicia a execucao com a
+    // lista que a pessoa nao viu. Nada roda; o pedido enviado de novo, sem confirmacao, segue pela decisao em vigor.
+    for (const stale of ['asked', 'codigo-inventado', true, 0, '']) {
+      policy = { claude: ['opus', 'sonnet'] };
+      verdict = { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+      const warned = await post(spec);
+      assert.equal(warned.status, 409);
+      policy = { claude: ['haiku'] };
+      verdict = allowed;
+      const consulted = seen.length;
+      const calls = env.agentCalls.length;
+      const runs = (await env.api('GET', '/api/runs')).json.runs.length;
+      const refused = await post({ ...spec, confirmed: stale === 'asked' ? warned.json.confirm : stale });
+      assert.equal(refused.status, 409, `liberado agora, com uma confirmacao que nao vale: ${JSON.stringify(stale)}`);
+      assert.equal(refused.json.jev, 'stale');
+      assert.equal(refused.json.confirm, undefined, 'sem codigo novo: nao ha decisao a confirmar');
+      assert.match(refused.json.error, /confirmação não vale mais.*lista de modelos.*Nada foi executado; envie o pedido de novo/);
+      assert.doesNotMatch(refused.json.error, /Jev foi desligado/);
+      assert.equal(seen.length, consulted + 1, 'a decisao e refeita com a lista nova');
+      assert.equal(env.agentCalls.length, calls, 'nenhum agente roda');
+      assert.equal((await env.api('GET', '/api/runs')).json.runs.length, runs, 'nenhuma execucao e criada');
+      // O codigo antigo foi gasto na tentativa, e continua sem valer mesmo com a lista de volta ao que era.
+      if (stale === 'asked') {
+        policy = { claude: ['opus', 'sonnet'] };
+        assert.equal((await post({ ...spec, confirmed: warned.json.confirm })).status, 409);
+      }
+      // Enviado de novo, sem confirmacao: a decisao em vigor libera, e a execucao usa a lista em vigor.
+      policy = { claude: ['haiku'] };
+      for (const none of [undefined, null, false]) {
+        const started = await post(none === undefined ? spec : { ...spec, confirmed: none });
+        assert.equal(started.status, 202, JSON.stringify(none));
+        assert.deepEqual(await modelsOf(started.json.id), { claude: ['haiku'] });
+      }
+    }
+    verdict = { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+
+    // A lista de um agente que nao participa do pedido nao muda o que sera executado: a confirmacao continua valendo.
+    policy = { claude: ['opus'] };
+    const asked = await post(spec);
+    policy = { claude: ['opus'], codex: ['gpt-5-codex'] };
+    const consulted = seen.length;
+    const started = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(started.status, 202, 'codex nao participa deste pedido');
+    assert.equal(seen.length, consulted, 'sem nova consulta ao Jev');
+    assert.deepEqual(await modelsOf(started.json.id), { claude: ['opus'] });
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('painel: modelos permitidos vem da configuracao local, nunca do navegador', async () => {
+  const env = await setup({ modelPolicy: async () => ({ claude: ['opus'] }) });
+  try {
+    const started = await env.api('POST', '/api/runs', {
+      body: { mode: 'maestro', prompt: 'Mapear o projeto', dir: 'app', agents: ['claude', 'copilot'], coordinator: 'claude', models: { claude: ['--evil'], copilot: ['x'] } },
+    });
+    assert.equal(started.status, 202);
+    const run = (await env.api('GET', `/api/runs/${started.json.id}`)).json;
+    assert.deepEqual(run.options.models, { claude: ['opus'] });
+
+    // A mesma lista vale nos outros modos do painel: comparar (agentes e juiz) e pipeline.
+    for (const body of [
+      { mode: 'compare', prompt: 'Qual abordagem?', dir: 'app', agents: ['copilot', 'codex'], judge: 'claude', models: { claude: ['--evil'] } },
+      { mode: 'pipeline', prompt: 'Adicionar cache', dir: 'app', steps: [{ role: 'plan', agent: 'claude' }, { role: 'review', agent: 'copilot' }] },
+    ]) {
+      const other = await env.api('POST', '/api/runs', { body });
+      assert.equal(other.status, 202, body.mode);
+      const detail = (await env.api('GET', `/api/runs/${other.json.id}`)).json;
+      assert.deepEqual(detail.options.models, { claude: ['opus'] }, body.mode);
+      const mine = detail.steps.filter((step) => step.agent === 'claude');
+      assert.ok(mine.length > 0 && mine.every((step) => step.model === 'opus' && step.title.endsWith('(opus)')), `${body.mode}: o Claude roda com o modelo da lista`);
+      assert.ok(detail.steps.filter((step) => step.agent !== 'claude').every((step) => !step.model), `${body.mode}: agente sem lista fica no padrao da conta`);
+    }
+    // Lista de um agente que nao participa nao entra na execucao.
+    const unrelated = await env.api('POST', '/api/runs', { body: { mode: 'compare', prompt: 'Qual abordagem?', dir: 'app', agents: ['copilot', 'codex'] } });
+    assert.deepEqual((await env.api('GET', `/api/runs/${unrelated.json.id}`)).json.options.models, {});
+  } finally {
+    await env.cleanup();
   }
 });

@@ -535,11 +535,13 @@ diagnose_network() {
 }
 
 web_service_active() {
-    local expected="$2" pid_file="$HOME/.local/share/termux-ai/web/$1.pid" pid
+    local expected="$2" pid_file="$HOME/.local/share/termux-ai/web/$1.pid" pid cmdline
     [[ -f "$pid_file" ]] || return 1
     IFS= read -r pid < "$pid_file" || return 1
     [[ $pid =~ ^[1-9][0-9]*$ && -r "/proc/$pid/cmdline" ]] || return 1
-    tr '\0' ' ' < "/proc/$pid/cmdline" | grep -Fq -- "$expected"
+    # Sem "| grep -q": com pipefail, o grep sai no primeiro acerto e o SIGPIPE do outro lado vira "nao achou".
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline")" || return 1
+    [[ $cmdline == *"$expected"* ]]
 }
 
 diagnose_local() {
@@ -662,7 +664,7 @@ case "$stage" in
         install -m 644 "$source_dir/scripts/setup-linux.sh" "$HOME/.local/share/termux-ai/setup-linux.sh"
         install -m 644 "$source_dir/scripts/webui.sh" "$HOME/.local/share/termux-ai/webui.sh"
         install -m 644 "$source_dir/scripts/web-menu.sh" "$HOME/.local/share/termux-ai/web/menu.sh"
-        for hub_file in util.mjs agents.mjs orchestrator.mjs sessions.mjs server.mjs cli.mjs index.html attach.sh tmux.conf; do
+        for hub_file in util.mjs agents.mjs jev.mjs models.mjs orchestrator.mjs sessions.mjs server.mjs cli.mjs index.html attach.sh tmux.conf; do
             install -m 644 "$source_dir/scripts/hub/$hub_file" "$HOME/.local/share/termux-ai/hub/$hub_file"
         done
         install -m 644 "$source_dir/scripts/embeddinggemma_web.py" "$HOME/.local/share/termux-ai/tools/embeddinggemma_web.py"
@@ -675,6 +677,8 @@ case "$stage" in
         if [[ ! -e "$HOME/.local/bin/embedding" && ! -L "$HOME/.local/bin/embedding" ]]; then
             ln -s embeddinggemma "$HOME/.local/bin/embedding"
         fi
+        # Um painel que ja estava aberto continua com o codigo antigo ate reiniciar: avisa, sem derrubar as sessoes.
+        bash "$HOME/.local/share/termux-ai/webui.sh" aviso-atualizacao || true
         ;;
     versions)
         print_versions

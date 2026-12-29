@@ -53,10 +53,27 @@ test('cada agente recebe as travas de somente leitura documentadas', () => {
   assert.ok(pair(args('opencode'), '--agent', 'plan'));
 
   const hermes = args('hermes');
-  assert.ok(pair(hermes, '-t', 'web,search'));
-  const toolsets = hermes[hermes.indexOf('-t') + 1].split(',');
-  for (const risky of ['file', 'terminal', 'code_execution', 'computer_use', 'browser', 'delegation']) {
-    assert.ok(!toolsets.includes(risky), `Hermes não pode ter o toolset ${risky}`);
+  assert.deepEqual(hermes, ['-z', PROMPT, '-t', 'web,search']);
+  // Com respostas de outros agentes no pedido, o Hermes roda sem nenhuma ferramenta de rede: texto vindo dos arquivos
+  // do projeto nao chega a um agente que pode abrir um endereco externo.
+  const offline = headlessCommand('hermes', { prompt: PROMPT, dir: DIR, offline: true }).args;
+  assert.deepEqual(offline, ['-z', PROMPT, '-t', 'todo']);
+  for (const list of [hermes, offline]) {
+    const toolsets = list[list.indexOf('-t') + 1].split(',');
+    // Sem nenhum toolset na lista o Hermes libera todas as ferramentas.
+    assert.ok(toolsets.length > 0 && toolsets.every(Boolean), 'a lista de toolsets nunca fica vazia');
+    for (const risky of ['file', 'terminal', 'code_execution', 'computer_use', 'browser', 'delegation', 'memory', 'safe', 'connections']) {
+      assert.ok(!toolsets.includes(risky), `Hermes não pode ter o toolset ${risky}`);
+    }
+  }
+  for (const network of ['web', 'search', 'safe', 'browser']) {
+    assert.ok(!offline[offline.indexOf('-t') + 1].split(',').includes(network), `sem rede: nada de ${network}`);
+  }
+  // Para os outros agentes o pedido nao muda de forma.
+  for (const id of ['copilot', 'claude', 'codex', 'agy', 'opencode']) {
+    const fed = headlessCommand(id, { prompt: PROMPT, dir: DIR, offline: true });
+    const plain = headlessCommand(id, { prompt: PROMPT, dir: DIR });
+    assert.deepEqual([fed.command, fed.args, fed.stdin], [plain.command, plain.args, plain.stdin], id);
   }
 });
 

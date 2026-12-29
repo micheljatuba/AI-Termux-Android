@@ -5,13 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { describeAgents } from '../../scripts/hub/agents.mjs';
-import { HELP, run } from '../../scripts/hub/cli.mjs';
+import { HELP, readStdin, run } from '../../scripts/hub/cli.mjs';
 import { Orchestrator } from '../../scripts/hub/orchestrator.mjs';
+import { trapRealHome } from './helpers.mjs';
+
+trapRealHome();
 
 const ok = (output) => ({ ok: true, output, error: '', code: 0, timedOut: false, cancelled: false, durationMs: 1500 });
 const bad = (error) => ({ ok: false, output: '', error, code: 1, timedOut: false, cancelled: false, durationMs: 10 });
-
-const NO_COLOR_ENV = { TERMUX_AI_HUB_STATE: '' };
 
 async function setup({ installed = ['claude', 'copilot', 'codex'], handlers = {} } = {}) {
   const base = await mkdtemp(path.join(os.tmpdir(), 'hub-cli-'));
@@ -32,17 +33,34 @@ async function setup({ installed = ['claude', 'copilot', 'codex'], handlers = {}
       err: { write: (text) => (err += text) },
       readInput: async () => '',
       stdinIsTTY: true,
-      env: NO_COLOR_ENV,
+      // O estado (lista de modelos, configuracao do Jev) fica na pasta do proprio teste, nunca no HOME de quem roda.
+      env: { TERMUX_AI_HUB_STATE: path.join(base, 'state') },
       cwd: work,
       orchestrator: make(),
       describe,
       signals: new EventEmitter(),
+      gate: async () => ({ status: 'disabled' }),
       ...extra,
     });
     return { code, out, err };
   };
   return { base, work, calls, call, cleanup: () => rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) };
 }
+
+test('o estado dos testes e isolado: sem a pasta do teste, a lista de modelos viria do HOME', async () => {
+  const env = await setup();
+  try {
+    const argv = ['comparar', '-a', 'claude,copilot', 'Explique o projeto'];
+    assert.equal((await env.call(argv)).code, 0, 'com o estado do teste, roda');
+    // Sem TERMUX_AI_HUB_STATE o comando le ~/.local/share/termux-ai; aqui o HOME e uma armadilha com a lista corrompida.
+    const leaked = await env.call(argv, { env: {} });
+    assert.notEqual(leaked.code, 0);
+    assert.match(leaked.err, /lista de modelos permitidos está ilegível/);
+    assert.equal(env.calls.length, 2, 'so a primeira execucao chamou agentes');
+  } finally {
+    await env.cleanup();
+  }
+});
 
 test('ajuda: sem argumentos, --ajuda, --help e ajuda mostram o uso e saem com 0', async () => {
   const env = await setup();
@@ -129,6 +147,81 @@ test('comparar sem juiz imprime cada resposta e o Hermes só entra se for pedido
     const withHermes = await env.call(['comparar', '-a', 'claude,hermes', 'Tarefa simples']);
     assert.equal(withHermes.code, 0, withHermes.err);
     assert.ok(env.calls.some((call) => call.agent === 'hermes'));
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('tarefa grande demais: para antes da verificacao de segredos e do Jev, em todos os comandos', async () => {
+  const env = await setup();
+  try {
+    // 34 KB. A verificacao de segredos percorre o texto inteiro, entao o limite e conferido antes dela: o modo auto e
+    // o "decidir" nao montam o pedido antes de consultar o Jev, e a tarefa chegava inteira a verificacao.
+    const big = 'palavra '.repeat(34 * 128);
+    for (const argv of [['comparar', '-a', 'claude,copilot', '-'], ['pipeline', '-'], ['maestro', '-'], ['auto', '-'], ['decidir', '-']]) {
+      let gated = 0;
+      const gate = async () => {
+        gated += 1;
+        return { status: 'disabled' };
+      };
+      const res = await env.call(argv, { readInput: async () => big, gate });
+      assert.equal(res.code, 2, argv.join(' '));
+      assert.match(res.err, /^Erro: A tarefa é grande demais \(máximo 32 KB\)\n$/, argv.join(' '));
+      assert.equal(gated, 0, `${argv.join(' ')}: nada e conferido nem enviado`);
+    }
+    assert.equal(env.calls.length, 0, 'nenhum agente roda');
+    // No limite exato a tarefa segue, e os espacos das pontas nao contam.
+    const exact = 'a'.repeat(32 * 1024);
+    for (const input of [exact, `  ${exact}\n\n`]) {
+      const res = await env.call(['comparar', '-a', 'claude,copilot', '-'], { readInput: async () => input });
+      assert.equal(res.code, 0, res.err);
+    }
+    const over = await env.call(['comparar', '-a', 'claude,copilot', '-'], { readInput: async () => `${exact}a` });
+    assert.equal(over.code, 2);
+    // Em bytes, como no painel: 21 mil caracteres com acento passam de 32 KB.
+    let gated = 0;
+    const gate = async () => {
+      gated += 1;
+      return { status: 'disabled' };
+    };
+    const accented = await env.call(['decidir', '-'], { readInput: async () => 'ção'.repeat(7_000), gate });
+    assert.equal(accented.code, 2);
+    assert.match(accented.err, /grande demais/);
+    assert.equal(gated, 0);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('entrada padrão: a leitura para no teto em vez de carregar um arquivo enorme na memória', async () => {
+  let delivered = 0;
+  const flood = async function* () {
+    for (let index = 0; index < 64; index += 1) {
+      delivered += 1;
+      yield Buffer.alloc(64 * 1024, 'a');
+    }
+  };
+  await assert.rejects(readStdin(flood()), /A entrada padrão é grande demais \(máximo 1024 KB\)/);
+  assert.equal(delivered, 17, 'para no primeiro bloco que passa de 1 MB');
+  // Exatamente no teto ainda e lida inteira.
+  const full = async function* () {
+    for (let index = 0; index < 16; index += 1) yield Buffer.alloc(64 * 1024, 'a');
+  };
+  assert.equal((await readStdin(full())).length, 1024 * 1024);
+  // Um caractere partido entre dois blocos e remontado.
+  const split = async function* () {
+    yield Buffer.from([0x6f, 0x6c, 0xc3]);
+    yield Buffer.from([0xa1]);
+  };
+  assert.equal(await readStdin(split()), 'olá');
+  // Pelo comando, o erro sai como os outros, sem executar nada.
+  const env = await setup();
+  try {
+    delivered = 0;
+    const res = await env.call(['comparar', '-a', 'claude,copilot', '-'], { readInput: () => readStdin(flood()) });
+    assert.equal(res.code, 2);
+    assert.match(res.err, /^Erro: A entrada padrão é grande demais/);
+    assert.equal(env.calls.length, 0);
   } finally {
     await env.cleanup();
   }
