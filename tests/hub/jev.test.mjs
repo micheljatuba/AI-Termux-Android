@@ -456,6 +456,104 @@ test('valor com ${...} e lido inteiro: valor padrao entre aspas e texto antes, e
   }
 });
 
+test('aspas triplas e prefixo de bytes ou unicode: o valor entre os delimitadores segue a regra do valor entre aspas', () => {
+  const B = '\\';
+  const S = 'CorrectHorseBattery!1234';
+  const T = "'''";
+  for (const text of [
+    // As duas formas de aspas triplas.
+    `password = """${S}"""`,
+    `password = ${T}${S}${T}`,
+    // A regra e a do valor entre aspas: 20 caracteres, sem exigir digito.
+    'password = """Correct-Horse-Batter"""',
+    `password = ${T}Correct-Horse-Batter${T}`,
+    // O valor numa linha propria, ou com espaco so antes ou so depois.
+    `password = """\n    ${S}\n    """`,
+    `password = ${T}\n${S}\n${T}`,
+    `password = """ ${S}"""`,
+    `password = """${S} """`,
+    `password = ${T}\t${S}${T}`,
+    `password = ${T}${S}\n${T}`,
+    // Uma ou duas aspas soltas dentro do valor nao o fecham, nem as escapadas.
+    'password = """Correct"Horse""Battery!1234"""',
+    `password = ${T}Correct'Horse''Battery!1234${T}`,
+    `password = """CorrectHorse${B}"""Battery!1234"""`,
+    `password = ${T}CorrectHorse${B}${T}Battery!1234${T}`,
+    // Com codigo depois do valor.
+    `password = """${S}""".strip()`,
+    `val password = """${S}"""`,
+    `password = """${S}""", user = "admin"`,
+    // Aspas triplas escapadas: codigo dentro de JSON, como num notebook.
+    `"password = ${B}"${B}"${B}"${S}${B}"${B}"${B}"${B}n"`,
+    `"password = ${B}'${B}'${B}'${S}${B}'${B}'${B}'"`,
+    `password = ${B}"${B}"${B}"Correct${B}"Horse${B}"${B}"Battery!1234${B}"${B}"${B}"`,
+    `password = ${B}'${B}'${B}'Correct${B}'Horse${B}'${B}'Battery!1234${B}'${B}'${B}'`,
+    // Prefixo de bytes ou unicode, com qualquer tipo de aspas.
+    `password = b"${S}"`,
+    `SECRET_KEY = b'${S}'`,
+    `password = B"${S}"`,
+    `password = u"${S}"`,
+    `password = U'${S}'`,
+    `password = b"""${S}"""`,
+    `password = u${T}${S}${T}`,
+    `"password = b${B}"${S}${B}""`,
+    // Sem credencial entre as aspas depois do prefixo, continua valendo a leitura sem aspas.
+    `password=b${B}"CorrectHorseBattery1234 ${B}"`,
+    // Um valor sem aspas que so comeca com a letra do prefixo continua inteiro.
+    'API_KEY=b234567890abcdefghij',
+    'API_KEY=U234567890abcdefghij',
+    // Uma referencia nao leva junto o texto colado nela.
+    `password = """\${PREFIX:-dev}${S}"""`,
+  ]) {
+    assert.deepEqual(findSecrets(text), ['atribuicao de segredo'], text);
+  }
+  for (const text of [
+    // Vazio, curto, mascarado e frase.
+    'password = """"""',
+    "password = ''''''",
+    'password = """curta"""',
+    'password = """Correct-Horse-Batte"""',
+    'password = """********************"""',
+    'password = """Uma frase com espacos e 1234 numeros"""',
+    'password = """\nprimeira-linha-do-texto-1234\nsegunda-linha-do-texto-5678\n"""',
+    `password = ${B}"${B}"${B}"Uma frase com espacos e 1234 numeros${B}"${B}"${B}"`,
+    `password = ${B}'${B}'${B}'Uma frase com espacos e 1234 numeros${B}'${B}'${B}'`,
+    // Referencia e endereco.
+    'token = """$OUTRA_SENHA_V2_LONGA_AQUI"""',
+    'token = """https://example.com/oauth/token/v2"""',
+    'token = """${TOKEN_FROM_ENVIRONMENT_V2}"""',
+    // O valor acaba nas primeiras tres aspas: o texto seguinte e outro valor.
+    `password = """curta""";x="""${S}"""`,
+    `password = ${T}curta${T};x=${T}${S}${T}`,
+    `password = ${B}"${B}"${B}"curta${B}"${B}"${B}";x=${B}"${B}"${B}"${S}${B}"${B}"${B}"`,
+    `password = ${B}'${B}'${B}'curta${B}'${B}'${B}';x=${B}'${B}'${B}'${S}${B}'${B}'${B}'`,
+    // Sem fechamento, ou fechado com menos de tres aspas.
+    `password = """${S}`,
+    `password = """${S}""`,
+    `password = """${S}"" "`,
+    `password = ${T}${S}''`,
+    // Literal bruto e formatado ficam de fora: quase sempre expressao regular ou modelo.
+    'token = r"[-!#$%&\'*+.^_`|~0-9a-zA-Z]+"',
+    "ident_pattern_token = f'([{uni.xid_start}][{uni.xid_continue}]+)|[{uni.xid_start}]'",
+    `password = r"${S}"`,
+    `password = f"${S}"`,
+    // O prefixo e uma letra so, colada nas aspas.
+    `password = bar"${S}"`,
+    `password = bu"${S}"`,
+    `password = b "${S} outra"`,
+    // Sem aspas depois da letra nao ha valor entre aspas para ler, nem no comeco do texto.
+    `\${A:-${S}} API_KEY=bcd`,
+    // Com prefixo, o valor curto continua de fora.
+    'password = b"pass"',
+    "def from_string(key, password=b'notasecret'):",
+    'token = b".".join(parts)',
+    'token = b""',
+    "u'Token': u'iam_token',",
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+});
+
 test('atribuicao: operadores compostos, nome como indice, anotacao de tipo, seta e elemento XML', () => {
   for (const text of [
     // Operadores de atribuicao de Go, Makefile, Ruby e JavaScript.
@@ -807,6 +905,21 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     'aspas alternadas em serie': `token='x,token="y,`.repeat(size / 18),
     'aspas escapadas em serie': `token=${B}"x,token=${B}'y,`.repeat(size / 20),
     'pares de chaves soltos no valor padrao': `password=\${a-${'{}'.repeat(size / 2)}}`,
+    'aspas triplas sem fim': `password="""${'A1!'.repeat(size / 3)}`,
+    'aspas triplas e espacos sem fim': `password="""${' '.repeat(size)}x`,
+    'aspas triplas simples e espacos sem fim': `password='''${' '.repeat(size)}x`,
+    'espacos depois do valor em aspas triplas': `password="""x${' '.repeat(size)}y`,
+    'aspas triplas em serie': 'token="""'.repeat(size / 9),
+    'aspas triplas simples em serie': "token='''".repeat(size / 9),
+    'aspas triplas com escape em serie': `token="""x${B}"""`.repeat(size / 14),
+    'aspas triplas com espacos em serie': 'token=""" x '.repeat(size / 12),
+    'aspas soltas dentro de aspas triplas': `password="""${'"x'.repeat(size / 2)}`,
+    'duas aspas soltas dentro de aspas triplas': `password='''${"''x".repeat(size / 3)}`,
+    'aspas triplas escapadas sem fim': `password=${B}"${B}"${B}"${`${B}"${B}"x`.repeat(size / 5)}`,
+    'aspas triplas escapadas em serie': `token=${B}'${B}'${B}'`.repeat(size / 12),
+    'prefixo de bytes em serie': 'token=b'.repeat(size / 7),
+    'prefixo de bytes com aspas em serie': 'token=b"x",'.repeat(size / 11),
+    'prefixo de bytes com chaves em serie': 'token=b"${a:-'.repeat(size / 13),
   };
   for (const [name, text] of Object.entries(inputs)) {
     const started = process.hrtime.bigint();
@@ -841,6 +954,8 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
   assert.deepEqual(findSecrets(`password=${'${a}'.repeat(size / 4)}CorrectHorseBattery1234`), ['atribuicao de segredo']);
   assert.deepEqual(findSecrets(`password=${'ab${a}'.repeat(size / 6)}1`), ['atribuicao de segredo']);
   assert.deepEqual(findSecrets(`password="${'${a}'.repeat(size / 4)}\${b:-"CorrectHorseBattery!1234"}"`), ['atribuicao de segredo']);
+  assert.deepEqual(findSecrets(`${'token="""x""",'.repeat(size / 15)}password = """CorrectHorseBattery!1234"""`), ['atribuicao de segredo']);
+  assert.deepEqual(findSecrets(`password = """${' '.repeat(size)}CorrectHorseBattery!1234${' '.repeat(size)}"""`), ['atribuicao de segredo']);
 });
 
 test('a requisicao leva tarefa, nomes de arquivos e perguntas tipadas, nunca o conteudo dos arquivos', () => {

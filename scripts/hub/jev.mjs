@@ -50,7 +50,14 @@ const XML_OPEN = /(?:\\?["'])?>/y;
 const SECRET_WORD = /api_?key|secret|token|passw(?:or)?d|senha/i;
 const SECRET_MIN = 20;
 // Valor entre aspas: qualquer caractere que nao seja espaco, com escapes. Um valor com espaco e tratado como frase.
+// Aspas triplas (Python, Kotlin, Swift, TOML) tem regra propria: lidas como aspas comuns, """valor""" e um valor vazio.
+// Dentro delas o valor pode estar numa linha propria, uma ou duas aspas soltas nao o fecham, e ele acaba nas primeiras
+// tres. O valor nao pode ser vazio: com "*" os espacos antes e depois dele seriam relidos a cada tentativa.
 const QUOTED_VALUES = [
+  /"""\s*((?:\\.|[^\s"\\]|"(?!""))+)\s*"""/y,
+  /'''\s*((?:\\.|[^\s'\\]|'(?!''))+)\s*'''/y,
+  /\\"\\"\\"((?:(?!\\"\\"\\")\S)*)\\"\\"\\"/y,
+  /\\'\\'\\'((?:(?!\\'\\'\\')\S)*)\\'\\'\\'/y,
   /"((?:\\.|[^\s"\\])*)"/y,
   /'((?:\\.|[^\s'\\])*)'/y,
   /\\"((?:(?!\\")\S)*)\\"/y,
@@ -72,6 +79,9 @@ const PERCENT_START = /^%[A-Za-z_][A-Za-z0-9_]*%/;
 const BARE_BRACED = /(?:\$\{[A-Za-z0-9_]+(?::?[-=+]|\}(?![/.])))+/y;
 // Aspas que abrem um valor, tambem escapadas (JSON dentro de uma string).
 const VALUE_QUOTE = /\\?["']/y;
+// Prefixo de literal de bytes ou unicode (b"...", u'...'): o valor tambem e lido como o texto entre as aspas. Ficam de
+// fora o literal bruto (r"..."), quase sempre uma expressao regular ou um caminho, e o formatado (f"..."), um modelo.
+const VALUE_PREFIX = /^[bBuU]$/;
 // Aspas que so delimitam um trecho do valor (${VAR:-"padrao"}sufixo) saem da conta; as escapadas ficam, como em
 // qualquer valor sem aspas.
 const QUOTE_MARKS = /(\\[^])|["']/g;
@@ -216,22 +226,32 @@ function* secretAssignments(text) {
   }
 }
 
+/** true quando as aspas em "start" abrem um valor com cara de credencial. */
+function quotedSecret(text, start) {
+  VALUE_QUOTE.lastIndex = start;
+  if (!VALUE_QUOTE.test(text)) return false;
+  // Aspas do mesmo tipo dentro das chaves ("${VAR:-"padrao"}") nao fecham o valor: ele e lido ate as chaves se
+  // fecharem. Sem ${...}, ou sem fechar, vale so a leitura comum logo abaixo.
+  const open = VALUE_QUOTE.lastIndex;
+  const end = bracedValueEnd(text, open, text.slice(start, open));
+  const braced = end === -1 ? '' : text.slice(open, end);
+  if (braced.includes('${') && bracedCredential(braced, true)) return true;
+  for (const rule of QUOTED_VALUES) {
+    rule.lastIndex = start;
+    const value = rule.exec(text)?.[1];
+    if (value && quotedCredential(WRAPPED.test(value) ? wrappedLiteral(value) : value)) return true;
+  }
+  return false;
+}
+
 /** true quando o texto liga um valor com cara de credencial a um nome como password, token ou api_key. */
 function assignedSecret(text) {
   for (const { start, xml } of secretAssignments(text)) {
+    // Com prefixo, as aspas depois dele sao mais uma leitura: sem credencial ali, segue a leitura sem aspas de sempre.
+    if (VALUE_PREFIX.test(text[start] ?? '') && quotedSecret(text, start + 1)) return true;
     VALUE_QUOTE.lastIndex = start;
     if (VALUE_QUOTE.test(text)) {
-      // Aspas do mesmo tipo dentro das chaves ("${VAR:-"padrao"}") nao fecham o valor: ele e lido ate as chaves se
-      // fecharem. Sem ${...}, ou sem fechar, vale so a leitura comum logo abaixo.
-      const open = VALUE_QUOTE.lastIndex;
-      const end = bracedValueEnd(text, open, text.slice(start, open));
-      const braced = end === -1 ? '' : text.slice(open, end);
-      if (braced.includes('${') && bracedCredential(braced, true)) return true;
-      for (const rule of QUOTED_VALUES) {
-        rule.lastIndex = start;
-        const value = rule.exec(text)?.[1];
-        if (value && quotedCredential(WRAPPED.test(value) ? wrappedLiteral(value) : value)) return true;
-      }
+      if (quotedSecret(text, start)) return true;
       continue;
     }
     // Crase (texto de chat: api_key: `valor`) so marca o trecho; o valor dentro dela segue a regra sem aspas.

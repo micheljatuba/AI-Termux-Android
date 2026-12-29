@@ -167,6 +167,10 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   (`password: str = ...`, `API_KEY: &str = ...`), pela seta de PHP e Ruby
   diante de um valor entre aspas (`'password' => '...'`) e por um elemento XML
   (`<password>...</password>`, `<string name="api_key">...</string>`);
+- o valor entre aspas triplas (`password = """Senha...1234"""`, tambem com
+  `'''`, escapadas dentro de JSON e com o valor numa linha propria) e o
+  literal de bytes ou unicode (`SECRET_KEY = b"Senha...1234"`, `u'...'`)
+  seguem a regra do valor entre aspas;
 - um valor sem aspas que so comeca com `$` ou `%` (`token: $Senha!1234...`,
   um hash `$2b$12$...`) conta como credencial. So fica de fora a referencia
   simples a variavel: `$NOME`, `$NOME/caminho`, `$objeto.campo` e `%NOME%`;
@@ -225,8 +229,10 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   texto depois de `${NOME}/` ou `${NOME}.` (lido como caminho ou campo),
   texto entre aspas colado a uma referencia, fora das chaves
   (`${NOME}"Senha...1234"`, `$NOME"Senha...1234"`) e o que vem depois de um
-  espaco dentro das chaves (`${NOME:-duas palavras}Senha...1234`) passam. Nao
-  cole credenciais na tarefa;
+  espaco dentro das chaves (`${NOME:-duas palavras}Senha...1234`), literal
+  bruto ou formatado (`r"Senha...1234"`, `f"Senha...1234"`, quase sempre uma
+  expressao regular ou um modelo) e outros prefixos e delimitadores de texto
+  (`@"..."`, `r#"..."#`, `%q(...)`) passam. Nao cole credenciais na tarefa;
 - segredo nao tem atalho em nenhum momento: a verificacao local (tarefa e
   nomes de arquivos) e repetida logo antes de iniciar, sem nova consulta ao
   Jev, tanto na tarefa que o Jev liberou quanto na que a pessoa confirmou, no
