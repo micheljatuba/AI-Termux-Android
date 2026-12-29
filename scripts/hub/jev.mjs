@@ -67,10 +67,15 @@ const BARE_POINTER = /^\$[A-Za-z_][A-Za-z0-9_]*(?:[/.][A-Za-z0-9_./-]*)?$/;
 // sobra sem as referencias e julgado como valor (%VAR%-sufixo aponta para o valor; %v%Senha...1234 e a credencial).
 const PERCENT_REF = /%[A-Za-z_][A-Za-z0-9_]*%/g;
 const PERCENT_START = /^%[A-Za-z_][A-Za-z0-9_]*%/;
-// Sem aspas, o texto literal junto de ${VAR} e que e julgado: o valor padrao (${VAR:-padrao}, ${VAR-padrao}, ${1:-x},
-// tambem um dentro do outro) e o que vem colado depois da referencia (${PREFIXO}Senha...1234). ${VAR}/caminho continua
-// sendo so referencia.
+// Chaves alem do limite de niveis, ou que num elemento XML nao se fecham antes da tag: vale o texto logo depois das
+// referencias que abrem o valor, lido como um valor sem aspas qualquer.
 const BARE_BRACED = /(?:\$\{[A-Za-z0-9_]+(?::?[-=+]|\}(?![/.])))+/y;
+// Aspas que abrem um valor, tambem escapadas (JSON dentro de uma string).
+const VALUE_QUOTE = /\\?["']/y;
+// Aspas que so delimitam um trecho do valor (${VAR:-"padrao"}sufixo) saem da conta; as escapadas ficam, como em
+// qualquer valor sem aspas.
+const QUOTE_MARKS = /(\\[^])|["']/g;
+const QUOTED_WHOLE = /^(\\?["'])([^]*)\1$/;
 // Entre aspas, mas so aponta para o valor: $VAR, %VAR% ou um endereco.
 const POINTER = /^(?:\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|[a-z][a-z0-9+.-]*:\/\/.*)$/i;
 // Tambem aponta para o valor o texto envolto em ${...}, {{...}}, <...> ou [...] (${VAR}, {{ var }}, <exemplo>,
@@ -93,6 +98,106 @@ function wrappedLiteral(value) {
 }
 // Sem letra nem digito e um valor mascarado (********), nao a credencial.
 const quotedCredential = (value) => value.length >= SECRET_MIN && /[A-Za-z0-9]/.test(value) && !POINTER.test(value);
+// Sem aspas, codigo e credencial se parecem: exige letra e digito e descarta referencias ($VAR, %VAR%), para nao
+// barrar "token = request.headers.authorization".
+const bareLiteral = (literal) =>
+  literal.length >= SECRET_MIN && /[A-Za-z]/.test(literal) && /[0-9]/.test(literal) && !BARE_POINTER.test(literal);
+const bareCredential = (value) => bareLiteral(PERCENT_START.test(value) ? value.replace(PERCENT_REF, '') : value);
+
+/**
+ * Onde termina um valor que pode ter ${...} no meio. As chaves se fecham uma dentro da outra, com o que houver dentro
+ * delas (aspas inclusive), e o texto antes, entre e depois delas faz parte do valor (${PREFIXO:-dev}Senha...1234).
+ * "quote" sao as aspas que abriram o valor: com elas, o valor vai ate as mesmas aspas fora das chaves, e um espaco
+ * antes delas faz do valor uma frase. Sem aspas, vale o que um valor sem aspas aceita: "/" ou "." depois de uma chave
+ * fechada abrem um caminho ou um campo (${HOME}/.config), que fica de fora como em $VAR/caminho, e o valor acaba no
+ * primeiro espaco ou no fim do texto, com as chaves ainda abertas contando como fechadas ali
+ * (${VAR:-padrao com espaco}).
+ * Devolve -1 se as chaves passam do limite de niveis ou se o valor entre aspas nao se fecha.
+ */
+function bracedValueEnd(text, start, quote) {
+  let depth = 0;
+  let at = start;
+  while (at < text.length) {
+    const char = text[at];
+    if (depth > 0) {
+      if (/\s/.test(char)) return quote ? -1 : at;
+      if (char === '{') {
+        depth += 1;
+        if (depth > WRAPPED_DEPTH) return -1;
+      } else if (char === '}') {
+        depth -= 1;
+        if (depth === 0 && !quote && /[/.]/.test(text[at + 1] ?? '')) return at + 1;
+      }
+      at += char === '\\' ? 2 : 1;
+    } else if (text.startsWith('${', at)) {
+      depth = 1;
+      at += 2;
+    } else if (quote) {
+      if (text.startsWith(quote, at)) return at;
+      if (/\s/.test(char)) return -1;
+      // Com aspas escapadas (\"valor\") a barra nao escapa mais nada: e ela que fecha o valor.
+      at += char === '\\' && quote.length === 1 ? 2 : 1;
+    } else {
+      BARE_VALUE.lastIndex = at;
+      let length = BARE_VALUE.exec(text)?.[0].length ?? 0;
+      // O "$" que abre a proxima referencia nao pertence ao texto que vem antes dela; um "$" escapado e texto.
+      if (length > 0 && text.startsWith('${', at + length - 1) && text[at + length - 2] !== '\\') length -= 1;
+      if (length === 0) return at;
+      at += length;
+    }
+  }
+  return quote ? -1 : at;
+}
+
+/**
+ * O texto que sobra de um valor sem as referencias ${...}. De cada uma fica o valor padrao (${VAR:-padrao}), lido do
+ * mesmo jeito; uma expressao (${config.get('x')}) nao deixa nada. As chaves sao contadas como em bracedValueEnd, entao
+ * um par de chaves solto dentro do valor padrao faz parte dele, e uma chave que nao se fecha vai ate o fim. Dentro de
+ * um valor padrao, "/" ou "." depois de uma chave fechada abrem um caminho ou um campo, que fica de fora
+ * (${ARQUIVO:-${HOME}/.config/x}), como bracedValueEnd faz fora das chaves. Um espaco fica no lugar de cada chave
+ * retirada (o valor nao tem espaco), para quem precisa saber onde o texto foi emendado. Alem do limite de niveis o
+ * texto fica como esta.
+ */
+function bracedLiteral(value, level = 0) {
+  if (level >= WRAPPED_DEPTH) return value;
+  let text = '';
+  let from = 0;
+  for (let open = value.indexOf('${'); open !== -1; open = value.indexOf('${', from)) {
+    let depth = 1;
+    let at = open + 2;
+    while (at < value.length && depth > 0) {
+      const char = value[at];
+      if (char === '{') depth += 1;
+      else if (char === '}') depth -= 1;
+      at += char === '\\' ? 2 : 1;
+    }
+    const rest = BRACED_DEFAULT.exec(value.slice(open + 2, depth === 0 ? at - 1 : value.length))?.[1];
+    text += `${value.slice(from, open)} ${rest === undefined ? '' : bracedLiteral(rest, level + 1)} `;
+    if (level > 0 && depth === 0 && /[/.]/.test(value[at] ?? '')) return text;
+    from = at;
+  }
+  return text + value.slice(from);
+}
+
+/**
+ * Julga um valor com ${...}: o que conta e o texto que sobra sem as referencias. Entre aspas (as do valor, ou as de um
+ * valor padrao como ${VAR:-"padrao"}) vale a regra do valor entre aspas; sem elas, a do valor sem aspas, lido do
+ * comeco ate o primeiro caractere que um valor sem aspas nao tem.
+ */
+function bracedCredential(value, quoted) {
+  const marked = bracedLiteral(value);
+  // Entre aspas, {{var}}, <exemplo> e [oculto] tambem so apontam para o valor.
+  const literal = (quoted ? wrappedLiteral(marked) : marked).replaceAll(' ', '');
+  const whole = QUOTED_WHOLE.exec(literal);
+  if (whole && quotedCredential(whole[2])) return true;
+  if (quoted) return !whole && quotedCredential(literal);
+  // %VAR% so e referencia quando abre o texto, como em qualquer valor sem aspas. A conta e feita com as marcas, para
+  // duas metades de texto emendadas nao formarem um %VAR% que nao estava no valor.
+  let text = marked.replace(QUOTE_MARKS, '$1');
+  if (PERCENT_START.test(text.trimStart())) text = text.replace(PERCENT_REF, '');
+  BARE_VALUE.lastIndex = 0;
+  return bareLiteral(BARE_VALUE.exec(text.replaceAll(' ', ''))?.[0] ?? '');
+}
 
 /** Posicoes onde comeca o valor ligado a um nome como password, token ou api_key ("xml": o valor de um elemento). */
 function* secretAssignments(text) {
@@ -114,7 +219,14 @@ function* secretAssignments(text) {
 /** true quando o texto liga um valor com cara de credencial a um nome como password, token ou api_key. */
 function assignedSecret(text) {
   for (const { start, xml } of secretAssignments(text)) {
-    if (/^\\?["']/.test(text.slice(start, start + 2))) {
+    VALUE_QUOTE.lastIndex = start;
+    if (VALUE_QUOTE.test(text)) {
+      // Aspas do mesmo tipo dentro das chaves ("${VAR:-"padrao"}") nao fecham o valor: ele e lido ate as chaves se
+      // fecharem. Sem ${...}, ou sem fechar, vale so a leitura comum logo abaixo.
+      const open = VALUE_QUOTE.lastIndex;
+      const end = bracedValueEnd(text, open, text.slice(start, open));
+      const braced = end === -1 ? '' : text.slice(open, end);
+      if (braced.includes('${') && bracedCredential(braced, true)) return true;
       for (const rule of QUOTED_VALUES) {
         rule.lastIndex = start;
         const value = rule.exec(text)?.[1];
@@ -123,15 +235,19 @@ function assignedSecret(text) {
       continue;
     }
     // Crase (texto de chat: api_key: `valor`) so marca o trecho; o valor dentro dela segue a regra sem aspas.
+    const from = text[start] === '`' ? start + 1 : start;
+    const end = bracedValueEnd(text, from, '');
+    if (end !== -1 && (!xml || text.startsWith('</', end))) {
+      const value = text.slice(from, end);
+      if (value.includes('${') ? bracedCredential(value, false) : bareCredential(value)) return true;
+      continue;
+    }
     BARE_BRACED.lastIndex = start;
-    BARE_VALUE.lastIndex = BARE_BRACED.test(text) ? BARE_BRACED.lastIndex : text[start] === '`' ? start + 1 : start;
-    const from = BARE_VALUE.lastIndex;
+    BARE_VALUE.lastIndex = BARE_BRACED.test(text) ? BARE_BRACED.lastIndex : from;
+    const begin = BARE_VALUE.lastIndex;
     const value = BARE_VALUE.exec(text)?.[0] ?? '';
-    if (xml && !text.startsWith('</', from + value.length)) continue;
-    const literal = PERCENT_START.test(value) ? value.replace(PERCENT_REF, '') : value;
-    // Sem aspas, codigo e credencial se parecem: exige letra e digito e descarta referencias ($VAR, %VAR%), para
-    // nao barrar "token = request.headers.authorization".
-    if (literal.length >= SECRET_MIN && /[A-Za-z]/.test(literal) && /[0-9]/.test(literal) && !BARE_POINTER.test(literal)) return true;
+    if (xml && !text.startsWith('</', begin + value.length)) continue;
+    if (bareCredential(value)) return true;
   }
   return false;
 }

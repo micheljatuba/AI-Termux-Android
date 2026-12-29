@@ -173,13 +173,21 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
 - uma referencia nao leva junto o texto literal colado nela: o que sobra do
   valor sem as referencias e julgado como qualquer outro valor. Vale para
   `%NOME%Senha...1234`, para o texto entre duas referencias
-  (`"${A}Senha...1234${B}"`, tambem com `{{a}}`, `<a>` e `[a]`), para o texto
-  depois de `${NOME}` sem aspas e para o valor padrao de `${NOME:-padrao}`,
-  inclusive um dentro do outro (ate 8 niveis; alem disso o valor e tratado
-  como credencial). Continuam de fora o separador curto entre referencias
+  (`"${A}Senha...1234${B}"`, tambem com `{{a}}`, `<a>` e `[a]`) e para o
+  valor padrao de `${NOME:-padrao}`, inclusive um dentro do outro (ate 8
+  niveis; alem disso o valor e tratado como credencial). Um valor com
+  `${...}` e lido inteiro, ate as chaves se fecharem: contam o valor padrao
+  entre aspas (`${PGPASS:-"Senha...1234"}`, tambem quando as mesmas aspas
+  envolvem o valor todo) e o texto antes, entre e depois das chaves
+  (`${PREFIXO:-dev}Senha...1234`, `dev${NOME:-Senha...1234}`), com ou sem
+  aspas, dentro de crases e num elemento XML. Sem aspas, o valor acaba no
+  primeiro espaco ou no fim do texto, e as chaves ainda abertas contam como
+  fechadas ali. Continuam de fora o separador curto entre referencias
   (`%USUARIO%-%DOMINIO%`, `"${A}:${B}"`), o valor padrao curto
-  (`${PGPASS:-postgres}`), o que e outra referencia ou um endereco, e
-  `${NOME}/caminho`;
+  (`${PGPASS:-postgres}`), o que e outra referencia, um endereco ou um
+  comando (`${TOKEN:-$(comando)}`), e o caminho ou campo depois da chave
+  (`${NOME}/caminho`, `${NOME}.campo`, tambem dentro de um valor padrao:
+  `${ARQUIVO:-${HOME}/.config/x}`);
 - num cabecalho `Authorization`, o que vem depois de `Bearer` ou de `Basic`
   conta como credencial mesmo so com letras, com 20 caracteres ou mais; depois
   de `Token` ou `ApiKey`, que tambem sao palavras comuns, conta com letra e
@@ -212,9 +220,13 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   (`setBearerAuth("...")`, `HTTPBasicAuth("usuario", "senha")`), senha
   sem aspas com a forma exata de uma referencia (`$` seguido so de letras,
   digitos e sublinhado), valor escrito inteiro dentro de um marcador de
-  exemplo (`"<Senha...1234>"`, `"[Senha...1234]"`, `"{{Senha...1234}}"`) e
-  valor que comeca como endereco (`"esquema://..."`, sem usuario e senha)
-  passam. Nao cole credenciais na tarefa;
+  exemplo (`"<Senha...1234>"`, `"[Senha...1234]"`, `"{{Senha...1234}}"`),
+  valor que comeca como endereco (`"esquema://..."`, sem usuario e senha),
+  texto depois de `${NOME}/` ou `${NOME}.` (lido como caminho ou campo),
+  texto entre aspas colado a uma referencia, fora das chaves
+  (`${NOME}"Senha...1234"`, `$NOME"Senha...1234"`) e o que vem depois de um
+  espaco dentro das chaves (`${NOME:-duas palavras}Senha...1234`) passam. Nao
+  cole credenciais na tarefa;
 - segredo nao tem atalho em nenhum momento: a verificacao local (tarefa e
   nomes de arquivos) e repetida logo antes de iniciar, sem nova consulta ao
   Jev, tanto na tarefa que o Jev liberou quanto na que a pessoa confirmou, no

@@ -313,6 +313,149 @@ test('referencia nao leva junto o texto literal colado nela: %VAR%, ${VAR}, {{va
   }
 });
 
+test('valor com ${...} e lido inteiro: valor padrao entre aspas e texto antes, entre e depois das chaves', () => {
+  const B = '\\';
+  const S = 'CorrectHorseBattery!1234';
+  const P = 'CorrectHorseBattery1234';
+  for (const text of [
+    // Valor padrao entre aspas, de qualquer tipo, tambem um dentro do outro.
+    `DB_PASSWORD=\${PGPASS:-"${S}"}`,
+    `DB_PASSWORD=\${PGPASS:-'${S}'}`,
+    `DB_PASSWORD=\${PGPASS:-${B}"${S}${B}"}`,
+    `DB_PASSWORD=\${A:-\${B:-"${S}"}}`,
+    // Um par de chaves solto dentro do valor padrao nao esconde o que vem antes dele.
+    `API_KEY=\${VAR-${P}{}}`,
+    `API_KEY=\${VAR-${P}{x}}/caminho`,
+    // Entre aspas vale a regra do valor entre aspas: nao precisa de digito.
+    'DB_PASSWORD=${PGPASS:-"Correct-Horse-Battery-Staple!"}',
+    // Texto colado depois da chave, com valor padrao antes dele.
+    `API_KEY=\${PREFIX:-dev}${S}`,
+    `API_KEY=\${A:-\${B:-dev}}${S}`,
+    `API_KEY=\${PREFIX:-"dev"}${P}`,
+    `DB_PASSWORD=\${PGPASS:-"${S}"}x`,
+    `api_key=\${{a}}${P}`,
+    // O valor e a soma dos pedacos: nenhum deles, sozinho, tem o tamanho de uma credencial.
+    'API_KEY=${A:-CorrectHorse}Battery1234',
+    'API_KEY=CorrectHorse${X}Battery1234',
+    'API_KEY=${A}CorrectHorse${X}Battery1234',
+    'API_KEY=${PREFIX:-dev}abcdefghijklmno12',
+    // Texto antes da chave.
+    `API_KEY=dev\${VAR:-${P}}`,
+    // %VAR% no comeco continua sendo so referencia, antes ou depois de uma chave.
+    `API_KEY=%v%\${VAR:-${P}}`,
+    `API_KEY=\${A}%v%${P}`,
+    // Uma senha com dois "%" no meio continua inteira, tambem depois de uma chave.
+    'password=${A}Correct9%HorseBatteryStaple%x1',
+    // Duas metades de texto emendadas nao viram um %VAR% que nao estava no valor.
+    `API_KEY=%${P}\${A:-dev}%v%`,
+    // O caminho depois da chave fica de fora, mas nao esconde o valor padrao dentro dela.
+    `API_KEY=\${A:-${P}}/x`,
+    `API_KEY=\${A:-${P}}.x`,
+    // Com aspas em volta do valor todo, as mesmas aspas dentro das chaves nao fecham o valor.
+    `DB_PASSWORD="\${PGPASS:-"${S}"}"`,
+    `DB_PASSWORD='\${PGPASS:-'${S}'}'`,
+    `{${B}"password${B}": ${B}"\${A:-${B}"${S}${B}"}${B}"}`,
+    `password: "dev\${PGPASS:-"${S}"}"`,
+    `password: "\${PGPASS:-"dev"}${S}"`,
+    `password: "\${PGPASS:-"dev"},(${S})"`,
+    // Dentro de crases e num elemento XML.
+    `api_key: \`\${VAR:-"${S}"}\``,
+    `api_key: \`\${PREFIX:-dev}${P}\``,
+    `<password>\${PGPASS:-${P}}</password>`,
+    `<password>\${PGPASS:-"${S}"}</password>`,
+    `<string name="api_key">\${PREFIX:-dev}${P}</string>`,
+    // Entre aspas o valor vai ate as aspas que o fecham: "." depois da chave nao encerra a leitura, um par de chaves
+    // dentro do valor padrao nao fecha a referencia, e com aspas escapadas a barra nao escapa mais nada.
+    `password: "\${A:-"x"}.${S}"`,
+    `password: "\${A:-"{x}"}${S}"`,
+    'password: "${PGPASS:-"{}abcdefghijklmnopqr"}"',
+    `{${B}"password${B}": ${B}"\${A:-${B}"dev${B}"}${S}${B}${B}"}`,
+    `password: "\${A:-"x"}Correct${B}"HorseBattery!1234"`,
+    // Uma chave escapada dentro do valor padrao nao fecha a referencia.
+    `API_KEY=\${A:-Correct${B}}HorseBattery1234}`,
+    `API_KEY=\${A:-x${B}}y}${P}`,
+    // Valor padrao entre aspas escapadas: a regra e a do valor entre aspas.
+    `DB_PASSWORD=\${PGPASS:-${B}"Correct-Horse-Battery-Staple!${B}"}`,
+    `DB_PASSWORD=\${PGPASS:-${B}"Abcdefghij123456${B}"}`,
+    // Um "$" escapado e texto, nao o comeco de uma referencia.
+    `API_KEY=abcdefghijklmnop12${B}\${X}`,
+    // Aspas escapadas fora de um valor entre aspas contam como em qualquer valor sem aspas.
+    `API_KEY=.campo_v20123456789${B}"\${VAR}`,
+    // Oito niveis, com o valor padrao entre aspas no mais interno.
+    `DB_PASSWORD=${'${a:-'.repeat(7)}\${b:-"${S}"}${'}'.repeat(7)}`,
+    // Sem aspas o valor acaba no primeiro espaco, e as chaves ainda abertas contam como fechadas ali.
+    `PASSWORD=\${PGPASS:-${P} outro}`,
+    `PASSWORD=\${PGPASS:-"${S}" outro}`,
+    `PASSWORD=\${A:-\${B:-dev}${P} outro}`,
+    // Alem do limite de niveis, ou num elemento XML sem as chaves fechadas: vale o texto logo depois delas.
+    `<password>\${PGPASS:-${P}</password>`,
+    `PASSWORD=${'${a:-'.repeat(9)}${P}`,
+    `PASSWORD=${'${a:-'.repeat(9)}${P}${'}'.repeat(9)}`,
+  ]) {
+    assert.deepEqual(findSecrets(`rode com ${text} e me diga o erro`), ['atribuicao de segredo'], text);
+  }
+  // O fim do texto tambem fecha as chaves de um valor sem aspas. Entre aspas, sem as aspas que fecham o valor, nada e
+  // lido, como em qualquer valor entre aspas.
+  assert.deepEqual(findSecrets('PASSWORD=${PGPASS:-abcdefghijklmnopq123'), ['atribuicao de segredo']);
+  assert.deepEqual(findSecrets('PASSWORD=${PGPASS:-"abcdefghijklmnopq-xyz"'), ['atribuicao de segredo']);
+  assert.deepEqual(findSecrets(`password: "\${PGPASS:-${S}`), []);
+  assert.deepEqual(findSecrets(`password: "\${PGPASS:-${S}}`), []);
+  for (const text of [
+    // Valor padrao entre aspas curto, vazio, que e outra referencia, um endereco ou um comando.
+    'DB_PASSWORD=${PGPASS:-"postgres"}',
+    'DB_PASSWORD=${PGPASS:-""}',
+    'DB_PASSWORD="${PGPASS:-"postgres"}"',
+    'DB_PASSWORD=${PGPASS:-"$OTHER_PASSWORD_VALUE_V2_X"}',
+    'DB_PASSWORD=${PGPASS:-"${OTHER_PASSWORD_VALUE_V2_X}"}',
+    'PASSWORD=${DATABASE_URL:-postgres://localhost:5432/app_db_v2}',
+    'PASSWORD=${DATABASE_URL:-"postgres://localhost:5432/app_db_v2"}',
+    'TOKEN=${GITHUB_TOKEN:-$(gh-auth-token-helper-v2)}',
+    'TOKEN=${GITHUB_TOKEN:-"$(gh auth token --hostname github.com)"}',
+    // Valor padrao entre aspas com 19 caracteres: as aspas nao entram na conta.
+    'password: "${PGPASS:-"{}abcdefghijklmnopq"}"',
+    // Marcador de exemplo depois da referencia, e caminho dentro de chaves que nao se fecham antes de um espaco.
+    'password: "${PGPASS:-"dev"}<your-password-with-20-chars-123>"',
+    'PASSWORD=${A:-${HOME}/secrets/prod-db-password-v2 fallback}',
+    // Frase com espacos: o mesmo limite do valor entre aspas.
+    'DB_PASSWORD=${PGPASS:-"Correct Horse Battery 1234"}',
+    'password_hint: "${APP_NAME}Use-your-2024-corporate-login to sign in"',
+    'password_hint: "${HINT:-Use-your-2024-corporate-login to sign in}"',
+    // Caminho depois da chave onde vale a leitura antiga: num elemento XML e alem do limite de niveis.
+    '<password>${SECRETS_DIR}/db-password-file-v2.txt</password>',
+    `PASSWORD=${'${a:-'.repeat(9)}\${HOME}/secrets/prod-db-password-v2${'}'.repeat(9)}`,
+    // O "$" que abre a referencia seguinte nao entra na conta do texto antes dela.
+    'PASSWORD=$SECRETS_DIRECTORY_V2/${NAME}',
+    'PASSWORD=${VAR}$OTHER_PASSWORD_V20123456789/${PREFIX:-dev}',
+    'PASSWORD=abcdefghij.campo_v2${VAR}',
+    // Caminho ou campo depois da chave, como em $VAR/caminho, tambem dentro de um valor padrao.
+    'TOKEN_FILE=${TOKEN_FILE:-${HOME}/.config/app/token-v2.json}',
+    'TOKEN_FILE=${CONFIG_FILE:-${HOME}/.config/app/token-v2.json}',
+    'TOKEN_FILE=${CONFIG_FILE:-$HOME/.config/app/token-v2.json}',
+    'TOKEN_FILE=${CONFIG_FILE:-${APP_CONFIG}.token_v2_file_name_long}',
+    'TOKEN_FILE=${XDG_CONFIG_HOME:-$HOME/.config}/app/token-v2.json',
+    'TOKEN_FILE=${TMPDIR:-/tmp}/token-cache-v2-session.json',
+    'token_endpoint=${ISSUER}/oauth2/v2.0/token?api-version=1',
+    // So referencias, de um tipo e de outro, lado a lado.
+    'PASSWORD=${PREFIX_V2}%DATABASE_PASSWORD_VALUE_V2%',
+    'PASSWORD=%DATABASE_PASSWORD_VALUE_V2%${SUFFIX_V2:-dev}',
+    // O que sobra sem as referencias e curto, ou nao tem letra e digito.
+    'API_KEY=${PREFIX:-dev}-${SUFFIX:-local}',
+    'API_KEY=dev-${ENVIRONMENT_NAME_V2}-key',
+    'API_KEY=${PREFIX:-dev}abcdefghijklmn12',
+    'API_KEY=${PREFIX:-dev}abcdefghijklmnopqrstu',
+    'PASSWORD=${A:-1234}567890123456789012',
+    // Texto de modelo em JavaScript: expressoes dentro de ${...} nao sao valor padrao.
+    'const token = `${header}.${payload}.${signature}`;',
+    "apiKey: `${API_KEY_PREFIX}_${randomBytes(16).toString('hex')}`",
+    'password: `${user.password}`',
+    // Elemento XML: so conta com a tag de fechamento logo depois do valor.
+    '<password>${PGPASS:-postgres}</password>',
+    `<password>\${PGPASS:-${P}} sem fechamento`,
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+});
+
 test('atribuicao: operadores compostos, nome como indice, anotacao de tipo, seta e elemento XML', () => {
   for (const text of [
     // Operadores de atribuicao de Go, Makefile, Ruby e JavaScript.
@@ -654,6 +797,16 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     'tags em serie no valor': `password: "${'<a>'.repeat(size / 3)}"`,
     'tags aninhadas no valor': `password: "${'<'.repeat(size / 2)}${'>'.repeat(size / 2)}"`,
     'colchetes aninhados no valor': `password: "${'['.repeat(size / 2)}${']'.repeat(size / 2)}"`,
+    'referencias em serie entre aspas sem fim': `password="${'${a}'.repeat(size / 4)}`,
+    'referencias com caminho em serie': `password=${'${a}/'.repeat(size / 5)}`,
+    'texto e referencia em serie': `password=${'ab${a}'.repeat(size / 6)}`,
+    'chaves abertas em serie': `password=\${${'{'.repeat(size)}`,
+    'valor padrao entre aspas em serie': `password=${'${a:-"'.repeat(size / 6)}`,
+    'atribuicoes entre aspas com chaves em serie': 'token="${a:-'.repeat(size / 12),
+    'atribuicoes entre aspas dentro de chaves': `password="\${a,${`token='x,token="y,`.repeat(size / 18)}`,
+    'aspas alternadas em serie': `token='x,token="y,`.repeat(size / 18),
+    'aspas escapadas em serie': `token=${B}"x,token=${B}'y,`.repeat(size / 20),
+    'pares de chaves soltos no valor padrao': `password=\${a-${'{}'.repeat(size / 2)}}`,
   };
   for (const [name, text] of Object.entries(inputs)) {
     const started = process.hrtime.bigint();
@@ -661,8 +814,11 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     const ms = Number(process.hrtime.bigint() - started) / 1e6;
     assert.ok(ms < 2000, `${name}: ${ms.toFixed(0)} ms para ${text.length} caracteres`);
   }
-  // Referencias aninhadas alem do limite de niveis: a busca nao recomeca a cada nivel, e o que sobra e julgado.
+  // Referencias aninhadas alem do limite de niveis, ou chaves que nao se fecham: a busca nao recomeca a cada nivel, e o
+  // que sobra e julgado.
   for (const [name, text] of Object.entries({
+    'chaves sem fim entre aspas': `password="\${${'a'.repeat(size)}"`,
+    'valor padrao aninhado com escape entre aspas': `password="\${a}${`${B}\${a-`.repeat(size / 5)}"`,
     'valor padrao em serie entre aspas': `password: "${'${a:-'.repeat(size / 5)}"`,
     'valor padrao aninhado e fechado': `password: "${'${a:-'.repeat(size / 6)}${'}'.repeat(size / 6)}"`,
   })) {
@@ -682,6 +838,9 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
   assert.deepEqual(findSecrets(`${'token: a | '.repeat(size / 11)} token: str = "CorrectHorseBattery!1234"`), ['atribuicao de segredo']);
   assert.deepEqual(findSecrets(`password=${'%a%'.repeat(size / 3)}CorrectHorseBattery1234`), ['atribuicao de segredo']);
   assert.deepEqual(findSecrets(`password: "${'${a}'.repeat(size / 4)}CorrectHorseBattery!1234${'${a}'.repeat(size / 4)}"`), ['atribuicao de segredo']);
+  assert.deepEqual(findSecrets(`password=${'${a}'.repeat(size / 4)}CorrectHorseBattery1234`), ['atribuicao de segredo']);
+  assert.deepEqual(findSecrets(`password=${'ab${a}'.repeat(size / 6)}1`), ['atribuicao de segredo']);
+  assert.deepEqual(findSecrets(`password="${'${a}'.repeat(size / 4)}\${b:-"CorrectHorseBattery!1234"}"`), ['atribuicao de segredo']);
 });
 
 test('a requisicao leva tarefa, nomes de arquivos e perguntas tipadas, nunca o conteudo dos arquivos', () => {
