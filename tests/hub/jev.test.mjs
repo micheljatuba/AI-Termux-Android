@@ -233,6 +233,12 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
     'clone de https://usuario:senha@git.exemplo.dev/repo.git',
     'redis+tls://fila:pw@10.0.0.5:6379',
     'x1.2://a:b@c',
+    // O esquema nao distingue maiusculas de minusculas.
+    'HTTPS://user:ExampleCredential0123456789@example.com',
+    'HTTPS://a:b@c',
+    'Postgres://app:s3nh4@db.exemplo.dev/app',
+    'Git+SSH://deploy:pw@git.exemplo.dev/repo.git',
+    'X1.2://a:b@c',
   ]) {
     assert.deepEqual(findSecrets(text), ['credencial em URL'], text);
   }
@@ -242,7 +248,7 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
     'ssh://git@exemplo.dev/repo.git', // usuario sem senha
     'envie para contato:vendas@exemplo.dev', // nao e endereco com esquema
     '1://a:b@c', // esquema sem letra
-    'HTTPS://a:b@c', // o esquema e em minusculas, como antes
+    'HTTPS://EXEMPLO.DEV:8443/CAMINHO', // em maiusculas, porta continua nao sendo senha
     '://a:b@c',
     'http://a b:c@d', // espaco interrompe
   ]) {

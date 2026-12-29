@@ -120,7 +120,10 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   frente de decisao) ate ser reiniciado; o instalador, `ia web start`,
   `ia web status` e `ia typesafe configurar` avisam, comparando o codigo
   instalado com o que o painel carregou ao subir. Ele nao e reiniciado
-  sozinho, porque isso encerraria as sessoes de agente abertas;
+  sozinho, porque isso encerraria as sessoes de agente abertas. Se uma
+  atualizacao trocar arquivos enquanto o painel sobe, nao da para saber qual
+  codigo ele carregou: o painel fica marcado como desatualizado ate ser
+  reiniciado;
 - a lista de modelos permitidos (`ia orquestrar modelos`) vale em todos os
   modos, no terminal e no painel: agente com lista nunca roda no modelo padrao
   da conta, e o navegador nao consegue mudar a lista;

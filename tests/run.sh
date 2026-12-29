@@ -597,6 +597,44 @@ fi
 assert_equal "$(< "$panel_state/web/painel.build")" "$panel_build_js" 'records the build again after the restart'
 panel_stopped="$(run_panel_webui stop painel)"
 [[ ! -e "$panel_state/web/painel.build" ]] || fail_test 'stopping the panel left its build record behind'
+# Uma atualizacao troca arquivos enquanto o painel sobe: o processo ja carregou o codigo antigo. Gravar a identidade
+# do codigo novo esconderia o aviso, entao nada e gravado e o painel fica marcado como desatualizado.
+race_bin="$test_root/race-bin"
+race_done="$test_root/race-done"
+real_curl="$(PATH="$real_path" command -v curl)"
+mkdir -p "$race_bin"
+# O painel so responde depois de carregar os modulos: a "atualizacao" entra logo apos a primeira resposta.
+cat > "$race_bin/curl" <<EOF
+#!/usr/bin/env bash
+if [[ ! -e "$race_done" ]] && "$real_curl" --fail --silent --max-time 2 --output /dev/null "\${@: -1}"; then
+    printf '\n// atualizacao no meio da subida\n' >> "$panel_state/hub/jev.mjs"
+    : > "$race_done"
+fi
+exec "$real_curl" "\$@"
+EOF
+chmod +x "$race_bin/curl"
+# Registro deixado por um painel que morreu sem "stop": tambem nao pode sobrar.
+printf '%s\n' "$panel_build_js" > "$panel_state/web/painel.build"
+race_out="$(cd "$panel_work" && env HOME="$panel_home" PATH="$race_bin:$real_path" TERMUX_AI_PANEL_PORT="$panel_port" \
+    TERMUX_AI_PANEL_TTYD_PORT="$panel_ttyd_port" bash "$panel_state/webui.sh" start painel)"
+[[ -e $race_done ]] || fail_test 'the update during the panel start was not simulated'
+[[ ! -e "$panel_state/web/painel.build" ]] || fail_test 'a panel that started during an update recorded the new code as its own'
+grep -Fq 'Aviso: os arquivos do painel mudaram enquanto ele subia' <<< "$race_out" \
+    || fail_test "a start during an update did not warn: $race_out"
+grep -Fq 'ia web stop && ia web start' <<< "$race_out" || fail_test 'the warning about the update during the start does not say how to restart'
+grep -Fxq "Painel: $panel_url" <<< "$race_out" || fail_test 'the panel started during an update lost its link'
+grep -Fq "$panel_note" <<< "$(run_panel_webui status)" || fail_test 'the overview does not mark the panel started during an update'
+grep -Fq "$panel_notice" <<< "$(run_panel_webui aviso-atualizacao)" || fail_test 'the installer check did not warn about the panel started during an update'
+# Mesmo com o codigo de volta ao que era, nao ha registro do que o processo carregou: so o reinicio limpa o aviso.
+update_out="$(HOME="$panel_home" PATH="$real_path" bash "$setup_script" install-assets "$project_root")"
+grep -Fq "$panel_notice" <<< "$update_out" || fail_test "the panel started during an update was cleared without a restart: $update_out"
+run_panel_webui stop painel > /dev/null
+restart_out="$(run_panel_webui start painel)"
+if grep -Fq 'Aviso:' <<< "$restart_out"; then
+    fail_test "a clean restart after the update still warned: $restart_out"
+fi
+assert_equal "$(< "$panel_state/web/painel.build")" "$panel_build_js" 'records the build after a clean restart'
+run_panel_webui stop painel > /dev/null
 assert_equal "$(run_panel_webui status painel)" 'painel parado' 'reports the stopped panel'
 assert_equal "$(panel_status_code "$panel_url")" 000 'stops answering after the panel stops'
 

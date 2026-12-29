@@ -86,10 +86,11 @@ function assignedSecret(text) {
 const URL_USERINFO = /[^/\s:@]+:[^/\s@]+@/y;
 function urlCredential(text) {
   for (let at = text.indexOf('://'); at !== -1; at = text.indexOf('://', at + 3)) {
-    // O esquema e [a-z][a-z0-9+.-]*: andando para tras, a primeira letra minuscula encontrada o confirma.
+    // O esquema e letra seguida de letras, digitos, "+", "." ou "-", em maiusculas ou minusculas (HTTPS:// e o mesmo
+    // endereco que https://): andando para tras, a primeira letra encontrada o confirma.
     let scheme = at - 1;
     while (scheme >= 0 && /[0-9+.-]/.test(text[scheme])) scheme -= 1;
-    if (scheme < 0 || !/[a-z]/.test(text[scheme])) continue;
+    if (scheme < 0 || !/[A-Za-z]/.test(text[scheme])) continue;
     URL_USERINFO.lastIndex = at + 3;
     if (URL_USERINFO.test(text)) return true;
   }

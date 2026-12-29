@@ -220,6 +220,25 @@ panel_outdated() {
     [[ $recorded != "$current" ]]
 }
 
+# Grava a identidade do codigo com que o painel subiu. Ela e lida antes de o processo iniciar e conferida de novo
+# depois que ele responde: se uma atualizacao trocou arquivos nesse meio, nao da para saber qual codigo o processo
+# carregou, e gravar a identidade nova esconderia o aviso de painel desatualizado. Sem registro, o painel e tratado
+# como desatualizado ate ser reiniciado. Retorna 1 so quando o codigo mudou durante a subida.
+record_panel_build() {
+    local before="$1" after
+    rm -f -- "$panel_build_file" "$panel_build_file.next"
+    after="$(panel_build)" || after=''
+    if [[ $before != "$after" ]]; then
+        return 1
+    fi
+    if [[ -n $before ]]; then
+        if ! printf '%s\n' "$before" > "$panel_build_file.next" || ! mv -f -- "$panel_build_file.next" "$panel_build_file"; then
+            rm -f -- "$panel_build_file" "$panel_build_file.next"
+        fi
+    fi
+    return 0
+}
+
 # Nao reinicia sozinho: parar o painel encerra as sessoes de agente abertas nele.
 panel_outdated_notice() {
     printf '%s\n' \
@@ -233,7 +252,7 @@ drop_panel_ttyd() {
 }
 
 start_panel() {
-    local token hub_file was_active=0
+    local token hub_file was_active=0 build_before=''
     command -v node >/dev/null 2>&1 || fail 'node nao encontrado no Linux. Execute novamente bash install.sh no Termux.'
     command -v ttyd >/dev/null 2>&1 || fail 'ttyd nao encontrado no Linux. Execute novamente bash install.sh no Termux.'
     for hub_file in server.mjs index.html attach.sh tmux.conf; do
@@ -253,6 +272,9 @@ start_panel() {
         ttyd -i 127.0.0.1 -p "$panel_ttyd_port" -W -a -b "/$token/t" -m 0 -O \
         -t fontSize=14 -t 'theme={"background":"#0d1117","foreground":"#e6edf3","cursor":"#58a6ff"}' \
         -t disableLeaveAlert=true bash "$hub_dir/attach.sh"
+    if (( ! was_active )); then
+        build_before="$(panel_build)" || build_before=''
+    fi
     if ! TERMUX_AI_HUB_ROOT="$PWD" TERMUX_AI_HUB_PORT="$panel_port" TERMUX_AI_HUB_TTYD_PORT="$panel_ttyd_port" \
         start_service painel "$panel_pattern" "$panel_port" node "$hub_dir/server.mjs"; then
         drop_panel_ttyd
@@ -272,8 +294,10 @@ start_panel() {
         if panel_outdated; then
             panel_outdated_notice
         fi
-    elif ! panel_build > "$panel_build_file.next" || ! mv -f -- "$panel_build_file.next" "$panel_build_file"; then
-        rm -f -- "$panel_build_file" "$panel_build_file.next"
+    elif ! record_panel_build "$build_before"; then
+        printf '%s\n' \
+            'Aviso: os arquivos do painel mudaram enquanto ele subia (uma atualizacao em andamento?); nao da para saber qual versao ele carregou.' \
+            'Quando a atualizacao terminar, reinicie: ia web stop && ia web start'
     fi
     printf 'Painel: %s\n' "$(panel_url "$token")"
 }
