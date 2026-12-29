@@ -523,9 +523,7 @@ test('API de execuções: iniciar, acompanhar por revisão, enviar o resultado e
     await env.api('POST', `/api/runs/${id}/send`, { body: { name: 'ia-claude-1', enter: true } });
     assert.equal(env.sessions.calls.at(-1)[3].enter, true);
 
-    // A execucao aparece como concluida um instante antes de terminar de gravar o resultado. So depois disso ela
-    // recusa o cancelamento e aceita ser apagada; num disco lento, esse instante e maior que as chamadas acima.
-    await waitUntil(async () => (await env.api('POST', `/api/runs/${id}/cancel`)).status === 409, { message: 'a execução concluída deveria recusar o cancelamento' });
+    assert.equal((await env.api('POST', `/api/runs/${id}/cancel`)).status, 409);
     assert.equal((await env.api('DELETE', `/api/runs/${id}`)).status, 200);
     assert.equal((await env.api('GET', `/api/runs/${id}`)).status, 404);
     assert.equal((await env.api('GET', '/api/runs/..%2f..%2fetc')).status, 404);

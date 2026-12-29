@@ -15,6 +15,7 @@ import {
   runHeadless,
 } from '../../scripts/hub/orchestrator.mjs';
 import { HubError } from '../../scripts/hub/util.mjs';
+import { waitUntil } from './helpers.mjs';
 
 const ALL = ['copilot', 'claude', 'codex', 'agy', 'opencode', 'hermes'];
 const POSIX = process.platform !== 'win32';
@@ -696,6 +697,192 @@ test('histórico: remover, limites de ids e runs ativas protegidas', async () =>
     await assert.rejects(env.orchestrator.get(run.id), (error) => error.status === 404);
     await assert.rejects(env.orchestrator.get('../../etc/passwd'), (error) => error.status === 404);
     await assert.rejects(env.orchestrator.remove('..'), (error) => error.status === 404);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('cancelar e apagar seguem o estado da execucao enquanto o resultado e gravado', async () => {
+  // Gravacao lenta do resultado (armazenamento de celular): a execucao ja aparece como concluida, mas a gravacao
+  // final so termina quando o teste deixa. Como a gravacao de verdade, esta le o estado quando comeca.
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const saved = [];
+  const saveRun = async (folder, run) => {
+    const snapshot = structuredClone(run);
+    if (snapshot.status !== 'running') await gate;
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, 'run.json'), JSON.stringify(snapshot));
+    saved.push(snapshot.status);
+  };
+  const env = await setup({ claude: () => ok('a'), copilot: () => ok('b') }, { saveRun });
+  try {
+    const finished = [];
+    env.orchestrator.on('finish', (run) => finished.push(run.id));
+    const run = env.orchestrator.start({ mode: 'compare', prompt: 'x', dir: env.work, agents: ['claude', 'copilot'] });
+    await assert.rejects(env.orchestrator.remove(run.id), (error) => error.status === 409 && /Cancele a execução/.test(error.message));
+    await waitUntil(() => run.status === 'done', { message: 'a execução deveria terminar' });
+
+    // Concluida, com o resultado ainda sendo gravado: nao ha mais o que cancelar.
+    assert.equal((await env.orchestrator.get(run.id)).status, 'done', 'enquanto grava, a execucao e lida da memoria');
+    assert.throws(() => env.orchestrator.cancel(run.id), (error) => error instanceof HubError && error.status === 409 && /já terminou/.test(error.message));
+    assert.equal(run.status, 'done', 'o cancelamento recusado nao muda o resultado');
+
+    // Apagar nao e recusado com "cancele antes": espera a gravacao terminar e so entao apaga.
+    let removed = false;
+    const removal = env.orchestrator.remove(run.id).then(() => {
+      removed = true;
+    });
+    await sleep(30);
+    assert.equal(removed, false, 'apagar espera a gravacao do resultado');
+    assert.deepEqual(finished, []);
+    assert.equal((await env.orchestrator.get(run.id)).status, 'done', 'e ate la a execucao continua la');
+    release();
+    await removal;
+    assert.deepEqual(finished, [run.id], 'a execucao terminou de vez antes de ser apagada');
+    assert.equal(saved.at(-1), 'done', 'o resultado foi gravado antes');
+    assert.equal(env.orchestrator.list().length, 0);
+    await assert.rejects(env.orchestrator.get(run.id), (error) => error.status === 404);
+    await sleep(30);
+    assert.ok(!(await readdir(env.runsDir)).includes(run.id), 'a pasta apagada nao reaparece');
+  } finally {
+    release();
+    await env.cleanup();
+  }
+});
+
+test('apagar uma execucao concluida nao depende de quem escuta o fim dela', async () => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const saveRun = async (folder, run) => {
+    const snapshot = structuredClone(run);
+    if (snapshot.status !== 'running') await gate;
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, 'run.json'), JSON.stringify(snapshot));
+  };
+  const env = await setup({ claude: () => ok('a'), copilot: () => ok('b') }, { saveRun });
+  try {
+    // Um ouvinte com defeito faz o fim da execucao falhar depois de o resultado estar gravado.
+    env.orchestrator.on('finish', () => {
+      throw new Error('ouvinte com defeito');
+    });
+    const run = env.orchestrator.start({ mode: 'compare', prompt: 'x', dir: env.work, agents: ['claude', 'copilot'] });
+    await waitUntil(() => run.status === 'done', { message: 'a execução deveria terminar' });
+    const removal = env.orchestrator.remove(run.id);
+    release();
+    await removal;
+    assert.ok(!(await readdir(env.runsDir)).includes(run.id));
+    assert.equal(env.orchestrator.list().length, 0);
+  } finally {
+    release();
+    await env.cleanup();
+  }
+});
+
+test('gravacoes da mesma execucao: uma por vez, na ordem, e o resultado nunca fica por baixo de um estado antigo', async () => {
+  // As duas primeiras gravacoes (estado "em andamento") sao lentas, e cada uma so termina quando o teste deixa. Os
+  // agentes respondem enquanto elas estao em curso, entao sempre ha um pedido novo chegando com uma gravacao aberta.
+  const gates = [];
+  const begun = [];
+  for (let index = 0; index < 2; index += 1) {
+    let release;
+    let mark;
+    gates.push({ done: new Promise((resolve) => (release = resolve)), release: () => release() });
+    begun.push({ seen: new Promise((resolve) => (mark = resolve)), mark: () => mark() });
+  }
+  const calls = [];
+  let inFlight = 0;
+  let peak = 0;
+  // Como a gravacao de verdade, esta le o estado quando comeca.
+  const saveRun = async (folder, run) => {
+    const snapshot = structuredClone(run);
+    const order = calls.push(snapshot.status);
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    try {
+      if (order <= 2) {
+        begun[order - 1].mark();
+        await gates[order - 1].done;
+      }
+      await mkdir(folder, { recursive: true });
+      await writeFile(path.join(folder, 'run.json'), JSON.stringify(snapshot));
+    } finally {
+      inFlight -= 1;
+    }
+  };
+  const env = await setup(
+    {
+      // Responde com a primeira gravacao em curso: o progresso entra na fila, atras dela.
+      claude: async () => {
+        await begun[0].seen;
+        return ok('a');
+      },
+      // Responde com a segunda em curso: outro pedido entra na fila.
+      copilot: async () => {
+        await begun[1].seen;
+        return ok('b');
+      },
+      // Responde por ultimo: o pedido de gravar o resultado encontra essa fila ja formada.
+      codex: async () => {
+        await begun[1].seen;
+        await sleep(20);
+        return ok('c');
+      },
+    },
+    { saveRun, persistDelayMs: 0 },
+  );
+  try {
+    const run = env.orchestrator.start({ mode: 'compare', prompt: 'x', dir: env.work, agents: ['claude', 'copilot', 'codex'] });
+    // O temporizador da gravacao nao segura o processo sozinho; a espera abaixo e que o mantem rodando.
+    await waitUntil(() => run.steps[0]?.status === 'done', { message: 'o primeiro agente deveria responder' });
+    await sleep(20);
+    assert.deepEqual(calls, ['running'], 'a segunda gravacao nao comeca enquanto a primeira nao termina');
+
+    gates[0].release();
+    await waitUntil(() => run.status === 'done', { message: 'a execução deveria terminar' });
+    await sleep(20);
+    assert.deepEqual(calls, ['running', 'running'], 'nem a terceira enquanto a segunda nao termina');
+    assert.equal((await env.orchestrator.get(run.id)).status, 'done', 'o resultado ja existe, lido da memoria');
+
+    gates[1].release();
+    await env.orchestrator.wait(run.id);
+    // Cinco pedidos (inicio, tres respostas e o resultado) e tres gravacoes: a que esperava na fila ja leva o resultado.
+    assert.deepEqual(calls, ['running', 'running', 'done']);
+    assert.equal(peak, 1, 'uma gravacao por vez');
+    const onDisk = JSON.parse(await readFile(path.join(env.runsDir, run.id, 'run.json'), 'utf8'));
+    assert.equal(onDisk.status, 'done', 'no disco fica o resultado, e nao o estado antigo');
+    assert.deepEqual(onDisk.steps.map((step) => step.output), ['a', 'b', 'c']);
+    assert.equal((await env.orchestrator.get(run.id)).status, 'done');
+    assert.equal(env.orchestrator.writes.size, 0, 'a fila de gravacoes nao guarda execucoes terminadas');
+  } finally {
+    for (const gate of gates) gate.release();
+    await env.cleanup();
+  }
+});
+
+test('gravacao que falha nao trava as seguintes nem a execucao', async () => {
+  let failures = 0;
+  const saveRun = async (folder, run) => {
+    if (run.status === 'running') {
+      failures += 1;
+      throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+    }
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, 'run.json'), JSON.stringify(run));
+  };
+  const env = await setup({ claude: () => sleep(30).then(() => ok('a')), copilot: () => ok('b') }, { saveRun, persistDelayMs: 0 });
+  try {
+    const run = env.orchestrator.start({ mode: 'compare', prompt: 'x', dir: env.work, agents: ['claude', 'copilot'] });
+    await env.orchestrator.wait(run.id);
+    assert.ok(failures >= 1, 'houve gravacao de progresso, e ela falhou');
+    assert.equal(run.status, 'done');
+    assert.equal(JSON.parse(await readFile(path.join(env.runsDir, run.id, 'run.json'), 'utf8')).status, 'done');
+    await env.orchestrator.remove(run.id);
+    assert.ok(!(await readdir(env.runsDir)).includes(run.id));
   } finally {
     await env.cleanup();
   }

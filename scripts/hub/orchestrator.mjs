@@ -473,6 +473,12 @@ export function normalizeSpec(spec, installed) {
   return { prompt, options };
 }
 
+// Grava o estado de uma execucao na pasta dela.
+async function saveRunFile(folder, run) {
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  await writeJsonAtomic(path.join(folder, 'run.json'), run);
+}
+
 export class Orchestrator extends EventEmitter {
   constructor({
     dir,
@@ -480,6 +486,7 @@ export class Orchestrator extends EventEmitter {
     installedAgents = () => describeAgents().filter((agent) => agent.installed && agent.orchestrable).map((agent) => agent.id),
     maxParallel = 4,
     persistDelayMs = 700,
+    saveRun = saveRunFile,
   }) {
     super();
     this.dir = dir;
@@ -487,10 +494,12 @@ export class Orchestrator extends EventEmitter {
     this.installedAgents = installedAgents;
     this.semaphore = new Semaphore(maxParallel);
     this.persistDelayMs = persistDelayMs;
+    this.saveRun = saveRun;
     this.active = new Map();
     this.controllers = new Map();
     this.completions = new Map();
     this.timers = new Map();
+    this.writes = new Map();
     this.index = new Map();
   }
 
@@ -618,15 +627,23 @@ export class Orchestrator extends EventEmitter {
     return this.completions.get(id) ?? Promise.resolve();
   }
 
+  // Em andamento neste processo. Entre o resultado e o fim da gravacao dele a execucao continua em "active" (e de la
+  // que ela e lida), mas ja terminou: cancelar e apagar seguem o estado que a pessoa ve.
+  #running(id) {
+    return this.active.get(id)?.status === 'running';
+  }
+
   cancel(id) {
     const controller = this.controllers.get(id);
-    if (!controller) throw new HubError(409, 'A execução já terminou');
+    if (!controller || !this.#running(id)) throw new HubError(409, 'A execução já terminou');
     controller.abort();
   }
 
   async remove(id) {
     if (!RUN_ID.test(id)) throw new HubError(404, 'Execução não encontrada');
-    if (this.active.has(id)) throw new HubError(409, 'Cancele a execução antes de apagar');
+    if (this.#running(id)) throw new HubError(409, 'Cancele a execução antes de apagar');
+    // Terminou, mas o resultado ainda pode estar sendo gravado: espera a gravacao, que recriaria a pasta apagada.
+    await this.wait(id).catch(() => {});
     await rm(path.join(this.dir, id), { recursive: true, force: true });
     this.index.delete(id);
   }
@@ -656,10 +673,25 @@ export class Orchestrator extends EventEmitter {
     }
   }
 
-  async #persist(run) {
-    const folder = path.join(this.dir, run.id);
-    await mkdir(folder, { recursive: true, mode: 0o700 });
-    await writeJsonAtomic(path.join(folder, 'run.json'), run);
+  // Para cada execucao, uma gravacao por vez e na ordem dos pedidos. Duas ao mesmo tempo podiam terminar fora de
+  // ordem, com um estado antigo por cima do resultado, e uma gravacao atrasada podia recriar a pasta de uma execucao
+  // ja apagada. O estado e lido quando a gravacao comeca: o pedido que chega com outra ainda na fila e atendido por
+  // ela, entao a fila nunca passa de uma gravacao em andamento e uma esperando.
+  #persist(run) {
+    const slot = this.writes.get(run.id) ?? { tail: Promise.resolve(), queued: null };
+    if (slot.queued) return slot.queued;
+    const write = slot.tail.then(() => {
+      slot.queued = null;
+      return this.saveRun(path.join(this.dir, run.id), run);
+    });
+    const tail = write.catch(() => {});
+    slot.queued = write;
+    slot.tail = tail;
+    this.writes.set(run.id, slot);
+    tail.then(() => {
+      if (slot.tail === tail) this.writes.delete(run.id);
+    });
+    return write;
   }
 
   #changed(run, { immediate = false } = {}) {
