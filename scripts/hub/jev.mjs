@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { withFileLock, writePrivateAtomic } from './util.mjs';
+import { HubError, withFileLock, writePrivateAtomic } from './util.mjs';
 
 export const DEFAULT_BASE_URL = 'https://api.typesafe.ai';
 export const DEFAULT_MODEL = 'jev-latest';
@@ -324,29 +324,63 @@ async function ensurePrivateDir(dir) {
   await chmod(dir, 0o700);
 }
 
-export async function saveJevConfig(state, changes) {
+// So grava a configuracao; quem chama ja segura a trava (jevChange).
+async function writeSavedConfig(files, changes) {
+  // Um arquivo ilegivel ou corrompido e substituido por inteiro: e assim que "ia typesafe ativar" o conserta.
+  const { saved: current } = await readSavedConfig(files.config);
+  const next = { ...current, ...changes };
+  await writePrivateAtomic(files.config, `${JSON.stringify(next, null, 2)}\n`);
+  return next;
+}
+
+// Toda alteracao da chave ou da configuracao acontece sob a mesma trava, uma por vez entre processos. Quem le, altera
+// e grava nao se intercala com outra mudanca ("ativar" num terminal e outra noutro), e os comandos que mexem na chave
+// e na configuracao mudam as duas dentro da mesma trava: "esquecer" nunca termina com uma chave que outro terminal
+// gravou no meio do caminho, nem "configurar" com a frente ativa e sem chave.
+async function jevChange(state, work) {
   const files = jevPaths(state);
   await ensurePrivateDir(files.dir);
-  // Le, altera e grava sob a mesma trava: "ativar" num terminal e outra mudanca noutro nao se sobrepoem.
-  return withFileLock(files.config, async () => {
-    // Um arquivo ilegivel ou corrompido e substituido por inteiro: e assim que "ia typesafe ativar" o conserta.
-    const { saved: current } = await readSavedConfig(files.config);
-    const next = { ...current, ...changes };
-    await writePrivateAtomic(files.config, `${JSON.stringify(next, null, 2)}\n`);
-    return next;
-  });
+  return withFileLock(files.config, () => work(files));
+}
+
+export function saveJevConfig(state, changes) {
+  return jevChange(state, (files) => writeSavedConfig(files, changes));
+}
+
+function validKey(key) {
+  const value = String(key ?? '').trim();
+  if (!KEY_PATTERN.test(value)) throw new Error('Chave invalida: cole a chave de API criada em console.typesafe.ai');
+  return value;
 }
 
 export async function saveJevKey(state, key) {
-  const value = String(key ?? '').trim();
-  if (!KEY_PATTERN.test(value)) throw new Error('Chave invalida: cole a chave de API criada em console.typesafe.ai');
-  const files = jevPaths(state);
-  await ensurePrivateDir(files.dir);
-  await writePrivateAtomic(files.key, `${value}\n`);
+  const value = validKey(key);
+  await jevChange(state, (files) => writePrivateAtomic(files.key, `${value}\n`));
 }
 
-export async function forgetJevKey(state) {
-  await rm(jevPaths(state).key, { force: true });
+/** "ia typesafe configurar": grava a chave e ativa a frente de decisao como uma alteracao so. */
+export async function configureJev(state, key) {
+  const value = validKey(key);
+  return jevChange(state, async (files) => {
+    await writePrivateAtomic(files.key, `${value}\n`);
+    return writeSavedConfig(files, { enabled: true });
+  });
+}
+
+/** "ia typesafe esquecer": apaga a chave e desativa a frente de decisao como uma alteracao so. */
+export function forgetJev(state) {
+  return jevChange(state, async (files) => {
+    await rm(files.key, { force: true });
+    return writeSavedConfig(files, { enabled: false });
+  });
+}
+
+/** "ia typesafe ativar": so ativa com uma chave, conferida dentro da trava (outro terminal pode estar apagando-a). */
+export function enableJev(state, { env = process.env } = {}) {
+  return jevChange(state, async (files) => {
+    if (!(await loadJevConfig({ state, env })).key) throw new HubError(400, 'Configure a chave antes: ia typesafe configurar');
+    return writeSavedConfig(files, { enabled: true });
+  });
 }
 
 /** Nomes de arquivos (relativos) da pasta, sem pastas ocultas, node_modules e nomes de credenciais. */

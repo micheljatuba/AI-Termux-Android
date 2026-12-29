@@ -2,14 +2,16 @@
 // e dois comandos ao mesmo tempo nao podem perder a alteracao um do outro nem dividir o arquivo temporario.
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { readlinkSync } from 'node:fs';
+import fsPromises, { mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { run } from '../../scripts/hub/cli.mjs';
-import { loadJevConfig, saveJevConfig } from '../../scripts/hub/jev.mjs';
+import { configureJev, enableJev, forgetJev, jevPaths, loadJevConfig, saveJevConfig, saveJevKey } from '../../scripts/hub/jev.mjs';
 import { clearModelPolicy, loadModelPolicy, updateModelPolicy, withAgentModels } from '../../scripts/hub/models.mjs';
 import { withFileLock, writePrivateAtomic } from '../../scripts/hub/util.mjs';
 import { trapRealHome } from './helpers.mjs';
@@ -264,6 +266,134 @@ test('configuracao do Jev: duas mudancas simultaneas ficam as duas gravadas', as
     assert.deepEqual(await readdir(dir), ['config.json'], 'sem trava nem temporario sobrando');
     assert.equal((await stat(path.join(dir, 'config.json'))).mode & 0o777, 0o600);
   } finally {
+    await ws.cleanup();
+  }
+});
+
+const JEV_KEY = 'ts_test_key_0123456789abcdef';
+const OTHER_KEY = 'ts_other_key_fedcba9876543210';
+const savedKey = (state) => readFile(jevPaths(state).key, 'utf8').then((text) => text.trim(), () => null);
+const jevState = async (state) => ({ key: await savedKey(state), enabled: (await loadJevConfig({ state, env: {} })).enabled });
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('chave e configuracao do Jev: configurar, esquecer e ativar esperam a trava e nao mudam nada antes dela', async () => {
+  const ws = await workspace();
+  const files = jevPaths(ws.state);
+  // Roda "change" enquanto outra alteracao segura a trava: ate ela sair, nada do que "change" faz pode aparecer.
+  const whileLocked = async (change, expected) => {
+    let settled = false;
+    let pending;
+    await withFileLock(files.config, async () => {
+      pending = change().finally(() => {
+        settled = true;
+      });
+      pending.catch(() => {});
+      await pause(120);
+      assert.equal(settled, false, 'a alteracao espera a trava');
+      assert.deepEqual(await jevState(ws.state), expected, 'nada mudou enquanto a trava era de outro');
+    });
+    return pending;
+  };
+  try {
+    await configureJev(ws.state, JEV_KEY);
+    assert.deepEqual(await jevState(ws.state), { key: JEV_KEY, enabled: true });
+    assert.equal((await stat(files.key)).mode & 0o777, 0o600);
+
+    await whileLocked(() => forgetJev(ws.state), { key: JEV_KEY, enabled: true });
+    assert.deepEqual(await jevState(ws.state), { key: null, enabled: false });
+
+    await whileLocked(() => configureJev(ws.state, OTHER_KEY), { key: null, enabled: false });
+    assert.deepEqual(await jevState(ws.state), { key: OTHER_KEY, enabled: true });
+
+    await whileLocked(() => saveJevKey(ws.state, JEV_KEY), { key: OTHER_KEY, enabled: true });
+    assert.deepEqual(await jevState(ws.state), { key: JEV_KEY, enabled: true });
+
+    await saveJevConfig(ws.state, { enabled: false });
+    await whileLocked(() => enableJev(ws.state, { env: {} }), { key: JEV_KEY, enabled: false });
+    assert.deepEqual(await jevState(ws.state), { key: JEV_KEY, enabled: true });
+
+    // Uma chave invalida para antes da trava e nao altera nada.
+    await assert.rejects(configureJev(ws.state, 'curta'), /Chave invalida/);
+    assert.deepEqual(await jevState(ws.state), { key: JEV_KEY, enabled: true });
+
+    // Ativar sem chave nao ativa; com a chave so no ambiente, ativa.
+    await forgetJev(ws.state);
+    await assert.rejects(enableJev(ws.state, { env: {} }), (error) => error.status === 400 && /Configure a chave antes/.test(error.message));
+    assert.deepEqual(await jevState(ws.state), { key: null, enabled: false });
+    await enableJev(ws.state, { env: { TYPESAFE_API_KEY: JEV_KEY } });
+    assert.deepEqual(await jevState(ws.state), { key: null, enabled: true });
+
+    await forgetJev(ws.state);
+    await configureJev(ws.state, JEV_KEY);
+    assert.deepEqual((await readdir(files.dir)).sort(), ['config.json', 'key'], 'sem trava nem temporario sobrando');
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test('ia typesafe configurar, esquecer e ativar: a chave e a configuracao mudam dentro de uma unica trava', async () => {
+  const ws = await workspace();
+  const files = jevPaths(ws.state);
+  const lock = `${files.config}.lock`;
+  const owner = () => {
+    try {
+      return readlinkSync(lock);
+    } catch {
+      return null;
+    }
+  };
+  // Observa, sem alterar, cada operacao de arquivo sobre a chave e a configuracao e quem segurava a trava na hora.
+  const seen = [];
+  const original = { rm: fsPromises.rm, rename: fsPromises.rename, readFile: fsPromises.readFile };
+  fsPromises.rm = (target, ...rest) => {
+    if (target === files.key) seen.push(['apaga chave', owner()]);
+    return original.rm(target, ...rest);
+  };
+  fsPromises.rename = (from, to) => {
+    if (to === files.key) seen.push(['grava chave', owner()]);
+    if (to === files.config) seen.push(['grava configuracao', owner()]);
+    return original.rename(from, to);
+  };
+  fsPromises.readFile = (target, ...rest) => {
+    if (target === files.key) seen.push(['le chave', owner()]);
+    return original.readFile(target, ...rest);
+  };
+  syncBuiltinESMExports();
+  const command = async (action, extraEnv = {}) => {
+    seen.length = 0;
+    let err = '';
+    const code = await run(['typesafe', action], {
+      out: { write: () => {} },
+      err: { write: (text) => (err += text) },
+      env: { TERMUX_AI_HUB_STATE: ws.state, ...extraEnv },
+      stdinIsTTY: false,
+      readSecret: async () => JEV_KEY,
+      panelCheck: async () => false,
+    });
+    assert.equal(code, 0, `${action}: ${err}`);
+    const steps = seen.map(([step]) => step);
+    const owners = new Set(seen.map(([, who]) => who));
+    assert.ok(!owners.has(null), `${action}: toda operacao acontece com a trava: ${JSON.stringify(seen)}`);
+    assert.equal(owners.size, 1, `${action}: uma unica trava do comeco ao fim: ${JSON.stringify(seen)}`);
+    assert.equal(owner(), null, `${action}: a trava e liberada no fim`);
+    return steps;
+  };
+  try {
+    assert.deepEqual(await command('configurar'), ['grava chave', 'grava configuracao']);
+    assert.deepEqual(await jevState(ws.state), { key: JEV_KEY, enabled: true });
+    assert.deepEqual(await command('esquecer'), ['apaga chave', 'grava configuracao']);
+    assert.deepEqual(await jevState(ws.state), { key: null, enabled: false });
+    // Com a chave so na variavel de ambiente do comando, ativar vale e nao procura o arquivo.
+    assert.deepEqual(await command('ativar', { TYPESAFE_API_KEY: JEV_KEY }), ['grava configuracao']);
+    assert.deepEqual(await jevState(ws.state), { key: null, enabled: true });
+    assert.deepEqual(await command('esquecer'), ['apaga chave', 'grava configuracao']);
+    await saveJevKey(ws.state, JEV_KEY);
+    // A chave e conferida dentro da mesma trava que grava a ativacao.
+    assert.deepEqual(await command('ativar'), ['le chave', 'grava configuracao']);
+    assert.deepEqual(await jevState(ws.state), { key: JEV_KEY, enabled: true });
+  } finally {
+    Object.assign(fsPromises, original);
+    syncBuiltinESMExports();
     await ws.cleanup();
   }
 });

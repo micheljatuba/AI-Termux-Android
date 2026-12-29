@@ -290,20 +290,26 @@ export function createHub({
       // modelos dos agentes que participam, ja normalizada: se ela mudar entre o aviso e a confirmacao, a tarefa iria
       // para outro modelo (no OpenCode, para outro provedor) com uma confirmacao dada antes da mudanca.
       const requestKey = digest(JSON.stringify([spec, dir, planned.options.models])).toString('hex');
-      if (redeemConfirmation(confirmed, requestKey)) {
-        // Segredo nao tem atalho: a pasta pode ter ganho um arquivo com segredo no nome depois da decisao mostrada.
-        // A verificacao local e repetida aqui, sem nova consulta ao Jev.
-        const secrets = await secretCheck({ task, dir });
-        if (secrets.length > 0) return sendJson(res, 403, { error: describeLateSecret(secrets), jev: 'blocked' });
-      } else {
+      // So o Jev desligado de proposito roda sem a verificacao local de segredo.
+      let jevActive = true;
+      if (!redeemConfirmation(confirmed, requestKey)) {
         const verdict = await gate({ task, dir, agents });
-        if (verdict.status !== 'disabled') {
+        if (verdict.status === 'disabled') {
+          jevActive = false;
+        } else {
           const message = describeGate(verdict);
           const blocked = verdict.status === 'secret' || (verdict.status === 'decided' && verdict.decision.verdict === 'block');
           if (blocked) return sendJson(res, 403, { error: message, jev: 'blocked' });
           const needsConfirmation = verdict.status === 'unavailable' || verdict.decision.verdict !== 'allow';
           if (needsConfirmation) return sendJson(res, 409, { error: message, jev: 'confirm', confirm: issueConfirmation(requestKey) });
         }
+      }
+      if (jevActive) {
+        // Segredo nao tem atalho: entre a verificacao feita antes da consulta e este ponto houve espera (a resposta do
+        // TypeSafe, ou a confirmacao da pessoa), e a pasta pode ter ganho um arquivo com segredo no nome. A verificacao
+        // local e repetida logo antes de iniciar, tanto na tarefa liberada quanto na confirmada, sem nova consulta ao Jev.
+        const secrets = await secretCheck({ task, dir });
+        if (secrets.length > 0) return sendJson(res, 403, { error: describeLateSecret(secrets), jev: 'blocked' });
       }
       return sendJson(res, 202, { ...orchestrator.start({ ...spec, dir, models }), serverTime: Date.now() });
     }

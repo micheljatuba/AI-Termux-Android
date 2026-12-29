@@ -146,6 +146,13 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   sozinha; qualquer outra nao e tocada, e depois de 5 segundos o comando para
   sem alterar nada e mostra como remove-la. Quem le (uma execucao comecando)
   nao espera a trava: ve o arquivo antigo ou o novo, sempre inteiro;
+- os comandos que mexem na chave do TypeSafe e na configuracao
+  (`ia typesafe configurar`, `esquecer` e `ativar`) mudam as duas coisas
+  dentro dessa mesma trava, como uma alteracao so. Com dois terminais ao mesmo
+  tempo, `esquecer` nunca avisa "chave apagada" com uma chave que o outro
+  gravou no meio do caminho, e a frente de decisao nao fica ativa sem chave:
+  um comando entra inteiro antes ou inteiro depois do outro. Se a trava nao
+  sair, o comando para sem apagar nem gravar nada;
 - a deteccao de segredos roda antes de qualquer resultado "sem decisao",
   inclusive o de configuracao ilegivel: `--sem-jev` e a confirmacao do painel
   nunca liberam uma tarefa com credencial. So o Jev desligado de proposito
@@ -209,9 +216,11 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   valor que comeca como endereco (`"esquema://..."`, sem usuario e senha)
   passam. Nao cole credenciais na tarefa;
 - segredo nao tem atalho em nenhum momento: a verificacao local (tarefa e
-  nomes de arquivos) e repetida na hora de executar, depois da confirmacao no
-  painel ou da pergunta no terminal, sem nova consulta ao Jev. Um arquivo com
-  token no nome que aparecer na pasta nesse intervalo impede a execucao;
+  nomes de arquivos) e repetida logo antes de iniciar, sem nova consulta ao
+  Jev, tanto na tarefa que o Jev liberou quanto na que a pessoa confirmou, no
+  painel e no terminal. Um arquivo com token no nome que aparecer na pasta
+  enquanto o TypeSafe responde, ou enquanto a pessoa decide, impede a
+  execucao. So o Jev desligado de proposito roda sem essa verificacao;
 - no painel, a confirmacao vale so para o que foi mostrado: o mesmo pedido,
   a mesma pasta e a mesma lista de modelos dos agentes que participam. Se a
   lista mudar entre o aviso e a confirmacao (outro modelo, outra ordem, lista

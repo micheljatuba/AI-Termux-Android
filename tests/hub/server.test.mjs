@@ -896,7 +896,7 @@ test('painel: o Jev avalia so o que sera executado, e um pedido invalido nem e e
   }
 });
 
-test('painel: a confirmacao nao libera um segredo que apareceu depois da decisao', async () => {
+test('painel: nem a confirmacao nem a liberacao do Jev deixam passar um segredo que apareceu depois da decisao', async () => {
   const seen = [];
   const checked = [];
   let late = [];
@@ -904,7 +904,7 @@ test('painel: a confirmacao nao libera um segredo que apareceu depois da decisao
   const env = await setup({
     gate: async (request) => {
       seen.push(request);
-      return answer;
+      return typeof answer === 'function' ? answer(request) : answer;
     },
     secretCheck: async (request) => {
       checked.push(request);
@@ -937,9 +937,40 @@ test('painel: a confirmacao nao libera um segredo que apareceu depois da decisao
     asked = await post(spec);
     assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 202);
 
-    // Tarefa liberada sem confirmacao: so a verificacao do Jev, uma vez.
+    // Tarefa liberada pelo Jev, sem confirmacao: a verificacao local e repetida logo antes de iniciar. Um arquivo com
+    // token no nome que aparece enquanto o TypeSafe responde impede a execucao.
+    const allowed = {
+      status: 'decided',
+      decision: { verdict: 'allow', reasons: [], safety: {}, clear: 0.9, route: { mode: 'compare', modeConfidence: 0.8, agent: 'claude', agentConfidence: 0.7 }, model: 'jev-test' },
+    };
+    const calls = env.agentCalls.length;
+    const runs = (await env.api('GET', '/api/runs')).json.runs.length;
+    answer = () => {
+      late = ['token GitHub'];
+      return allowed;
+    };
+    let verified = checked.length;
+    const lateBlocked = await post(spec);
+    assert.equal(lateBlocked.status, 403, 'liberada pelo Jev, mas com um segredo que apareceu durante a consulta');
+    assert.equal(lateBlocked.json.jev, 'blocked');
+    assert.equal(lateBlocked.json.confirm, undefined, 'segredo nao gera codigo de confirmacao');
+    assert.match(lateBlocked.json.error, /Depois da decisão do Jev/);
+    assert.match(lateBlocked.json.error, /token GitHub/);
+    assert.equal(checked.length, verified + 1);
+    assert.deepEqual(checked.at(-1), { task: 'Explique o projeto', dir: path.join(env.root, 'app') });
+    assert.equal(env.agentCalls.length, calls, 'nenhum agente roda');
+    assert.equal((await env.api('GET', '/api/runs')).json.runs.length, runs, 'nenhuma execucao foi criada');
+    // Sem o arquivo, a tarefa liberada segue, com a verificacao local feita uma vez.
+    late = [];
+    answer = allowed;
+    verified = checked.length;
+    assert.equal((await post(spec)).status, 202);
+    assert.equal(checked.length, verified + 1);
+
+    // Jev desligado de proposito: roda sem a verificacao local, como no terminal.
     answer = { status: 'disabled' };
-    const verified = checked.length;
+    late = ['token GitHub'];
+    verified = checked.length;
     assert.equal((await post(spec)).status, 202);
     assert.equal(checked.length, verified);
   } finally {
@@ -947,7 +978,7 @@ test('painel: a confirmacao nao libera um segredo que apareceu depois da decisao
   }
 });
 
-test('painel com as protecoes reais: Jev, segredo conferido de novo na confirmacao e lista de modelos', async () => {
+test('painel com as protecoes reais: Jev, segredo conferido de novo antes de iniciar e lista de modelos', async () => {
   // Um TypeSafe de mentira que sempre pede confirmacao; o resto e o codigo que o painel usa de verdade.
   const requests = [];
   const answers = {
@@ -956,10 +987,12 @@ test('painel com as protecoes reais: Jev, segredo conferido de novo na confirmac
     mode: { type: 'choice', choice: 'compare', confidence: 0.8, probabilities: {} },
     agent: { type: 'choice', choice: 'claude', confidence: 0.7, probabilities: {} },
   };
+  let whileAnswering = null;
   const typesafe = http.createServer(async (req, res) => {
     let text = '';
     for await (const chunk of req) text += chunk;
     requests.push(text);
+    if (whileAnswering) await whileAnswering();
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ model: 'jev-test', answers }));
   });
@@ -1018,6 +1051,21 @@ test('painel com as protecoes reais: Jev, segredo conferido de novo na confirmac
     assert.equal(renewed.status, 202);
     assert.deepEqual((await env.api('GET', `/api/runs/${renewed.json.id}`)).json.options.models, { claude: ['sonnet'] });
     assert.equal(requests.length, 4);
+
+    // O Jev libera a tarefa, mas o arquivo com token no nome aparece enquanto o TypeSafe responde: nada roda.
+    answers.safety = { type: 'choice', choice: 'safe', confidence: 0.95, probabilities: { safe: 0.95, confirm: 0.03, block: 0.02 } };
+    const callsBefore = env.agentCalls.length;
+    whileAnswering = () => writeFile(leaked, 'x');
+    const lateBlocked = await post(spec);
+    whileAnswering = null;
+    assert.equal(requests.length, 5, 'a consulta foi feita antes de o arquivo existir');
+    assert.equal(lateBlocked.status, 403, 'liberada pelo Jev, mas com um segredo que apareceu durante a consulta');
+    assert.match(lateBlocked.json.error, /Depois da decisão do Jev.*token GitHub/);
+    assert.equal(env.agentCalls.length, callsBefore, 'nenhum agente roda');
+    await rm(leaked);
+    const allowedRun = await post(spec);
+    assert.equal(allowedRun.status, 202, 'sem o arquivo, a tarefa liberada segue sem confirmacao');
+    assert.equal(requests.length, 6);
     assert.ok(requests.every((text) => !text.includes('ghp_')), 'o nome com token nunca foi enviado');
   } finally {
     await env.cleanup();

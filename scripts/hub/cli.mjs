@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { describeAgents, getAgent, supportsModel } from './agents.mjs';
-import { checkJev, describeGate, describeLateSecret, forgetJevKey, gateTask, loadJevConfig, localSecrets, saveJevConfig, saveJevKey } from './jev.mjs';
+import { checkJev, configureJev, describeGate, describeLateSecret, enableJev, forgetJev, gateTask, loadJevConfig, localSecrets, saveJevConfig } from './jev.mjs';
 import { clearModelPolicy, loadModelPolicy, updateModelPolicy, withAgentModels } from './models.mjs';
 import { Orchestrator } from './orchestrator.mjs';
 import { HubError, clampInt } from './util.mjs';
@@ -403,16 +403,15 @@ async function typesafeCommand(action = 'status', { state, env, say, warn, readS
     return 0;
   }
   if (action === 'configurar') {
-    await saveJevKey(state, await readSecret({ stdinIsTTY }));
-    await saveJevConfig(state, { enabled: true });
+    // Chave e ativacao numa alteracao so: outro terminal em "esquecer" entra antes ou depois, nunca no meio.
+    await configureJev(state, await readSecret({ stdinIsTTY }));
     say('Chave salva em arquivo privado e frente de decisão ativada.');
     say('Confira a conexão com: ia typesafe testar');
     await warnOutdatedPanel();
     return 0;
   }
   if (action === 'ativar') {
-    if (!(await loadJevConfig({ state, env })).key) throw new HubError(400, 'Configure a chave antes: ia typesafe configurar');
-    await saveJevConfig(state, { enabled: true });
+    await enableJev(state, { env });
     say('Frente de decisão ativada.');
     await warnOutdatedPanel();
     return 0;
@@ -423,8 +422,7 @@ async function typesafeCommand(action = 'status', { state, env, say, warn, readS
     return 0;
   }
   if (action === 'esquecer') {
-    await forgetJevKey(state);
-    await saveJevConfig(state, { enabled: false });
+    await forgetJev(state);
     say('Chave apagada e frente de decisão desativada.');
     return 0;
   }
