@@ -176,9 +176,18 @@ test('politica de decisao: bloqueio vale mesmo com o resto da resposta invalido;
     /formato inesperado/,
   );
   assert.throws(() => decide(withAnswers(safe, { safety: { ...safe.answers.safety, probabilities: [] } }), body), /formato inesperado/);
-  // Probabilidade ausente continua valendo 0 (o TypeSafe nem sempre lista todos os rotulos).
-  const sparse = withAnswers(safe, { safety: { type: 'choice', choice: 'safe', confidence: 0.95 } });
+  // No risco, probabilidade ausente tambem invalida: sem ela as travas por probabilidade nao existiriam.
+  for (const probabilities of [undefined, {}, { safe: 0.95 }, { safe: 0.95, confirm: 0.03 }, { confirm: 0.03, block: 0.02 }]) {
+    const response = withAnswers(safe, { safety: { type: 'choice', choice: 'safe', confidence: 0.95, ...(probabilities ? { probabilities } : {}) } });
+    assert.throws(() => decide(response, body), /formato inesperado/, `risco com ${JSON.stringify(probabilities)}`);
+  }
+  // No roteamento, que so usa a escolha, uma probabilidade ausente segue valendo 0.
+  const sparse = withAnswers(safe, {
+    mode: { type: 'choice', choice: 'maestro', confidence: 0.8 },
+    agent: { type: 'choice', choice: 'claude', confidence: 0.7, probabilities: {} },
+  });
   assert.equal(decide(sparse, body).verdict, 'allow');
+  assert.equal(decide(sparse, body).route.mode, 'maestro');
 });
 
 test('taskText: junta a tarefa e as instrucoes das etapas personalizadas', () => {

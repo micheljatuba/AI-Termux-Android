@@ -113,8 +113,9 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   nao so na interface;
 - contam como "sem decisao valida": configuracao do Jev ilegivel (so a ausencia
   do arquivo significa desligado), tarefa acima de 8.192 caracteres (nada e
-  avaliado pela metade), probabilidade fora de 0 a 1 e resposta que nao chega
-  inteira dentro do prazo; o modo auto nao roda sem decisao;
+  avaliado pela metade), probabilidade fora de 0 a 1 ou ausente na avaliacao
+  de risco e resposta que nao chega inteira dentro do prazo; o modo auto nao
+  roda sem decisao;
 - no painel, a avaliacao cobre a tarefa e as instrucoes das etapas
   personalizadas, e a confirmacao e um codigo de uso unico, com validade de 5
   minutos, preso ao pedido e a decisao mostrados: o servidor nao aceita um

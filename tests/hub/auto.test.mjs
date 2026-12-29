@@ -49,8 +49,30 @@ test('o plano do coordenador so leva modelos da lista permitida do agente escolh
   });
   const tasks = parseMaestroPlan(text, ['claude', 'copilot'], 4, { claude: ['opus', 'sonnet'] });
   assert.equal(tasks[0].model, 'opus');
-  assert.equal('model' in tasks[1], false);
-  assert.equal('model' in tasks[2], false);
+  assert.equal(tasks[1].model, 'opus', 'modelo fora da lista: vale o primeiro permitido, nao o padrao da conta');
+  assert.equal('model' in tasks[2], false, 'agente sem lista segue no padrao da conta');
+});
+
+test('agente com lista de modelos nunca roda no padrao da conta, mesmo se o coordenador omitir ou errar o modelo', () => {
+  const plan = (items) => JSON.stringify({ tarefas: items });
+  const policy = { claude: ['sonnet', 'haiku'] };
+  const run = (items) => parseMaestroPlan(plan(items), ['claude', 'copilot'], 6, policy);
+  // A ordem da lista e a preferencia: so "sonnet" permitido e a conta em "opus" nao pode cair em "opus".
+  assert.deepEqual(
+    run([
+      { agente: 'claude', titulo: 'omitido', prompt: 'a' },
+      { agente: 'claude', modelo: '', titulo: 'vazio', prompt: 'b' },
+      { agente: 'claude', modelo: 'opus', titulo: 'fora da lista', prompt: 'c' },
+      { agente: 'claude', modelo: 'Sonnet', titulo: 'grafia errada', prompt: 'd' },
+      { agente: 'claude', modelo: 'haiku', titulo: 'permitido', prompt: 'e' },
+      { agente: 'copilot', modelo: 'sonnet', titulo: 'sem lista', prompt: 'f' },
+    ]).map((task) => task.model ?? null),
+    ['sonnet', 'sonnet', 'sonnet', 'sonnet', 'haiku', null],
+  );
+  // O agente trocado por invalido tambem recebe a lista do agente que de fato vai rodar.
+  assert.deepEqual(run([{ agente: 'inexistente', modelo: 'opus', prompt: 'a' }]), [{ agent: 'claude', model: 'sonnet', title: 'Subtarefa 1', prompt: 'a' }]);
+  // Sem nenhuma lista, nada muda.
+  assert.equal('model' in parseMaestroPlan(plan([{ agente: 'claude', modelo: 'opus', prompt: 'a' }]), ['claude'], 4)[0], false);
 });
 
 const ok = (output) => ({ ok: true, output, error: '', code: 0, timedOut: false, cancelled: false, durationMs: 5 });
@@ -260,11 +282,12 @@ test('ia orquestrar maestro: o coordenador recebe a lista de modelos permitidos 
     assert.equal(worker.agent, 'claude');
     assert.equal(worker.model, 'opus', 'o modelo escolhido pelo coordenador chega a execucao');
 
-    // Fora da lista, o modelo pedido pelo coordenador e descartado.
+    // Fora da lista, o modelo pedido pelo coordenador nao roda nem vira o padrao da conta: vale o primeiro permitido.
     assert.equal((await env.call(['modelos', 'claude', 'sonnet'])).code, 0);
     res = await env.call(['maestro', '-c', 'hermes', 'Revisar o login']);
     assert.equal(res.code, 0, res.err);
-    assert.ok(!res.calls.find((request) => request.prompt.includes('faca a parte 1')).model, 'opus saiu da lista');
+    assert.equal(res.calls.find((request) => request.prompt.includes('faca a parte 1')).model, 'sonnet', 'opus saiu da lista');
+    assert.match(res.err, /Parte 1 · Claude Code \(sonnet\)/, 'o progresso mostra o modelo que rodou de fato');
   } finally {
     await env.cleanup();
   }

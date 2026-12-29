@@ -54,7 +54,8 @@ Outros comandos:
   historico    Lista as últimas execuções
   ver ID       Mostra o resultado de uma execução (--tudo mostra cada etapa)
   decidir      Pergunta ao TypeSafe Jev o risco, a clareza e o melhor agente/modo
-  modelos      Modelos permitidos por agente: "modelos claude opus,sonnet";
+  modelos      Modelos permitidos por agente: "modelos claude opus,sonnet"
+               (o primeiro vale quando o coordenador não escolhe um da lista);
                "modelos claude limpar" volta ao padrão da conta
   typesafe     status | configurar | testar | ativar | desativar | esquecer
 

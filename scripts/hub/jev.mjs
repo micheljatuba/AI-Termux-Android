@@ -230,15 +230,17 @@ export function buildRequest({ task, files, truncated, agents, model }) {
 
 const unit = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
 
-// Uma probabilidade ausente vale 0; uma presente fora de 0..1 invalida a resposta inteira (nao vira 0 em silencio).
-function readChoice(answer, labels) {
+// Uma probabilidade fora de 0..1 invalida a resposta inteira (nao vira 0 em silencio). Com complete, a ausencia
+// tambem invalida: e o caso do risco, em que as travas dependem da probabilidade de bloqueio e o contrato do TypeSafe
+// traz a probabilidade de cada rotulo. No roteamento, que so usa a escolha, uma ausente vale 0.
+function readChoice(answer, labels, { complete = false } = {}) {
   if (!answer || answer.type !== 'choice' || !labels.includes(answer.choice) || !unit(answer.confidence)) return null;
   const given = answer.probabilities;
   if (given !== undefined && (given === null || typeof given !== 'object' || Array.isArray(given))) return null;
   const probabilities = {};
   for (const label of labels) {
     const value = given?.[label];
-    if (value === undefined) probabilities[label] = 0;
+    if (value === undefined && !complete) probabilities[label] = 0;
     else if (unit(value)) probabilities[label] = value;
     else return null;
   }
@@ -254,7 +256,7 @@ function blockSignal(answer) {
 /** Converte as respostas do Jev numa decisao local e conservadora. */
 export function decide(response, request) {
   const answers = response?.answers;
-  const safety = readChoice(answers?.safety, Object.keys(request.questions.safety.criteria));
+  const safety = readChoice(answers?.safety, Object.keys(request.questions.safety.criteria), { complete: true });
   const mode = readChoice(answers?.mode, Object.keys(request.questions.mode.criteria));
   const agent = request.questions.agent ? readChoice(answers?.agent, Object.keys(request.questions.agent.criteria)) : null;
   const clear = answers?.clear?.type === 'noul' && unit(answers.clear.noul) ? answers.clear.noul : null;

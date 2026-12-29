@@ -235,9 +235,12 @@ export function parseMaestroPlan(text, allowed, maxTasks, models = {}) {
     const requested = String(item.agente ?? item.agent ?? '').toLowerCase();
     const agent = allowed.includes(requested) ? requested : allowed[index % allowed.length];
     const title = String(item.titulo ?? item.title ?? `Subtarefa ${index + 1}`).trim().slice(0, LIMITS.subtaskTitle);
-    // So um modelo da lista permitida para o agente escolhido; fora dela vale o padrao da conta.
+    // Agente com lista so roda com um modelo dela: se o coordenador omitir ou errar o nome, vale o primeiro da lista
+    // (a ordem e a preferencia de quem configurou), nunca o padrao da conta, que pode estar fora dela.
+    // Agente sem lista usa o padrao da conta.
+    const permitted = models[agent] ?? [];
     const requestedModel = String(item.modelo ?? item.model ?? '').trim();
-    const model = (models[agent] ?? []).includes(requestedModel) ? requestedModel : null;
+    const model = permitted.includes(requestedModel) ? requestedModel : (permitted[0] ?? null);
     tasks.push({ agent, ...(model ? { model } : {}), title: title || `Subtarefa ${index + 1}`, prompt: prompt.slice(0, LIMITS.subtaskPrompt) });
   }
   return tasks;
@@ -295,7 +298,7 @@ function coordinatorPrompt(task, workers, maxTasks, models = {}) {
       '## Regras',
       '- Use apenas os agentes listados e escolha o mais adequado para cada subtarefa.',
       ...(withModels
-        ? ['- Quando o agente tiver modelos permitidos, escolha em "modelo" o mais adequado à subtarefa (o mais capaz só quando a subtarefa for difícil); sem lista, omita "modelo".']
+        ? ['- Quando o agente tiver modelos permitidos, escolha em "modelo" o mais adequado à subtarefa (o mais capaz só quando a subtarefa for difícil); se você omitir, vale o primeiro da lista. Sem lista, omita "modelo".']
         : []),
       '- Cada prompt deve ser completo e autocontido (o agente não vê as outras subtarefas).',
       '- Responda SOMENTE com JSON válido, sem texto fora do JSON, neste formato:',

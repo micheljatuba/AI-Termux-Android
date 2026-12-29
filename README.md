@@ -477,8 +477,10 @@ ia orquestrar auto "Revisar a seguranca do login e propor correcoes"
 4. Claude, Codex, Copilot, OpenCode e Antigravity executam as partes em paralelo; o Hermes integra a resposta final.
 
 O Hermes so escolhe modelos da lista que voce definir com `ia orquestrar modelos`;
-sem lista, cada agente usa o modelo padrao da sua conta. A mesma lista vale para
-`ia orquestrar maestro` e para o painel. Aceitam modelo: Claude Code
+sem lista, cada agente usa o modelo padrao da sua conta. Com lista, a subtarefa
+nunca roda fora dela: se o coordenador omitir ou errar o modelo, vale o
+**primeiro da lista**, entao coloque primeiro o que voce prefere. A mesma lista
+vale para `ia orquestrar maestro` e para o painel. Aceitam modelo: Claude Code
 (`--model`), Codex (`-m`), Copilot (`--model`) e OpenCode (`-m
 provedor/modelo`). O modo auto exige o Jev ativo e segue em **somente leitura**:
 os agentes propoem, voce aplica.
@@ -560,7 +562,8 @@ pedem a sua confirmacao:
   avaliar so o comeco deixaria o resto passar sem analise);
 - um arquivo de configuracao do Jev ilegivel ou corrompido (ele nao desliga a
   frente de decisao em silencio; refaca com `ia typesafe ativar`);
-- uma resposta do Jev fora do formato esperado.
+- uma resposta do Jev fora do formato esperado, incluindo uma avaliacao de risco
+  sem a probabilidade de cada rotulo.
 
 No painel, as instrucoes das etapas personalizadas do pipeline sao avaliadas
 junto com a tarefa, e o "seguir mesmo assim" vale so para o pedido e a decisao

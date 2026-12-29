@@ -106,8 +106,9 @@ never bypassed.
 `ia orquestrar auto "task"` puts it together: Jev decides, Hermes (when
 installed) coordinates and picks the agent and model for each subtask
 (Claude for one part, Codex for another) from the models you allow with
-`ia orquestrar modelos claude opus,sonnet`. You confirm the plan; agents stay
-read-only and propose, you apply. Auto mode stops when there is no Jev decision
+`ia orquestrar modelos claude opus,sonnet` (a listed agent never runs outside
+its list: the first model applies when the coordinator names none). You confirm
+the plan; agents stay read-only and propose, you apply. Auto mode stops when there is no Jev decision
 (`--sem-jev` only applies to the modes you pick yourself), and when Jev picks
 `pipeline` the stages are fixed, with no coordinator or model choice.
 
