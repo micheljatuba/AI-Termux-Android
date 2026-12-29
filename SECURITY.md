@@ -107,6 +107,13 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
 - a chave fica em arquivo 600 (pasta 700) ou em `TYPESAFE_API_KEY`, nunca e
   exibida, e so vai no cabecalho `Authorization` para o endereco HTTPS
   configurado; redirecionamentos sao recusados;
+- a chave e so do hub. Os agentes da orquestracao e as sessoes abertas pelo
+  painel (inclusive o terminal) recebem o ambiente sem `TYPESAFE_API_KEY` e
+  sem `TERMUX_AI_HUB_TOKEN`, mesmo quando o tmux ja estava rodando com elas:
+  o programa de outro provedor nao precisa dessas credenciais. Limite: se a
+  chave e exportada no `~/.profile` ou no `~/.bashrc`, o shell de cada sessao
+  le o arquivo de novo e a variavel volta. Prefira `ia typesafe configurar`,
+  que guarda a chave em arquivo privado;
 - falha fechada: sem decisao valida do Jev, nada segue sem confirmacao
   explicita; um bloqueio nao tem atalho para ignorar, mesmo que o resto da
   resposta do Jev venha malformado; a verificacao do painel e feita no servidor,

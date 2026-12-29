@@ -621,7 +621,9 @@ credenciais (`.env`, chaves, `auth.json`) ficam de fora. Se a tarefa ou um nome
 de arquivo parecer conter um segredo, nada e enviado. A chave fica em arquivo
 privado no Linux (`~/.local/share/termux-ai/typesafe/key`) ou na variavel
 `TYPESAFE_API_KEY`; o registro local de decisoes guarda so um resumo, sem o
-texto da tarefa.
+texto da tarefa. A chave e so do Jev: os agentes e as sessoes abertas pelo
+painel nao recebem essa variavel (num terminal do painel, vale a chave salva
+em arquivo).
 
 ## Hermes Agent (opcional)
 

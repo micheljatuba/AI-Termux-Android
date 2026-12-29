@@ -6,7 +6,7 @@ import { mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { READONLY_PREAMBLE, describeAgents, getAgent, headlessCommand } from './agents.mjs';
 import { sanitizePolicy } from './models.mjs';
-import { HubError, Semaphore, clampInt, randomId, stripAnsi, truncateBytes, writeJsonAtomic } from './util.mjs';
+import { HubError, Semaphore, agentEnv, clampInt, randomId, stripAnsi, truncateBytes, writeJsonAtomic } from './util.mjs';
 
 export const MODES = Object.freeze(['compare', 'pipeline', 'maestro']);
 export const ROLES = Object.freeze(['plan', 'implement', 'review', 'custom']);
@@ -167,7 +167,8 @@ export function runHeadless({ agent, prompt, dir, model = null, timeoutMs, signa
     try {
       child = spawnFn(spec.command, spec.args, {
         cwd: dir,
-        env: { ...env, NO_COLOR: '1', FORCE_COLOR: '0', TERM: 'dumb' },
+        // O agente nao herda as credenciais que so o hub usa (chave do TypeSafe, token do painel).
+        env: { ...agentEnv(env), NO_COLOR: '1', FORCE_COLOR: '0', TERM: 'dumb' },
         detached: true,
         stdio: [spec.stdin == null ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       });

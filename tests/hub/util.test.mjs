@@ -4,8 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  HUB_ONLY_ENV,
   HubError,
   Semaphore,
+  agentEnv,
   clampInt,
   randomId,
   resolveWithin,
@@ -55,6 +57,26 @@ test('truncateBytes respeita o limite sem cortar caracteres UTF-8', () => {
   assert.ok(Buffer.byteLength(cut) <= 51, `ficou com ${Buffer.byteLength(cut)} bytes`);
   assert.ok(cut.endsWith('[... truncado ...]'));
   assert.ok(!cut.includes('\uFFFD'));
+});
+
+test('agentEnv: copia do ambiente sem as credenciais que so o hub usa', () => {
+  const env = { PATH: '/bin', TYPESAFE_API_KEY: 'chave', TERMUX_AI_HUB_TOKEN: 'token', TYPESAFE_BASE_URL: 'https://api.exemplo.dev', TERMUX_AI_HUB_STATE: '/estado' };
+  assert.deepEqual(agentEnv(env), { PATH: '/bin', TYPESAFE_BASE_URL: 'https://api.exemplo.dev', TERMUX_AI_HUB_STATE: '/estado' });
+  // O ambiente de origem fica como estava: o hub continua com a chave para consultar o Jev.
+  assert.equal(env.TYPESAFE_API_KEY, 'chave');
+  assert.equal(env.TERMUX_AI_HUB_TOKEN, 'token');
+  assert.deepEqual([...HUB_ONLY_ENV], ['TYPESAFE_API_KEY', 'TERMUX_AI_HUB_TOKEN']);
+  assert.ok(Object.isFrozen(HUB_ONLY_ENV));
+  // Sem argumento, parte do ambiente do proprio processo.
+  process.env.TYPESAFE_API_KEY = 'chave-do-processo';
+  try {
+    const copy = agentEnv();
+    assert.equal(copy.TYPESAFE_API_KEY, undefined);
+    assert.equal(copy.PATH, process.env.PATH);
+    assert.equal(process.env.TYPESAFE_API_KEY, 'chave-do-processo');
+  } finally {
+    delete process.env.TYPESAFE_API_KEY;
+  }
 });
 
 test('clampInt limita e usa o valor padrão', () => {

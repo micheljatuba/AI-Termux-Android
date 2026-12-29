@@ -11,6 +11,17 @@ export class HubError extends Error {
   }
 }
 
+// Credenciais que so o hub usa: a chave do TypeSafe (consultas ao Jev) e o token do painel. Um agente e o programa
+// de outro provedor e nao precisa delas: recebe uma copia do ambiente sem essas variaveis. O ambiente do hub nao e
+// alterado, entao as consultas ao Jev continuam com a chave.
+export const HUB_ONLY_ENV = Object.freeze(['TYPESAFE_API_KEY', 'TERMUX_AI_HUB_TOKEN']);
+
+export function agentEnv(env = process.env) {
+  const copy = { ...env };
+  for (const name of HUB_ONLY_ENV) delete copy[name];
+  return copy;
+}
+
 const ANSI = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
 // Controles C0 (exceto tab e quebra de linha), DEL e controles C1.
 const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;

@@ -836,6 +836,27 @@ test('runHeadless: sucesso, ambiente sem cores e entrada por stdin', async () =>
   assert.ok(outputs.length >= 1);
 });
 
+test('runHeadless: o agente nao herda a chave do TypeSafe nem o token do painel', async () => {
+  const fake = fakeSpawn((child) => {
+    child.stdout.write('ok\n');
+    child.emit('close', 0, null);
+  });
+  const env = { PATH: '/usr/bin', TYPESAFE_API_KEY: 'chave-do-hub', TERMUX_AI_HUB_TOKEN: 'token-do-painel', TYPESAFE_BASE_URL: 'https://api.exemplo.dev', OUTRA: 'fica' };
+  const result = await runHeadless({ agent: 'claude', prompt: 'x', dir: '/tmp', timeoutMs: 5000, spawnFn: fake.spawnFn, env });
+  assert.equal(result.ok, true);
+  assert.deepEqual(fake.spawned[0].options.env, {
+    PATH: '/usr/bin',
+    TYPESAFE_BASE_URL: 'https://api.exemplo.dev',
+    OUTRA: 'fica',
+    NO_COLOR: '1',
+    FORCE_COLOR: '0',
+    TERM: 'dumb',
+  });
+  // O ambiente do hub fica como estava: as consultas ao Jev continuam com a chave.
+  assert.equal(env.TYPESAFE_API_KEY, 'chave-do-hub');
+  assert.equal(env.TERMUX_AI_HUB_TOKEN, 'token-do-painel');
+});
+
 test('runHeadless: falhas explicam o motivo', async () => {
   const failed = fakeSpawn((child) => {
     child.stderr.write('ERROR: You\'ve hit your usage limit\n');
@@ -923,6 +944,20 @@ test('runHeadless com processo real: lê o prompt da entrada padrão e devolve a
     assert.match(result.output, /resposta-final/);
     assert.match(result.output, /--permission-mode dontAsk/);
     assert.equal(await readFile(path.join(stub.base, 'prompt.txt'), 'utf8'), 'olá agente');
+  } finally {
+    await stub.cleanup();
+  }
+});
+
+test('runHeadless com processo real: a chave do TypeSafe e o token do painel nao chegam ao agente', { skip: !POSIX }, async () => {
+  const stub = await stubEnvironment({
+    codex: 'cat > /dev/null\nprintf "CHAVE=[%s] TOKEN=[%s] OUTRA=[%s]\\n" "$TYPESAFE_API_KEY" "$TERMUX_AI_HUB_TOKEN" "$OUTRA"',
+  });
+  try {
+    const env = { ...stub.env, TYPESAFE_API_KEY: 'chave-do-hub', TERMUX_AI_HUB_TOKEN: 'token-do-painel', OUTRA: 'fica' };
+    const result = await runHeadless({ agent: 'codex', prompt: 'x', dir: stub.base, timeoutMs: 10000, env });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.output, 'CHAVE=[] TOKEN=[] OUTRA=[fica]');
   } finally {
     await stub.cleanup();
   }

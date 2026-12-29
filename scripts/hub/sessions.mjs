@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { findExecutable, getAgent, sessionArgv } from './agents.mjs';
-import { HubError, delay, stripControls } from './util.mjs';
+import { delay, HUB_ONLY_ENV, HubError, stripControls } from './util.mjs';
 
 export const SESSION_NAME = /^ia-[a-z0-9]+-[0-9]{1,3}$/;
 
@@ -85,6 +85,11 @@ function runTmux(bin, args, { input = null, timeoutMs = 8000, env = process.env 
 }
 
 const NO_SERVER = /no server running|no sessions|error connecting|failed to connect/i;
+
+// As sessoes rodam o programa de outro provedor: nao herdam as credenciais que so o hub usa. O processo de uma sessao
+// recebe o ambiente global do servidor tmux, copiado de quem o iniciou; por isso as variaveis saem desse ambiente no
+// mesmo comando que cria ou reinicia a sessao, o que vale tambem para um servidor que ja estava rodando com elas.
+const WITHOUT_HUB_ENV = Object.freeze(HUB_ONLY_ENV.flatMap((name) => ['set-environment', '-g', '-u', name, ';']));
 
 export class Sessions {
   constructor({
@@ -199,7 +204,7 @@ export class Sessions {
         const name = `ia-${definition.id}-${number}`;
         if (used.has(name)) continue;
         try {
-          await this.#run(['new-session', '-d', '-s', name, '-c', dir, '-x', '160', '-y', '45', '--', ...argv]);
+          await this.#run([...WITHOUT_HUB_ENV, 'new-session', '-d', '-s', name, '-c', dir, '-x', '160', '-y', '45', '--', ...argv]);
         } catch (error) {
           if (/duplicate session/i.test(error.message)) continue;
           throw error;
@@ -234,7 +239,7 @@ export class Sessions {
   async restart(name) {
     const target = this.#target(name);
     await this.get(name);
-    await this.#run(['respawn-pane', '-k', '-t', target]);
+    await this.#run([...WITHOUT_HUB_ENV, 'respawn-pane', '-k', '-t', target]);
     this.previews.delete(name);
   }
 
