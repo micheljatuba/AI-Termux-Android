@@ -49,6 +49,23 @@ while IFS= read -r line; do
 done
 `;
 
+/** Onde fica o soquete de um servidor tmux. Com o servidor no ar, ele mesmo diz; sem ele, vale o lugar padrao. */
+export function tmuxSocketPath(socket) {
+  const asked = spawnSync('tmux', ['-L', socket, 'display-message', '-p', '#{socket_path}'], { encoding: 'utf8' });
+  const answer = asked.status === 0 ? asked.stdout.trim() : '';
+  return answer || path.join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${process.getuid()}`, socket);
+}
+
+/**
+ * Encerra o servidor tmux de um teste e apaga o soquete dele. O tmux deixa o arquivo para tras quando o servidor
+ * termina, e cada execucao da suite largaria os seus na pasta de soquetes de quem a roda.
+ */
+export function stopTmux(socket) {
+  const file = tmuxSocketPath(socket);
+  spawnSync('tmux', ['-L', socket, 'kill-server'], { stdio: 'ignore' });
+  rmSync(file, { force: true });
+}
+
 export async function createStubHome(names = ['claude', 'codex']) {
   const base = await realpath(await mkdtemp(path.join(os.tmpdir(), 'hub-home-')));
   const home = path.join(base, 'home');

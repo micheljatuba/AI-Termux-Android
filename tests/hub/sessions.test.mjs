@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { existsSync, readdirSync } from 'node:fs';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,7 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { KEYS, SESSION_NAME, Sessions, readMemInfo } from '../../scripts/hub/sessions.mjs';
 import { HubError } from '../../scripts/hub/util.mjs';
-import { createStubHome, hasCommand, waitUntil } from './helpers.mjs';
+import { createStubHome, hasCommand, stopTmux, tmuxSocketPath, waitUntil } from './helpers.mjs';
 
 const CONFIG = fileURLToPath(new URL('../../scripts/hub/tmux.conf', import.meta.url));
 const skip = hasCommand('tmux') ? false : 'tmux não está instalado';
@@ -37,7 +38,7 @@ async function setup(options = {}) {
     make,
     screen,
     async cleanup() {
-      spawnSync('tmux', ['-L', socket, 'kill-server'], { stdio: 'ignore' });
+      stopTmux(socket);
       await stub.cleanup();
     },
   };
@@ -493,4 +494,20 @@ test('a configuração do painel é aplicada ao servidor tmux dedicado', { skip 
   } finally {
     await env.cleanup();
   }
+});
+
+// Fica por ultimo: confere tambem os soquetes dos testes acima, que rodam em ordem neste mesmo processo.
+test('os servidores tmux dos testes não deixam soquete para trás', { skip }, async () => {
+  const env = await setup();
+  let file;
+  try {
+    await env.sessions.create({ agent: 'shell', dir: env.stub.work });
+    file = tmuxSocketPath(env.socket);
+    assert.equal(path.basename(file), env.socket);
+    assert.ok(existsSync(file), file);
+  } finally {
+    await env.cleanup();
+  }
+  assert.ok(!existsSync(file), file);
+  assert.deepEqual(readdirSync(path.dirname(file)).filter((name) => name.startsWith(`hubtest-${process.pid}-`)), []);
 });
