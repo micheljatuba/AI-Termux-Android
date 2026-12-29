@@ -104,7 +104,7 @@ export function request({ port, method = 'GET', path = '/', headers = {}, body, 
   });
 }
 
-export function encodeFrame(payload, { opcode = 1, mask = true } = {}) {
+function encodeFrame(payload, { opcode = 1, mask = true } = {}) {
   const data = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload));
   const maskBit = mask ? 0x80 : 0;
   let header;
@@ -125,7 +125,7 @@ export function encodeFrame(payload, { opcode = 1, mask = true } = {}) {
   return Buffer.concat([header, key, body]);
 }
 
-export function parseFrames(buffer) {
+function parseFrames(buffer) {
   const frames = [];
   let offset = 0;
   while (buffer.length - offset >= 2) {
@@ -154,7 +154,7 @@ export function parseFrames(buffer) {
   return { frames, rest: buffer.subarray(offset) };
 }
 
-export const acceptKey = (key) => createHash('sha1').update(key + WS_GUID).digest('base64');
+const acceptKey = (key) => createHash('sha1').update(key + WS_GUID).digest('base64');
 
 // Cliente WebSocket minimo (o global do Node nao deixa escolher o Origin).
 export function connectWs({ port, path, origin, host = `127.0.0.1:${port}`, protocol = 'tty', headers = {}, allowHangup = false }) {

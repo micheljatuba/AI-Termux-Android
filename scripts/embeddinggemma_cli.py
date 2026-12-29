@@ -241,7 +241,7 @@ def cmd_test(args):
     print(f"Consulta: '{q}'")
     print(f"Doc 1 (Linux/Termux): Similaridade = {sim1:.4f} (esperado alto)")
     print(f"Doc 2 (Receita):      Similaridade = {sim2:.4f} (esperado baixo)")
-    print(f"Dimensão (MRL):       256d")
+    print("Dimensão (MRL):       256d")
     print(f"Tempo total de inferência: {dt:.2f}s\n")
 
 def cmd_embed(args):

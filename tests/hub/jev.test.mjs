@@ -12,6 +12,7 @@ import { panelBuild, panelOutdated, run } from '../../scripts/hub/cli.mjs';
 import {
   buildRequest,
   checkJev,
+  configureJev,
   decide,
   describeGate,
   findSecrets,
@@ -20,7 +21,6 @@ import {
   loadJevConfig,
   localSecrets,
   saveJevConfig,
-  saveJevKey,
   scanProjectNames,
   taskText,
 } from '../../scripts/hub/jev.mjs';
@@ -90,10 +90,7 @@ async function workspace() {
   return { base, state, project, cleanup: () => rm(base, { recursive: true, force: true }) };
 }
 
-async function enable(state, key = KEY) {
-  await saveJevKey(state, key);
-  await saveJevConfig(state, { enabled: true });
-}
+const enable = (state, key = KEY) => configureJev(state, key);
 
 test('nomes de arquivos: sem pastas ocultas, node_modules, credenciais e com limite de profundidade', async () => {
   const ws = await workspace();
@@ -2157,7 +2154,7 @@ test('gateTask: indisponivel em erro, chave recusada, tempo esgotado, redirecion
     assert.match(result.reason, /ia typesafe configurar/);
     assert.equal(api.requests.length, 0);
 
-    await saveJevKey(ws.state, KEY);
+    await configureJev(ws.state, KEY);
     for (const [answer, reason] of [
       [{ status: 500 }, /erro 500/],
       [{ status: 401 }, /recusada/],
@@ -2321,9 +2318,9 @@ test('gateTask: tarefa maior que o limite do Jev nao e avaliada pela metade', as
 test('chave: arquivo privado, formato validado e variavel de ambiente com prioridade', async () => {
   const ws = await workspace();
   try {
-    await assert.rejects(saveJevKey(ws.state, 'curta'), /Chave invalida/);
-    await assert.rejects(saveJevKey(ws.state, 'tem espaco no meio 123456'), /Chave invalida/);
-    await saveJevKey(ws.state, KEY);
+    await assert.rejects(configureJev(ws.state, 'curta'), /Chave invalida/);
+    await assert.rejects(configureJev(ws.state, 'tem espaco no meio 123456'), /Chave invalida/);
+    await configureJev(ws.state, KEY);
     assert.equal((await stat(path.join(ws.state, 'typesafe', 'key'))).mode & 0o777, 0o600);
     assert.equal((await stat(path.join(ws.state, 'typesafe'))).mode & 0o777, 0o700);
     assert.equal((await loadJevConfig({ state: ws.state, env: {} })).keySource, 'arquivo');

@@ -131,7 +131,6 @@ export const SHELL = Object.freeze({
 });
 
 export const AGENTS = Object.freeze(DEFINITIONS.map((definition) => Object.freeze(definition)));
-export const AGENT_IDS = Object.freeze(AGENTS.map((agent) => agent.id));
 
 export function getAgent(id) {
   if (id === SHELL.id) return SHELL;

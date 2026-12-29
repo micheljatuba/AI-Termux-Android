@@ -7,12 +7,11 @@
 // conferir todos os nomes, nada segue sem confirmacao explicita (falha fechada).
 import { createHash } from 'node:crypto';
 import { appendFile, chmod, mkdir, opendir, readFile, rename, rm, stat } from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { HubError, withFileLock, writePrivateAtomic } from './util.mjs';
 
-export const DEFAULT_BASE_URL = 'https://api.typesafe.ai';
-export const DEFAULT_MODEL = 'jev-latest';
+const DEFAULT_BASE_URL = 'https://api.typesafe.ai';
+const DEFAULT_MODEL = 'jev-latest';
 const KEY_PATTERN = /^[\x21-\x7e]{16,512}$/;
 // files e depth limitam o que e enviado ao TypeSafe, e listed quantos itens sao lidos para montar essa lista; scan e
 // o teto da verificacao local dos nomes da pasta.
@@ -563,7 +562,7 @@ const SENSITIVE_DIRS = new Set(['.ssh', '.aws', '.gnupg', '.claude', '.codex', '
 const SENSITIVE_NAME =
   /^(\.env(\..*)?|.*\.(pem|key|p12|pfx|jks|keystore|kdbx|sqlite3?|db)|id_(rsa|dsa|ecdsa|ed25519).*|\.netrc|_netrc|\.git-credentials|\.npmrc|\.pypirc|\.pgpass|\.htpasswd|credentials(\.json)?|auth\.json|secrets\.(json|ya?ml)|service-account.*\.json)$/i;
 
-export class JevUnavailable extends Error {}
+class JevUnavailable extends Error {}
 
 /** Nomes das regras de segredo encontradas no texto; nunca o valor. */
 export function findSecrets(text) {
@@ -577,7 +576,7 @@ const mergeRules = (found) => {
   return [...new Set(SECRET_RULES.map(([name]) => name))].filter((name) => seen.has(name));
 };
 
-export const isSensitiveName = (name) => SENSITIVE_NAME.test(name);
+const isSensitiveName = (name) => SENSITIVE_NAME.test(name);
 
 export function jevPaths(state) {
   const dir = path.join(state, 'typesafe');
@@ -679,11 +678,6 @@ function validKey(key) {
   const value = String(key ?? '').trim();
   if (!KEY_PATTERN.test(value)) throw new Error('Chave invalida: cole a chave de API criada em console.typesafe.ai');
   return value;
-}
-
-export async function saveJevKey(state, key) {
-  const value = validKey(key);
-  await jevChange(state, (files) => writePrivateAtomic(files.key, `${value}\n`));
 }
 
 /** "ia typesafe configurar": grava a chave e ativa a frente de decisao como uma alteracao so. */
@@ -982,7 +976,7 @@ async function requestJson(config, url, init, { fetchImpl, statusErrors, unreada
   }
 }
 
-export async function askJev(config, body, { fetchImpl = fetch } = {}) {
+async function askJev(config, body, { fetchImpl = fetch } = {}) {
   if (!config.key) throw new JevUnavailable('Chave do TypeSafe ausente; configure com: ia typesafe configurar');
   const base = resolveBaseURL(config.baseURL);
   return requestJson(
@@ -1141,5 +1135,3 @@ export function taskText({ mode, prompt, steps } = {}) {
     .filter((stage) => stage.text);
   return [String(prompt ?? ''), ...stages.map((stage) => `Instrucao da etapa ${stage.index + 1}: ${stage.text}`)].join('\n\n');
 }
-
-export const defaultState = (env = process.env) => env.TERMUX_AI_HUB_STATE || path.join(os.homedir(), '.local', 'share', 'termux-ai');

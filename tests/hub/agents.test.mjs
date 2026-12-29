@@ -5,7 +5,6 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   AGENTS,
-  AGENT_IDS,
   READONLY_PREAMBLE,
   SHELL,
   describeAgents,
@@ -19,8 +18,9 @@ const DIR = '/work/projeto';
 const PROMPT = 'Explique; "isto" $(echo x) `y` \\n fim';
 
 test('catálogo tem seis agentes e o terminal', () => {
-  assert.deepEqual(AGENT_IDS, ['copilot', 'claude', 'codex', 'agy', 'opencode', 'hermes']);
-  assert.equal(new Set(AGENT_IDS).size, AGENT_IDS.length);
+  const ids = AGENTS.map((agent) => agent.id);
+  assert.deepEqual(ids, ['copilot', 'claude', 'codex', 'agy', 'opencode', 'hermes']);
+  assert.equal(new Set(ids).size, ids.length);
   for (const agent of AGENTS) assert.match(agent.color, /^#[0-9a-f]{6}$/);
   assert.equal(getAgent('shell'), SHELL);
   assert.equal(getAgent('inexistente'), null);
