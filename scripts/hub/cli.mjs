@@ -7,7 +7,19 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { describeAgents, getAgent, supportsModel } from './agents.mjs';
-import { checkJev, configureJev, describeGate, describeLateSecret, enableJev, forgetJev, gateTask, loadJevConfig, localSecrets, saveJevConfig } from './jev.mjs';
+import {
+  checkJev,
+  configureJev,
+  describeGate,
+  describeLateSecret,
+  describeLateUnverified,
+  enableJev,
+  forgetJev,
+  gateTask,
+  loadJevConfig,
+  localSecrets,
+  saveJevConfig,
+} from './jev.mjs';
 import { clearModelPolicy, loadModelPolicy, updateModelPolicy, withAgentModels } from './models.mjs';
 import { Orchestrator } from './orchestrator.mjs';
 import { HubError, clampInt } from './util.mjs';
@@ -655,11 +667,17 @@ export async function run(
     }
 
     // Entre a decisao e a execucao houve espera (pergunta, plano): a pasta pode ter ganho um arquivo com segredo no
-    // nome. Segredo nao tem atalho, entao a verificacao local e repetida aqui, sem nova consulta ao Jev.
+    // nome. Segredo nao tem atalho, entao a verificacao local e repetida aqui, sem nova consulta ao Jev. Vale a
+    // decisao tomada com o Jev ativo, mesmo que ele tenha sido desligado em outro terminal durante a espera.
     if (verdict.status !== 'disabled') {
-      const late = await recheck({ task: prompt, dir, state, env });
-      if (late.length > 0) {
-        warn(describeLateSecret(late));
+      const late = await recheck({ task: prompt, dir });
+      if (late.secrets.length > 0) {
+        warn(describeLateSecret(late.secrets));
+        return 3;
+      }
+      // Incompleta por um motivo que a pessoa nao viu na decisao: nada segue. Na proxima tentativa ela e avisada.
+      if (late.unverified && late.unverified !== verdict.unverified) {
+        warn(describeLateUnverified(late.unverified));
         return 3;
       }
     }

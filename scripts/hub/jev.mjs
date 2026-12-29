@@ -3,10 +3,10 @@
 //
 // O que sai do aparelho: o texto da tarefa, os NOMES de ate 300 arquivos da pasta (nunca o
 // conteudo) e os agentes disponiveis. Antes do envio, segredos conhecidos na tarefa ou nos nomes
-// impedem a requisicao. Sem resposta valida do Jev, a decisao e "indisponivel" e nada segue sem
-// confirmacao explicita (falha fechada).
+// de qualquer item da pasta impedem a requisicao. Sem resposta valida do Jev, ou sem conseguir
+// conferir todos os nomes, nada segue sem confirmacao explicita (falha fechada).
 import { createHash } from 'node:crypto';
-import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, opendir, readFile, rename, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { HubError, withFileLock, writePrivateAtomic } from './util.mjs';
@@ -14,7 +14,8 @@ import { HubError, withFileLock, writePrivateAtomic } from './util.mjs';
 export const DEFAULT_BASE_URL = 'https://api.typesafe.ai';
 export const DEFAULT_MODEL = 'jev-latest';
 const KEY_PATTERN = /^[\x21-\x7e]{16,512}$/;
-const LIMITS = Object.freeze({ task: 8 * 1024, files: 300, depth: 3, log: 1024 * 1024 });
+// files e depth limitam o que e enviado ao TypeSafe; scan e o teto da verificacao local dos nomes da pasta.
+const LIMITS = Object.freeze({ task: 8 * 1024, files: 300, depth: 3, scan: 50_000, log: 1024 * 1024 });
 
 const AGENT_NOTES = Object.freeze({
   claude: 'Claude Code: deep reasoning, refactoring and careful code review.',
@@ -385,6 +386,12 @@ export function findSecrets(text) {
   return [...new Set(found.map(([name]) => name))];
 }
 
+/** Regras achadas em varias buscas, sem repeticao e na ordem de sempre. */
+const mergeRules = (found) => {
+  const seen = new Set(found);
+  return [...new Set(SECRET_RULES.map(([name]) => name))].filter((name) => seen.has(name));
+};
+
 export const isSensitiveName = (name) => SENSITIVE_NAME.test(name);
 
 export function jevPaths(state) {
@@ -519,16 +526,21 @@ export function enableJev(state, { env = process.env } = {}) {
   });
 }
 
-/** Nomes de arquivos (relativos) da pasta, sem pastas ocultas, node_modules e nomes de credenciais. */
-export async function listProjectFiles(root, { limit = LIMITS.files, depth = LIMITS.depth } = {}) {
+/**
+ * Nomes de arquivos (relativos) que seguem para o TypeSafe: sem pastas ocultas, node_modules e nomes de credenciais,
+ * e com limite de quantidade e de profundidade. Nao e a verificacao de segredos: essa e a de scanProjectNames.
+ */
+export async function listProjectFiles(root, { limit = LIMITS.files, depth = LIMITS.depth, open = opendir } = {}) {
   const names = [];
   let truncated = false;
   async function walk(dir, level) {
     if (names.length >= limit) return;
-    let entries;
+    const entries = [];
     try {
-      entries = await readdir(dir, { withFileTypes: true });
+      for await (const entry of await open(dir)) entries.push(entry);
     } catch {
+      // Pasta que nao pode ser lida: a lista enviada fica parcial, e isso e dito ao Jev.
+      truncated = true;
       return;
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -541,6 +553,8 @@ export async function listProjectFiles(root, { limit = LIMITS.files, depth = LIM
       const relative = path.relative(root, path.join(dir, entry.name));
       if (entry.isDirectory()) {
         if (level < depth) await walk(path.join(dir, entry.name), level + 1);
+        // Pasta alem da profundidade enviada: a lista e parcial, e isso tambem e dito ao Jev.
+        else truncated = true;
       } else if (entry.isFile()) {
         names.push(relative.split(path.sep).join('/'));
       }
@@ -548,6 +562,45 @@ export async function listProjectFiles(root, { limit = LIMITS.files, depth = LIM
   }
   await walk(root, 1);
   return { names, truncated };
+}
+
+/**
+ * Verificacao local dos nomes da pasta: tudo o que os agentes enxergam nela (arquivos, pastas e atalhos, em qualquer
+ * profundidade), sem os limites do que e enviado. Cada nome e conferido sozinho, na hora em que e lido. O conteudo das
+ * pastas ocultas e das de SENSITIVE_DIRS (node_modules) fica de fora: so o nome delas e conferido.
+ * "unverified" diz por que a verificacao ficou incompleta (pasta que nao pode ser lida, teto de itens), ou fica vazio.
+ */
+export async function scanProjectNames(root, { limit = LIMITS.scan, open = opendir } = {}) {
+  const found = new Set();
+  const unreadable = [];
+  // Caminhos relativos a raiz, com "/"; a raiz e o caminho vazio.
+  const queue = [''];
+  let count = 0;
+  let over = false;
+  for (let at = 0; at < queue.length && !over; at += 1) {
+    const dir = queue[at];
+    try {
+      for await (const entry of await open(path.join(root, dir))) {
+        if (count >= limit) {
+          over = true;
+          break;
+        }
+        count += 1;
+        const name = dir ? `${dir}/${entry.name}` : entry.name;
+        for (const rule of findSecrets(name)) found.add(rule);
+        if (entry.isDirectory() && !entry.name.startsWith('.') && !SENSITIVE_DIRS.has(entry.name)) queue.push(name);
+      }
+    } catch (error) {
+      unreadable.push(`"${dir || '.'}" (${error?.code ?? 'erro de leitura'})`);
+    }
+  }
+  // Em ordem alfabetica, para o motivo ser o mesmo a cada leitura da mesma pasta: quem chama compara os dois.
+  unreadable.sort();
+  const reasons = [];
+  if (unreadable.length === 1) reasons.push(`não foi possível ler a pasta ${unreadable[0]}`);
+  if (unreadable.length > 1) reasons.push(`não foi possível ler a pasta ${unreadable[0]} e mais ${unreadable.length - 1}`);
+  if (over) reasons.push(`a pasta tem mais de ${limit} itens`);
+  return { secrets: mergeRules(found), count, unverified: reasons.join('; ') };
 }
 
 export function buildRequest({ task, files, truncated, agents, model }) {
@@ -761,53 +814,65 @@ async function logDecision(files, entry) {
   }
 }
 
-async function scanSecrets(text, dir) {
-  const { names, truncated } = await listProjectFiles(dir);
-  return { names, truncated, secrets: findSecrets(`${text}\n${names.join('\n')}`) };
-}
-
 /**
- * So a verificacao local de segredos (tarefa e nomes de arquivos), sem consultar o Jev. Serve para conferir de novo
- * na hora de executar: entre a decisao e a execucao ha uma espera (confirmacao, plano) em que a pasta pode ter ganho
- * um arquivo com segredo no nome, e segredo nao tem atalho. Vazio com o Jev desligado de proposito, como no gateTask.
+ * So a verificacao local de segredos (tarefa e nomes da pasta), sem consultar o Jev. Serve para conferir de novo na
+ * hora de executar: entre a decisao e a execucao ha uma espera (confirmacao, plano) em que a pasta pode ter ganho um
+ * arquivo com segredo no nome, e segredo nao tem atalho. Nao le a configuracao: quem chama ja sabe se a decisao foi
+ * tomada com o Jev ativo, e desliga-lo durante a espera nao dispensa a verificacao de uma decisao ja tomada.
  */
-export async function localSecrets({ task, dir, state, env = process.env }) {
-  const config = await loadJevConfig({ state, env });
-  if (!config.configError && !config.enabled) return [];
-  return (await scanSecrets(String(task ?? ''), dir)).secrets;
+export async function localSecrets({ task, dir, open }) {
+  const scan = await scanProjectNames(dir, { open });
+  return { secrets: mergeRules([...findSecrets(String(task ?? '')), ...scan.secrets]), unverified: scan.unverified };
 }
 
 /** Texto para quando a nova verificacao acha um segredo que nao estava la na hora da decisao. */
 export const describeLateSecret = (secrets) =>
   `Depois da decisão do Jev, a tarefa ou um nome de arquivo da pasta passou a conter algo que parece um segredo (${secrets.join(', ')}). Nada foi executado; remova-o e tente de novo.`;
 
+/** Verificacao local incompleta nao e segredo achado, mas tambem nao e "pode seguir": a pessoa e avisada e decide. */
+const describeUnverified = (reason) => `A verificação local não conferiu todos os nomes de arquivos da pasta: ${reason}`;
+
+/** Texto para quando a verificacao estava completa na decisao e ficou incompleta na hora de executar. */
+export const describeLateUnverified = (reason) =>
+  `Depois da decisão do Jev, a verificação local não conseguiu conferir todos os nomes de arquivos da pasta (${reason}). Nada foi executado; tente de novo.`;
+
 /**
  * Decide se uma tarefa segue para os agentes.
  * status: disabled | secret | unavailable | decided (com decision.verdict allow/confirm/unclear/block)
  */
-export async function gateTask({ task, dir, agents, state, env = process.env, fetchImpl = fetch, now = () => new Date(), force = false }) {
+export async function gateTask({ task, dir, agents, state, env = process.env, fetchImpl = fetch, now = () => new Date(), force = false, open }) {
   const config = await loadJevConfig({ state, env });
   // So o desligado de proposito pula a frente de decisao. Configuracao ilegivel segue adiante.
   if (!config.configError && !config.enabled && !force) return { status: 'disabled' };
   const text = String(task ?? '');
-  // Segredo vem antes de qualquer "indisponivel": indisponivel aceita confirmacao, segredo nao aceita.
-  const { names, truncated, secrets } = await scanSecrets(text, dir);
+  // Segredo vem antes de qualquer "indisponivel": indisponivel aceita confirmacao, segredo nao aceita. A verificacao
+  // cobre a pasta toda; os nomes que seriam enviados entram de novo na conta, porque a listagem e outra leitura da
+  // pasta e nada sai do aparelho sem ter sido conferido.
+  const { names, truncated } = await listProjectFiles(dir, { open });
+  const scan = await localSecrets({ task: text, dir, open });
+  const secrets = mergeRules([...scan.secrets, ...names.flatMap((name) => findSecrets(name))]);
   if (secrets.length > 0) return { status: 'secret', secrets };
-  if (config.configError) return { status: 'unavailable', reason: config.configError };
+  // Incompleta, a verificacao acompanha qualquer resultado: quem chama precisa saber que a pessoa foi avisada.
+  const unverified = scan.unverified ? { unverified: scan.unverified } : {};
+  if (config.configError) return { status: 'unavailable', reason: config.configError, ...unverified };
   // O Jev so avalia o que cabe no limite. Um texto maior teria um trecho executado sem avaliacao: sem decisao.
   if (text.length > LIMITS.task) {
-    return { status: 'unavailable', reason: `Tarefa longa demais para o Jev avaliar (${text.length} caracteres; limite de ${LIMITS.task})` };
+    return { status: 'unavailable', reason: `Tarefa longa demais para o Jev avaliar (${text.length} caracteres; limite de ${LIMITS.task})`, ...unverified };
   }
   const body = buildRequest({ task: text, files: names, truncated, agents, model: config.model });
   const taskHash = createHash('sha256').update(text).digest('hex').slice(0, 16);
   try {
-    const decision = decide(await askJev(config, body, { fetchImpl }), body);
+    const answer = decide(await askJev(config, body, { fetchImpl }), body);
+    // Com a verificacao local incompleta, o "pode seguir" do Jev vira "confirme": a pessoa ve o motivo e decide.
+    const decision = scan.unverified
+      ? { ...answer, verdict: answer.verdict === 'allow' ? 'confirm' : answer.verdict, reasons: [...answer.reasons, describeUnverified(scan.unverified)] }
+      : answer;
     await logDecision(config.files, { at: now().toISOString(), task: taskHash, model: decision.model, verdict: decision.verdict, route: decision.route });
-    return { status: 'decided', decision, sent: { files: names.length, truncated } };
+    return { status: 'decided', decision, sent: { files: names.length, truncated }, ...unverified };
   } catch (error) {
     if (!(error instanceof JevUnavailable)) throw error;
     await logDecision(config.files, { at: now().toISOString(), task: taskHash, verdict: 'unavailable', reason: error.message });
-    return { status: 'unavailable', reason: error.message };
+    return { status: 'unavailable', reason: error.message, ...unverified };
   }
 }
 
@@ -817,7 +882,7 @@ export function describeGate(result) {
     case 'secret':
       return `A tarefa (ou um nome de arquivo) parece conter um segredo (${result.secrets.join(', ')}). Nada foi enviado ao TypeSafe; remova-o e tente de novo.`;
     case 'unavailable':
-      return `Jev indisponivel: ${result.reason}.`;
+      return [`Jev indisponivel: ${result.reason}.`, ...(result.unverified ? [`${describeUnverified(result.unverified)}.`] : [])].join('\n');
     case 'decided': {
       const { decision } = result;
       const route = decision.route.mode

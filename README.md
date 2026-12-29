@@ -619,7 +619,10 @@ ia typesafe desativar       # volta ao comportamento sem o Jev
 **O que sai do aparelho:** o texto da tarefa e os **nomes** de ate 300 arquivos
 da pasta, nunca o conteudo. Pastas ocultas, `node_modules` e nomes de
 credenciais (`.env`, chaves, `auth.json`) ficam de fora. Se a tarefa ou um nome
-de arquivo parecer conter um segredo, nada e enviado. A chave fica em arquivo
+de arquivo parecer conter um segredo, nada e enviado. Essa conferencia dos
+nomes cobre a pasta inteira, nao so os 300 enviados; se ela nao conseguir
+terminar (pasta que nao pode ser lida, mais de 50 mil itens), o Jev avisa e
+pede confirmacao antes de seguir. A chave fica em arquivo
 privado no Linux (`~/.local/share/termux-ai/typesafe/key`) ou na variavel
 `TYPESAFE_API_KEY`; o registro local de decisoes guarda so um resumo, sem o
 texto da tarefa. A chave e so do Jev: os agentes e as sessoes abertas pelo

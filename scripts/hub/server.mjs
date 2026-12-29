@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describeAgents, findExecutable } from './agents.mjs';
-import { describeGate, describeLateSecret, gateTask, localSecrets, taskText } from './jev.mjs';
+import { describeGate, describeLateSecret, describeLateUnverified, gateTask, localSecrets, taskText } from './jev.mjs';
 import { loadModelPolicy } from './models.mjs';
 import { Orchestrator } from './orchestrator.mjs';
 import { SESSION_NAME, Sessions, readMemInfo } from './sessions.mjs';
@@ -110,7 +110,7 @@ export function createHub({
   now = () => Math.floor(Date.now() / 1000),
   memInfo = readMemInfo,
   gate = async () => ({ status: 'disabled' }),
-  secretCheck = async () => [],
+  secretCheck = async () => ({ secrets: [], unverified: '' }),
   modelPolicy = async () => ({}),
 }) {
   if (!/^[0-9a-f]{32,128}$/.test(token ?? '')) throw new Error('Token invalido: use de 32 a 128 caracteres hexadecimais');
@@ -118,23 +118,24 @@ export function createHub({
   const confirmations = new Map();
 
   // Guarda a decisao que pede confirmacao e devolve o codigo que a interface reenvia depois do "seguir mesmo assim".
-  function issueConfirmation(requestKey) {
+  // "unverified": o motivo, mostrado no aviso, de a verificacao local dos nomes de arquivos ter ficado incompleta.
+  function issueConfirmation(requestKey, unverified) {
     const expires = Date.now() + CONFIRM_TTL_MS;
     for (const [id, pending] of confirmations) {
       if (pending.expires <= Date.now() || confirmations.size >= CONFIRM_LIMIT) confirmations.delete(id);
     }
     const id = randomBytes(16).toString('hex');
-    confirmations.set(id, { requestKey, expires });
+    confirmations.set(id, { requestKey, expires, unverified });
     return id;
   }
 
   // O codigo so vale para o pedido que gerou a decisao mostrada, uma unica vez e dentro do prazo.
   function redeemConfirmation(id, requestKey) {
-    if (typeof id !== 'string') return false;
+    if (typeof id !== 'string') return null;
     const pending = confirmations.get(id);
-    if (!pending) return false;
+    if (!pending) return null;
     confirmations.delete(id);
-    return pending.expires > Date.now() && pending.requestKey === requestKey;
+    return pending.expires > Date.now() && pending.requestKey === requestKey ? pending : null;
   }
 
   async function state() {
@@ -290,9 +291,11 @@ export function createHub({
       // modelos dos agentes que participam, ja normalizada: se ela mudar entre o aviso e a confirmacao, a tarefa iria
       // para outro modelo (no OpenCode, para outro provedor) com uma confirmacao dada antes da mudanca.
       const requestKey = digest(JSON.stringify([spec, dir, planned.options.models])).toString('hex');
-      // So o Jev desligado de proposito roda sem a verificacao local de segredo.
+      // So o Jev desligado de proposito roda sem a verificacao local de segredo. Uma confirmacao so existe para uma
+      // decisao tomada com o Jev ativo: desliga-lo durante a espera nao dispensa a verificacao.
       let jevActive = true;
-      if (!redeemConfirmation(confirmed, requestKey)) {
+      const confirmation = redeemConfirmation(confirmed, requestKey);
+      if (!confirmation) {
         const verdict = await gate({ task, dir, agents });
         if (verdict.status === 'disabled') {
           jevActive = false;
@@ -301,15 +304,21 @@ export function createHub({
           const blocked = verdict.status === 'secret' || (verdict.status === 'decided' && verdict.decision.verdict === 'block');
           if (blocked) return sendJson(res, 403, { error: message, jev: 'blocked' });
           const needsConfirmation = verdict.status === 'unavailable' || verdict.decision.verdict !== 'allow';
-          if (needsConfirmation) return sendJson(res, 409, { error: message, jev: 'confirm', confirm: issueConfirmation(requestKey) });
+          if (needsConfirmation) {
+            return sendJson(res, 409, { error: message, jev: 'confirm', confirm: issueConfirmation(requestKey, verdict.unverified ?? '') });
+          }
         }
       }
       if (jevActive) {
         // Segredo nao tem atalho: entre a verificacao feita antes da consulta e este ponto houve espera (a resposta do
         // TypeSafe, ou a confirmacao da pessoa), e a pasta pode ter ganho um arquivo com segredo no nome. A verificacao
         // local e repetida logo antes de iniciar, tanto na tarefa liberada quanto na confirmada, sem nova consulta ao Jev.
-        const secrets = await secretCheck({ task, dir });
-        if (secrets.length > 0) return sendJson(res, 403, { error: describeLateSecret(secrets), jev: 'blocked' });
+        const late = await secretCheck({ task, dir });
+        if (late.secrets.length > 0) return sendJson(res, 403, { error: describeLateSecret(late.secrets), jev: 'blocked' });
+        // Incompleta por um motivo que o aviso mostrado nao trazia: nada segue. Na proxima tentativa o aviso traz.
+        if (late.unverified && late.unverified !== confirmation?.unverified) {
+          return sendJson(res, 403, { error: describeLateUnverified(late.unverified), jev: 'blocked' });
+        }
       }
       return sendJson(res, 202, { ...orchestrator.start({ ...spec, dir, models }), serverTime: Date.now() });
     }
@@ -450,7 +459,7 @@ export function createHub({
 export function localGuards({ state, env = process.env }) {
   return {
     gate: (request) => gateTask({ ...request, state, env }),
-    secretCheck: (request) => localSecrets({ ...request, state, env }),
+    secretCheck: (request) => localSecrets(request),
     modelPolicy: () => loadModelPolicy(state),
   };
 }

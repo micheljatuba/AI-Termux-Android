@@ -1,7 +1,7 @@
 // Frente de decisao com TypeSafe Jev: cliente, politica e CLI contra um TypeSafe simulado local.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, opendir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +20,7 @@ import {
   localSecrets,
   saveJevConfig,
   saveJevKey,
+  scanProjectNames,
   taskText,
 } from '../../scripts/hub/jev.mjs';
 import { Orchestrator } from '../../scripts/hub/orchestrator.mjs';
@@ -98,14 +99,190 @@ test('nomes de arquivos: sem pastas ocultas, node_modules, credenciais e com lim
   try {
     const { names, truncated } = await listProjectFiles(ws.project);
     assert.deepEqual(names, ['README.md', 'src/app.js']);
-    assert.equal(truncated, false);
+    assert.equal(truncated, true, 'ha uma pasta alem da profundidade enviada: a lista e parcial');
     const limited = await listProjectFiles(ws.project, { limit: 1 });
     assert.equal(limited.names.length, 1);
     assert.equal(limited.truncated, true);
+    // Com profundidade para a pasta toda, a lista e completa. O que fica de fora de proposito (pastas ocultas,
+    // node_modules, nomes de credenciais) nao faz dela uma lista parcial.
+    const whole = ['README.md', 'src/app.js', 'src/deep/deeper/deepest/longe.js'];
+    assert.deepEqual(await listProjectFiles(ws.project, { depth: 5 }), { names: whole, truncated: false });
+    assert.deepEqual(await listProjectFiles(ws.project, { depth: 5, limit: 3 }), { names: whole, truncated: false }, 'exatamente no limite');
+    assert.deepEqual(await listProjectFiles(ws.project, { depth: 4 }), { names: ['README.md', 'src/app.js'], truncated: true });
+    assert.deepEqual(await listProjectFiles(ws.project, { depth: 1 }), { names: ['README.md'], truncated: true });
+    await rm(path.join(ws.project, 'src', 'deep'), { recursive: true });
+    assert.deepEqual(await listProjectFiles(ws.project), { names: ['README.md', 'src/app.js'], truncated: false });
+    assert.deepEqual(await listProjectFiles(ws.project, { depth: 1 }), { names: ['README.md'], truncated: true }, 'ate pasta vazia alem da profundidade conta');
   } finally {
     await ws.cleanup();
   }
 });
+
+// Leitor de pasta que falha onde o teste manda: para o root, que roda estes testes em container, nenhuma permissao
+// barra a leitura.
+const failingOpen = (codeFor) => async (dir) => {
+  const code = codeFor(dir);
+  if (code) throw Object.assign(new Error(`${code}: ${dir}`), { code });
+  return opendir(dir);
+};
+
+test('verificacao local dos nomes: a pasta inteira, sem os limites do que e enviado', async () => {
+  const ws = await workspace();
+  const token = fakeToken();
+  const scan = (options) => scanProjectNames(ws.project, options);
+  const closed = (...dirs) => failingOpen((dir) => (dirs.includes(path.relative(ws.project, dir)) ? 'EACCES' : ''));
+  const outside = await mkdtemp(path.join(os.tmpdir(), 'jev-fora-'));
+  try {
+    // README.md, .env, id_rsa, .git, node_modules, src, src/app.js e as tres pastas ate longe.js: 11 itens. Itens
+    // ocultos e arquivos de credencial contam; o conteudo de .git e de node_modules nao.
+    assert.deepEqual(await scan(), { secrets: [], count: 11, unverified: '' });
+
+    // Teto de itens: acima dele a verificacao fica incompleta, e isso e dito.
+    assert.deepEqual(await scan({ limit: 11 }), { secrets: [], count: 11, unverified: '' }, 'exatamente no teto ainda e completa');
+    assert.deepEqual(await scan({ limit: 10 }), { secrets: [], count: 10, unverified: 'a pasta tem mais de 10 itens' });
+
+    // Mais fundo do que a listagem enviada alcanca.
+    const deep = path.join(ws.project, 'src', 'deep', 'deeper', 'deepest', `${token}.txt`);
+    await writeFile(deep, 'x');
+    assert.ok(!(await listProjectFiles(ws.project)).names.some((name) => name.includes(token)), 'fora da listagem enviada');
+    assert.deepEqual((await scan()).secrets, ['token GitHub']);
+    await rm(deep);
+
+    // Depois dos primeiros 300 nomes.
+    await mkdir(path.join(ws.project, 'muitos'));
+    await Promise.all(Array.from({ length: 320 }, (_, index) => writeFile(path.join(ws.project, 'muitos', `a${String(index).padStart(3, '0')}.txt`), 'x')));
+    const late = path.join(ws.project, `z-${token}.txt`);
+    await writeFile(late, 'x');
+    const listed = await listProjectFiles(ws.project);
+    assert.equal(listed.truncated, true);
+    assert.ok(!listed.names.some((name) => name.includes(token)), 'fora da listagem enviada');
+    assert.deepEqual((await scan()).secrets, ['token GitHub']);
+    await rm(late);
+    // E numa pasta que so e lida depois de mais de 300 itens: o teto da verificacao nao e o limite de envio.
+    await mkdir(path.join(ws.project, 'muitos', 'zz'));
+    await writeFile(path.join(ws.project, 'muitos', 'zz', `${token}.txt`), 'x');
+    assert.deepEqual(await scan(), { secrets: ['token GitHub'], count: 334, unverified: '' });
+    await rm(path.join(ws.project, 'muitos'), { recursive: true });
+
+    // O teto de fabrica: 50 mil itens. (Itens de mentira, para nao criar 50 mil arquivos.)
+    const crowd = (total) => async () =>
+      (async function* () {
+        for (let index = 0; index < total; index += 1) yield { name: index === total - 1 ? `${token}.txt` : `f${index}.txt`, isDirectory: () => false };
+      })();
+    assert.deepEqual(await scan({ open: crowd(50_000) }), { secrets: ['token GitHub'], count: 50_000, unverified: '' });
+    assert.deepEqual(await scan({ open: crowd(50_001) }), { secrets: [], count: 50_000, unverified: 'a pasta tem mais de 50000 itens' });
+
+    // Tudo o que aparece na pasta e conferido: nome de pasta, de item oculto, de arquivo de credencial e de atalho.
+    for (const [kind, target, create] of [
+      ['pasta', path.join(ws.project, 'src', token), (target) => mkdir(target)],
+      ['item oculto', path.join(ws.project, `.${token}`), (target) => writeFile(target, 'x')],
+      ['arquivo de credencial', path.join(ws.project, `${token}.pem`), (target) => writeFile(target, 'x')],
+      ['atalho', path.join(ws.project, token), (target) => symlink(outside, target)],
+    ]) {
+      await create(target);
+      assert.deepEqual((await scan()).secrets, ['token GitHub'], kind);
+      await rm(target, { recursive: true });
+    }
+
+    // O conteudo de pastas ocultas e de node_modules fica de fora, e um atalho nao e seguido.
+    await writeFile(path.join(outside, `${token}.txt`), 'x');
+    await symlink(outside, path.join(ws.project, 'atalho'));
+    await writeFile(path.join(ws.project, '.git', `${token}.txt`), 'x');
+    await writeFile(path.join(ws.project, 'node_modules', 'pkg', `${token}.txt`), 'x');
+    await mkdir(path.join(ws.project, 'src', '.oculta'));
+    await writeFile(path.join(ws.project, 'src', '.oculta', `${token}.txt`), 'x');
+    assert.deepEqual(await scan(), { secrets: [], count: 13, unverified: '' });
+    await rm(path.join(ws.project, 'atalho'));
+    await rm(path.join(ws.project, '.git', `${token}.txt`));
+    await rm(path.join(ws.project, 'node_modules', 'pkg', `${token}.txt`));
+    await rm(path.join(ws.project, 'src', '.oculta'), { recursive: true });
+
+    // Pasta que nao pode ser lida nao vira pasta vazia: o resto e conferido e o motivo e dito.
+    assert.deepEqual(await scan({ open: closed('src') }), { secrets: [], count: 6, unverified: 'não foi possível ler a pasta "src" (EACCES)' });
+    assert.deepEqual(await scan({ open: closed('') }), { secrets: [], count: 0, unverified: 'não foi possível ler a pasta "." (EACCES)' });
+    await mkdir(path.join(ws.project, 'docs'));
+    assert.equal((await scan({ open: closed('docs', 'src/deep') })).unverified, 'não foi possível ler a pasta "docs" (EACCES) e mais 1');
+    // A pasta citada e a primeira em ordem alfabetica, nao a primeira que a leitura encontrou: o motivo e o mesmo a
+    // cada leitura da mesma pasta.
+    await mkdir(path.join(ws.project, 'zzz'));
+    assert.equal((await scan({ open: closed('zzz', 'src/deep') })).unverified, 'não foi possível ler a pasta "src/deep" (EACCES) e mais 1');
+    assert.equal(
+      (await scan({ open: closed('zzz', 'docs', 'src/deep') })).unverified,
+      'não foi possível ler a pasta "docs" (EACCES) e mais 2',
+    );
+    await rm(path.join(ws.project, 'zzz'), { recursive: true });
+    // Os dois motivos, quando os dois acontecem. Em ordem alfabetica a leitura e sempre a mesma: os 7 itens da raiz,
+    // "docs" (que falha), e em "src" o teto chega no segundo item.
+    const sorted = async (dir) => {
+      if (path.relative(ws.project, dir) === 'docs') throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      const entries = [];
+      for await (const entry of await opendir(dir)) entries.push(entry);
+      return entries.sort((a, b) => (a.name < b.name ? -1 : 1));
+    };
+    assert.deepEqual(await scan({ open: sorted, limit: 8 }), {
+      secrets: [],
+      count: 8,
+      unverified: 'não foi possível ler a pasta "docs" (EACCES); a pasta tem mais de 8 itens',
+    });
+    await rm(path.join(ws.project, 'docs'), { recursive: true });
+    const broken = async () => {
+      throw new Error('sem codigo');
+    };
+    assert.equal((await scan({ open: broken })).unverified, 'não foi possível ler a pasta "." (erro de leitura)');
+    // A falha no meio da leitura tambem conta, e o que ja tinha sido lido foi conferido.
+    const midway = async (dir) => {
+      const handle = await opendir(dir);
+      if (dir !== ws.project) return handle;
+      return (async function* () {
+        let seen = 0;
+        for await (const entry of handle) {
+          if (seen > 0) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+          seen += 1;
+          yield entry;
+        }
+      })();
+    };
+    const partial = await scan({ open: midway });
+    assert.equal(partial.unverified, 'não foi possível ler a pasta "." (EIO)');
+    assert.ok(partial.count >= 1, 'o item lido antes da falha foi conferido');
+
+    // Segredo achado e verificacao incompleta ao mesmo tempo: os dois sao informados.
+    await writeFile(path.join(ws.project, `${token}.txt`), 'x');
+    assert.deepEqual(await scan({ open: closed('src') }), {
+      secrets: ['token GitHub'],
+      count: 7,
+      unverified: 'não foi possível ler a pasta "src" (EACCES)',
+    });
+    await rm(path.join(ws.project, `${token}.txt`));
+
+    // A listagem enviada fica parcial, e diz isso, em vez de tratar a pasta como vazia.
+    // (Com profundidade para a pasta toda, para a marca de parcial vir so da pasta que nao pode ser lida.)
+    assert.deepEqual(await listProjectFiles(ws.project, { depth: 9, open: closed('src') }), { names: ['README.md'], truncated: true });
+    assert.deepEqual(await listProjectFiles(ws.project, { depth: 9, open: closed('src/deep/deeper') }), { names: ['README.md', 'src/app.js'], truncated: true });
+    assert.deepEqual(await listProjectFiles(ws.project, { depth: 9 }), { names: ['README.md', 'src/app.js', 'src/deep/deeper/deepest/longe.js'], truncated: false });
+  } finally {
+    await rm(outside, { recursive: true, force: true });
+    await ws.cleanup();
+  }
+});
+
+test(
+  'verificacao local dos nomes: pasta sem permissao de leitura no sistema de arquivos de verdade',
+  { skip: process.getuid?.() === 0 ? 'o root le qualquer pasta' : false },
+  async () => {
+    const ws = await workspace();
+    const closed = path.join(ws.project, 'src', 'deep');
+    try {
+      await chmod(closed, 0o000);
+      assert.deepEqual(await scanProjectNames(ws.project), { secrets: [], count: 8, unverified: 'não foi possível ler a pasta "src/deep" (EACCES)' });
+      assert.deepEqual(await listProjectFiles(ws.project, { depth: 9 }), { names: ['README.md', 'src/app.js'], truncated: true });
+      assert.deepEqual(await localSecrets({ task: 'ok', dir: ws.project }), { secrets: [], unverified: 'não foi possível ler a pasta "src/deep" (EACCES)' });
+    } finally {
+      await chmod(closed, 0o700);
+      await ws.cleanup();
+    }
+  },
+);
 
 test('segredos conhecidos sao detectados sem repetir o valor', () => {
   assert.deepEqual(findSecrets(`use ${fakeToken()} no deploy`), ['token GitHub']);
@@ -1062,22 +1239,146 @@ test('taskText: junta a tarefa e as instrucoes das etapas personalizadas do pipe
 test('localSecrets: so a verificacao local, para repetir na hora de executar', async () => {
   const ws = await workspace();
   const api = await fakeTypeSafe(() => ({ json: answers() }));
-  const env = { TYPESAFE_BASE_URL: api.baseURL };
-  const check = (task = 'ok') => localSecrets({ task, dir: ws.project, state: ws.state, env });
+  const check = (task = 'ok', options = {}) => localSecrets({ task, dir: ws.project, ...options });
+  const deep = path.join(ws.project, 'src', 'deep', 'deeper', 'deepest', `${fakeToken()}.txt`);
   try {
-    await writeFile(path.join(ws.project, `${fakeToken()}.txt`), 'x');
-    assert.deepEqual(await check(), [], 'Jev desligado de proposito: sem verificacao, como no gateTask');
+    assert.deepEqual(await check(), { secrets: [], unverified: '' });
+    await writeFile(deep, 'x');
+    assert.deepEqual(await check(), { secrets: ['token GitHub'], unverified: '' }, 'segredo no nome de um arquivo, em qualquer profundidade');
+    assert.deepEqual(
+      await check(`rode com API_KEY=CorrectHorseBattery!1234 e ${fakeToken()}`),
+      { secrets: ['token GitHub', 'atribuicao de segredo'], unverified: '' },
+      'tarefa e nomes juntos: cada regra uma vez, na ordem de sempre',
+    );
+    await rm(deep);
+    assert.deepEqual(await check('rode com API_KEY=CorrectHorseBattery!1234'), { secrets: ['atribuicao de segredo'], unverified: '' }, 'segredo na tarefa');
+    assert.deepEqual(await check(undefined), { secrets: [], unverified: '' });
+    assert.deepEqual(await localSecrets({ dir: ws.project }), { secrets: [], unverified: '' }, 'sem tarefa: so os nomes');
+    // A verificacao nao le a configuracao: com o Jev desligado, ou com a configuracao ilegivel, o resultado e o mesmo.
+    // Quem chama e que sabe se a decisao foi tomada com o Jev ativo.
+    await writeFile(deep, 'x');
+    assert.deepEqual(await check(), { secrets: ['token GitHub'], unverified: '' }, 'Jev nunca configurado');
     await enable(ws.state);
-    assert.deepEqual(await check(), ['token GitHub'], 'segredo no nome de um arquivo');
-    await rm(path.join(ws.project, `${fakeToken()}.txt`));
-    assert.deepEqual(await check(), []);
-    assert.deepEqual(await check('rode com API_KEY=CorrectHorseBattery!1234'), ['atribuicao de segredo'], 'segredo na tarefa');
-    // Configuracao ilegivel nao desliga a verificacao; so o desligado de proposito desliga.
-    await writeFile(path.join(ws.state, 'typesafe', 'config.json'), '{');
-    assert.deepEqual(await check(`publique com ${fakeToken()}`), ['token GitHub']);
     await saveJevConfig(ws.state, { enabled: false });
-    assert.deepEqual(await check(`publique com ${fakeToken()}`), []);
+    assert.deepEqual(await check(), { secrets: ['token GitHub'], unverified: '' }, 'Jev desligado depois da decisao');
+    await rm(deep);
+    // Pasta que nao pode ser lida: o que foi lido e conferido, e o motivo acompanha o resultado.
+    const closed = failingOpen((dir) => (path.relative(ws.project, dir) === 'src' ? 'EACCES' : ''));
+    assert.deepEqual(await check(`publique com ${fakeToken()}`, { open: closed }), {
+      secrets: ['token GitHub'],
+      unverified: 'não foi possível ler a pasta "src" (EACCES)',
+    });
     assert.equal(api.requests.length, 0, 'nunca consulta o Jev');
+  } finally {
+    await api.close();
+    await ws.cleanup();
+  }
+});
+
+test('gateTask: a verificacao de segredos cobre a pasta inteira e avisa quando fica incompleta', async () => {
+  const ws = await workspace();
+  let reply = { json: answers() };
+  const api = await fakeTypeSafe(() => reply);
+  const env = { TYPESAFE_BASE_URL: api.baseURL };
+  const gate = (options = {}) => gateTask({ task: 'Explique o projeto', dir: ws.project, agents: ['claude'], state: ws.state, env, ...options });
+  const closed = failingOpen((dir) => (path.relative(ws.project, dir) === 'src' ? 'EACCES' : ''));
+  const reason = 'não foi possível ler a pasta "src" (EACCES)';
+  const notice = `A verificação local não conferiu todos os nomes de arquivos da pasta: ${reason}`;
+  const token = fakeToken();
+  try {
+    await enable(ws.state);
+    // Arquivo com token no nome mais fundo do que a listagem enviada: nada sai do aparelho.
+    const deep = path.join(ws.project, 'src', 'deep', 'deeper', 'deepest', `${token}.txt`);
+    await writeFile(deep, 'x');
+    assert.deepEqual(await gate(), { status: 'secret', secrets: ['token GitHub'] });
+    assert.equal(api.requests.length, 0);
+    await rm(deep);
+
+    // Verificacao completa: o resultado nem fala dela. A lista enviada e que e parcial, pela profundidade, ate a pasta
+    // funda sair.
+    let result = await gate();
+    assert.equal(result.decision.verdict, 'allow');
+    assert.deepEqual(result.sent, { files: 2, truncated: true });
+    assert.equal(api.requests.at(-1).body.state.project_files_truncated, true);
+    assert.ok(!('unverified' in result));
+    await rm(path.join(ws.project, 'src', 'deep'), { recursive: true });
+    result = await gate();
+    assert.deepEqual(result.sent, { files: 2, truncated: false });
+    assert.equal(api.requests.at(-1).body.state.project_files_truncated, false);
+    assert.ok(!('unverified' in result));
+
+    // Pasta que nao pode ser lida: o Jev ainda e consultado, com a lista marcada como parcial, e o "pode seguir" dele
+    // vira "confirme", com o motivo.
+    let sent = api.requests.length;
+    result = await gate({ open: closed });
+    assert.equal(api.requests.length, sent + 1);
+    assert.deepEqual(api.requests.at(-1).body.state.project_files, ['README.md']);
+    assert.equal(api.requests.at(-1).body.state.project_files_truncated, true);
+    assert.equal(result.status, 'decided');
+    assert.equal(result.decision.verdict, 'confirm');
+    assert.equal(result.decision.reasons.at(-1), notice);
+    assert.equal(result.unverified, reason);
+    assert.match(describeGate(result), /^Jev: confirme antes de seguir\./);
+    assert.ok(describeGate(result).includes(`- ${notice}`));
+    const logged = (await readFile(path.join(ws.state, 'typesafe', 'decisoes.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    assert.equal(logged.at(-1).verdict, 'confirm', 'o registro guarda a decisao que a pessoa viu');
+
+    // O bloqueio do Jev continua bloqueio, e o pedido de confirmacao dele continua pedido.
+    reply = { json: answers({ safety: 'block' }) };
+    result = await gate({ open: closed });
+    assert.equal(result.decision.verdict, 'block');
+    assert.equal(result.decision.reasons.at(-1), notice);
+    assert.equal(result.unverified, reason);
+    reply = { json: answers({ clear: 0.1 }) };
+    result = await gate({ open: closed });
+    assert.equal(result.decision.verdict, 'unclear');
+    assert.equal(result.unverified, reason);
+
+    // Jev indisponivel, configuracao ilegivel e tarefa longa demais: o aviso acompanha o motivo.
+    reply = { status: 503 };
+    result = await gate({ open: closed });
+    assert.equal(result.status, 'unavailable');
+    assert.equal(result.unverified, reason);
+    assert.equal(describeGate(result), `Jev indisponivel: ${result.reason}.\n${notice}.`);
+    assert.ok(!('unverified' in (await gate())), 'indisponivel com a verificacao completa');
+    assert.equal(describeGate({ status: 'unavailable', reason: 'Sem conexao' }), 'Jev indisponivel: Sem conexao.');
+    reply = { json: answers() };
+    sent = api.requests.length;
+    result = await gate({ open: closed, task: 'x'.repeat(9000) });
+    assert.equal(result.status, 'unavailable');
+    assert.match(result.reason, /Tarefa longa demais/);
+    assert.equal(result.unverified, reason);
+    await writeFile(path.join(ws.state, 'typesafe', 'config.json'), '{');
+    result = await gate({ open: closed });
+    assert.equal(result.status, 'unavailable');
+    assert.equal(result.unverified, reason);
+    assert.equal(api.requests.length, sent, 'sem decisao possivel, nada e enviado');
+    await saveJevConfig(ws.state, { enabled: true });
+
+    // Segredo achado vence a verificacao incompleta: nao ha pergunta, e nada sai.
+    await writeFile(path.join(ws.project, `${token}.txt`), 'x');
+    assert.deepEqual(await gate({ open: closed }), { status: 'secret', secrets: ['token GitHub'] });
+    assert.deepEqual(await gate({ open: closed, task: 'rode com API_KEY=CorrectHorseBattery!1234' }), {
+      status: 'secret',
+      secrets: ['token GitHub', 'atribuicao de segredo'],
+    });
+
+    // Os nomes que seriam enviados sao conferidos por si: a listagem e outra leitura da pasta. Aqui o arquivo com
+    // token no nome so existe na primeira leitura (a da listagem); a verificacao da pasta ja nao o ve.
+    let reads = 0;
+    const vanishing = async (dir) => {
+      const handle = await opendir(dir);
+      if (dir !== ws.project) return handle;
+      reads += 1;
+      const hide = reads > 1;
+      return (async function* () {
+        for await (const entry of handle) if (!hide || !entry.name.includes(token)) yield entry;
+      })();
+    };
+    sent = api.requests.length;
+    assert.deepEqual(await gate({ open: vanishing }), { status: 'secret', secrets: ['token GitHub'] });
+    assert.equal(reads, 2);
+    assert.equal(api.requests.length, sent, 'o nome com token nao sai do aparelho');
   } finally {
     await api.close();
     await ws.cleanup();
@@ -1414,6 +1715,111 @@ test('ia orquestrar: o Jev decide antes de qualquer agente rodar', async () => {
     res = await cli(ws, api, task);
     assert.equal(res.code, 0);
     assert.equal(api.requests.length, before + 1);
+  } finally {
+    await api.close();
+    await ws.cleanup();
+  }
+});
+
+test('ia orquestrar: a decisao tomada com o Jev ativo vale ate a execucao, e a verificacao incompleta e avisada', async () => {
+  const ws = await workspace();
+  let reply = { json: answers({ safety: 'confirm', block: 0.05 }) };
+  const api = await fakeTypeSafe(() => reply);
+  const task = ['comparar', '-a', 'claude,copilot', 'Explique o projeto'];
+  const deep = path.join(ws.project, 'src', 'deep', 'deeper', 'deepest', `${fakeToken()}.txt`);
+  try {
+    await enable(ws.state);
+    // Enquanto a pessoa decide, outro terminal desliga o Jev e aparece um arquivo com token no nome, fundo na pasta.
+    let res = await cli(ws, api, task, {
+      stdinIsTTY: true,
+      ask: async () => {
+        await saveJevConfig(ws.state, { enabled: false });
+        await writeFile(deep, 'x');
+        return true;
+      },
+    });
+    assert.equal(res.code, 3, 'a decisao foi tomada com o Jev ativo: a verificacao e repetida do mesmo jeito');
+    assert.match(res.err, /Depois da decisão do Jev/);
+    assert.match(res.err, /token GitHub/);
+    assert.equal(res.calls.length, 0);
+    // Com o Jev desligado desde o comeco, a tarefa roda sem a verificacao, como sempre.
+    res = await cli(ws, api, task);
+    assert.equal(res.code, 0);
+    assert.ok(res.calls.length > 0);
+    await rm(deep);
+    await saveJevConfig(ws.state, { enabled: true });
+
+    // Pasta que nao pode ser lida: o "pode seguir" do Jev vira pergunta, com o motivo.
+    reply = { json: answers() };
+    const closed = failingOpen((dir) => (path.relative(ws.project, dir) === 'src' ? 'EACCES' : ''));
+    const guards = { gate: (request) => gateTask({ ...request, open: closed }), recheck: (request) => localSecrets({ ...request, open: closed }) };
+    res = await cli(ws, api, task, guards);
+    assert.equal(res.code, 3, 'sem terminal e sem --confirmar: para');
+    assert.match(res.err, /A verificação local não conferiu todos os nomes de arquivos da pasta: não foi possível ler a pasta "src" \(EACCES\)/);
+    assert.match(res.err, /--confirmar/);
+    assert.equal(res.calls.length, 0);
+    res = await cli(ws, api, task, { ...guards, stdinIsTTY: true, answer: false });
+    assert.equal(res.code, 3, 'no terminal a pessoa recusou');
+    assert.deepEqual(res.asked, ['Seguir mesmo assim?']);
+    assert.equal(res.calls.length, 0);
+    // Avisada, a pessoa confirma: a nova verificacao, incompleta pelo mesmo motivo, nao barra o que ela ja aceitou.
+    res = await cli(ws, api, [...task, '--confirmar'], guards);
+    assert.equal(res.code, 0);
+    assert.ok(res.calls.length > 0);
+
+    // Incompleta na hora de executar por um motivo que nao e o do aviso aceito: nada roda.
+    const other = failingOpen((dir) => (path.relative(ws.project, dir) === 'src/deep' ? 'EACCES' : ''));
+    res = await cli(ws, api, [...task, '--confirmar'], { gate: guards.gate, recheck: (request) => localSecrets({ ...request, open: other }) });
+    assert.equal(res.code, 3);
+    assert.match(res.err, /Depois da decisão do Jev, a verificação local não conseguiu conferir todos os nomes de arquivos da pasta \(não foi possível ler a pasta "src\/deep" \(EACCES\)\)/);
+    assert.equal(res.calls.length, 0);
+    // Completa na hora de executar, depois de um aviso aceito: segue.
+    res = await cli(ws, api, [...task, '--confirmar'], { gate: guards.gate });
+    assert.equal(res.code, 0);
+
+    // Completa na decisao e incompleta na hora de executar: a pessoa nao foi avisada, entao nada roda.
+    res = await cli(ws, api, task, { recheck: guards.recheck });
+    assert.equal(res.code, 3);
+    assert.match(res.err, /Depois da decisão do Jev, a verificação local não conseguiu conferir todos os nomes de arquivos da pasta \(não foi possível ler a pasta "src" \(EACCES\)\)/);
+    assert.match(res.err, /Nada foi executado; tente de novo/);
+    assert.equal(res.calls.length, 0);
+
+    // Jev indisponivel e verificacao incompleta: os dois avisos antes de seguir a pedido.
+    reply = { status: 503 };
+    res = await cli(ws, api, [...task, '--sem-jev'], guards);
+    assert.equal(res.code, 0);
+    assert.match(res.err, /Jev indisponivel/);
+    assert.match(res.err, /A verificação local não conferiu todos os nomes/);
+    assert.ok(res.calls.length > 0);
+    // Indisponivel com a verificacao completa, incompleta so na hora de executar: nada roda.
+    res = await cli(ws, api, [...task, '--sem-jev'], { recheck: guards.recheck });
+    assert.equal(res.code, 3);
+    assert.match(res.err, /Depois da decisão do Jev, a verificação local não conseguiu conferir/);
+    assert.equal(res.calls.length, 0);
+
+    // A nova verificacao recebe a tarefa e a pasta, e nada que a faca depender da configuracao.
+    reply = { json: answers() };
+    const rechecked = [];
+    res = await cli(ws, api, task, {
+      recheck: async (request) => {
+        rechecked.push(request);
+        return localSecrets(request);
+      },
+    });
+    assert.equal(res.code, 0);
+    assert.deepEqual(rechecked, [{ task: 'Explique o projeto', dir: ws.project }]);
+
+    // Segredo que aparece durante a espera vence o aviso ja aceito.
+    res = await cli(ws, api, [...task, '--confirmar'], {
+      gate: guards.gate,
+      recheck: async (request) => {
+        await writeFile(path.join(ws.project, `${fakeToken()}.txt`), 'x');
+        return guards.recheck(request);
+      },
+    });
+    assert.equal(res.code, 3);
+    assert.match(res.err, /token GitHub/);
+    assert.equal(res.calls.length, 0);
   } finally {
     await api.close();
     await ws.cleanup();

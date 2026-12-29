@@ -899,7 +899,8 @@ test('painel: o Jev avalia so o que sera executado, e um pedido invalido nem e e
 test('painel: nem a confirmacao nem a liberacao do Jev deixam passar um segredo que apareceu depois da decisao', async () => {
   const seen = [];
   const checked = [];
-  let late = [];
+  const none = { secrets: [], unverified: '' };
+  let late = none;
   let answer = { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
   const env = await setup({
     gate: async (request) => {
@@ -918,7 +919,7 @@ test('painel: nem a confirmacao nem a liberacao do Jev deixam passar um segredo 
     assert.equal(asked.status, 409);
     assert.equal(checked.length, 0, 'na primeira avaliacao a verificacao ja e a do Jev');
     // Entre o aviso e o "seguir mesmo assim", um arquivo com token no nome aparece na pasta.
-    late = ['token GitHub'];
+    late = { secrets: ['token GitHub'], unverified: '' };
     const consulted = seen.length;
     const blocked = await post({ ...spec, confirmed: asked.json.confirm });
     assert.equal(blocked.status, 403, 'segredo nao tem atalho, nem com a confirmacao ja dada');
@@ -932,7 +933,7 @@ test('painel: nem a confirmacao nem a liberacao do Jev deixam passar um segredo 
     assert.deepEqual((await env.api('GET', '/api/runs')).json.runs, []);
 
     // Removido o arquivo, a confirmacao antiga ja foi gasta: pede outra, e ela segue.
-    late = [];
+    late = none;
     assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 409);
     asked = await post(spec);
     assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 202);
@@ -946,7 +947,7 @@ test('painel: nem a confirmacao nem a liberacao do Jev deixam passar um segredo 
     const calls = env.agentCalls.length;
     const runs = (await env.api('GET', '/api/runs')).json.runs.length;
     answer = () => {
-      late = ['token GitHub'];
+      late = { secrets: ['token GitHub'], unverified: '' };
       return allowed;
     };
     let verified = checked.length;
@@ -961,7 +962,7 @@ test('painel: nem a confirmacao nem a liberacao do Jev deixam passar um segredo 
     assert.equal(env.agentCalls.length, calls, 'nenhum agente roda');
     assert.equal((await env.api('GET', '/api/runs')).json.runs.length, runs, 'nenhuma execucao foi criada');
     // Sem o arquivo, a tarefa liberada segue, com a verificacao local feita uma vez.
-    late = [];
+    late = none;
     answer = allowed;
     verified = checked.length;
     assert.equal((await post(spec)).status, 202);
@@ -969,11 +970,145 @@ test('painel: nem a confirmacao nem a liberacao do Jev deixam passar um segredo 
 
     // Jev desligado de proposito: roda sem a verificacao local, como no terminal.
     answer = { status: 'disabled' };
-    late = ['token GitHub'];
+    late = { secrets: ['token GitHub'], unverified: '' };
     verified = checked.length;
     assert.equal((await post(spec)).status, 202);
     assert.equal(checked.length, verified);
   } finally {
+    await env.cleanup();
+  }
+});
+
+test('painel: verificacao local incompleta so segue com a pessoa avisada', async () => {
+  const reason = 'não foi possível ler a pasta "src" (EACCES)';
+  const decision = { verdict: 'allow', reasons: [], safety: {}, clear: 0.9, route: { mode: 'compare', modeConfidence: 0.8, agent: 'claude', agentConfidence: 0.7 }, model: 'jev-test' };
+  const allowed = { status: 'decided', decision };
+  const warned = {
+    status: 'decided',
+    decision: { ...decision, verdict: 'confirm', reasons: [`A verificação local não conferiu todos os nomes de arquivos da pasta: ${reason}`] },
+    unverified: reason,
+  };
+  const offline = { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+  let answer = allowed;
+  let late = { secrets: [], unverified: reason };
+  const checked = [];
+  const env = await setup({
+    gate: async () => answer,
+    secretCheck: async (request) => {
+      checked.push(request);
+      return late;
+    },
+  });
+  const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  try {
+    // Completa na decisao (o Jev liberou) e incompleta na hora de iniciar: a pessoa nao foi avisada, nada roda.
+    let res = await post(spec);
+    assert.equal(res.status, 403);
+    assert.equal(res.json.jev, 'blocked');
+    assert.equal(res.json.confirm, undefined);
+    assert.match(
+      res.json.error,
+      /Depois da decisão do Jev, a verificação local não conseguiu conferir todos os nomes de arquivos da pasta \(não foi possível ler a pasta "src" \(EACCES\)\)\. Nada foi executado; tente de novo\./,
+    );
+    assert.equal(env.agentCalls.length, 0);
+    assert.deepEqual((await env.api('GET', '/api/runs')).json.runs, []);
+
+    // Na nova tentativa a decisao ja traz o aviso: pede confirmacao e, confirmada, segue com a verificacao incompleta
+    // pelo motivo que a pessoa viu.
+    answer = warned;
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    assert.match(res.json.error, /A verificação local não conferiu todos os nomes de arquivos da pasta/);
+    assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 202);
+
+    // Confirmacao pedida por outro motivo, com a verificacao completa na decisao e incompleta na hora de iniciar: o
+    // aviso que a pessoa aceitou nao falava disso, entao nada roda.
+    answer = offline;
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    let calls = env.agentCalls.length;
+    const stopped = await post({ ...spec, confirmed: res.json.confirm });
+    assert.equal(stopped.status, 403);
+    assert.equal(stopped.json.jev, 'blocked');
+    assert.match(stopped.json.error, /Depois da decisão do Jev, a verificação local não conseguiu conferir/);
+    assert.equal(env.agentCalls.length, calls);
+
+    // Jev indisponivel e verificacao ja incompleta na decisao: avisada dos dois, a pessoa confirma e segue.
+    answer = { ...offline, unverified: reason };
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 202);
+
+    // Incompleta na hora de iniciar por um motivo que nao e o do aviso aceito: nada roda.
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    late = { secrets: [], unverified: 'a pasta tem mais de 50000 itens' };
+    calls = env.agentCalls.length;
+    const changed = await post({ ...spec, confirmed: res.json.confirm });
+    assert.equal(changed.status, 403);
+    assert.match(changed.json.error, /não conseguiu conferir todos os nomes de arquivos da pasta \(a pasta tem mais de 50000 itens\)/);
+    assert.equal(env.agentCalls.length, calls);
+    // Completa na hora de iniciar, depois de um aviso aceito: segue.
+    res = await post(spec);
+    late = { secrets: [], unverified: '' };
+    assert.equal((await post({ ...spec, confirmed: res.json.confirm })).status, 202);
+    late = { secrets: [], unverified: reason };
+
+    // Um segredo que aparece durante a espera vence o aviso ja aceito.
+    res = await post(spec);
+    assert.equal(res.status, 409);
+    late = { secrets: ['token GitHub'], unverified: reason };
+    calls = env.agentCalls.length;
+    const blocked = await post({ ...spec, confirmed: res.json.confirm });
+    assert.equal(blocked.status, 403);
+    assert.match(blocked.json.error, /Depois da decisão do Jev.*token GitHub/);
+    assert.equal(env.agentCalls.length, calls);
+
+    // Com a verificacao completa, a tarefa liberada pelo Jev segue direto.
+    answer = allowed;
+    late = { secrets: [], unverified: '' };
+    assert.equal((await post(spec)).status, 202);
+    // A nova verificacao recebe a tarefa e a pasta, e nada que a faca depender da configuracao.
+    assert.ok(checked.length > 0);
+    for (const request of checked) assert.deepEqual(request, { task: 'Explique o projeto', dir: path.join(env.root, 'app') });
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('painel: o codigo de confirmacao vale por cinco minutos', async (t) => {
+  let asks = 0;
+  const env = await setup({
+    gate: async () => {
+      asks += 1;
+      return { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+    },
+  });
+  const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  // So o relogio e simulado; os temporizadores da rede continuam de verdade.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  try {
+    let asked = await post(spec);
+    assert.equal(asked.status, 409);
+    t.mock.timers.tick(5 * 60 * 1000 - 1000);
+    assert.equal((await post({ ...spec, confirmed: asked.json.confirm })).status, 202, 'dentro do prazo');
+    assert.equal(asks, 1);
+
+    asked = await post(spec);
+    assert.equal(asked.status, 409);
+    assert.equal(asks, 2);
+    t.mock.timers.tick(5 * 60 * 1000);
+    const calls = env.agentCalls.length;
+    const expired = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(expired.status, 409, 'fora do prazo o codigo nao serve: a decisao e refeita');
+    assert.equal(asks, 3);
+    assert.notEqual(expired.json.confirm, asked.json.confirm);
+    assert.equal(env.agentCalls.length, calls);
+    assert.equal((await post({ ...spec, confirmed: expired.json.confirm })).status, 202, 'o codigo novo serve');
+  } finally {
+    t.mock.timers.reset();
     await env.cleanup();
   }
 });
@@ -1066,6 +1201,30 @@ test('painel com as protecoes reais: Jev, segredo conferido de novo antes de ini
     const allowedRun = await post(spec);
     assert.equal(allowedRun.status, 202, 'sem o arquivo, a tarefa liberada segue sem confirmacao');
     assert.equal(requests.length, 6);
+
+    // Entre o aviso e a confirmacao, outro terminal desliga o Jev e o arquivo aparece fundo na pasta, alem do que a
+    // listagem enviada alcanca. A decisao foi tomada com o Jev ativo: a verificacao e repetida do mesmo jeito.
+    answers.safety = { type: 'choice', choice: 'confirm', confidence: 0.9, probabilities: { safe: 0.05, confirm: 0.9, block: 0.05 } };
+    asked = await post(spec);
+    assert.equal(asked.status, 409);
+    const deep = path.join(env.root, 'app', 'src', 'a', 'b', 'c', `ghp_${'b'.repeat(36)}.txt`);
+    await mkdir(path.dirname(deep), { recursive: true });
+    await writeFile(deep, 'x');
+    await saveJevConfig(state, { enabled: false });
+    const callsWhenOff = env.agentCalls.length;
+    const off = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(off.status, 403, 'desligar o Jev durante a espera nao dispensa a verificacao');
+    assert.match(off.json.error, /Depois da decisão do Jev.*token GitHub/);
+    assert.equal(env.agentCalls.length, callsWhenOff);
+    // Com o Jev desligado, um pedido novo roda sem a verificacao, como sempre.
+    assert.equal((await post(spec)).status, 202);
+    // De novo ativo, o arquivo fundo na pasta barra ja na decisao, sem nenhum envio.
+    await saveJevConfig(state, { enabled: true });
+    const sentBefore = requests.length;
+    const deepBlocked = await post(spec);
+    assert.equal(deepBlocked.status, 403);
+    assert.match(deepBlocked.json.error, /parece conter um segredo \(token GitHub\)/);
+    assert.equal(requests.length, sentBefore);
     assert.ok(requests.every((text) => !text.includes('ghp_')), 'o nome com token nunca foi enviado');
   } finally {
     await env.cleanup();

@@ -101,9 +101,25 @@ senha. O historico do navegador guarda o link; para trocar o token, siga a secao
 Quando ativada (`ia typesafe configurar`), cada orquestracao consulta a API
 externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
 
-- sai do aparelho: o texto da tarefa e os nomes de ate 300 arquivos da pasta,
-  nunca o conteudo; nomes de credenciais, pastas ocultas e `node_modules` ficam
-  de fora; um segredo conhecido na tarefa ou num nome impede o envio;
+- sai do aparelho: o texto da tarefa e os nomes de ate 300 arquivos da pasta
+  (ate 3 niveis), nunca o conteudo; nomes de credenciais, pastas ocultas e
+  `node_modules` ficam de fora; um segredo conhecido na tarefa ou num nome
+  impede o envio; quando a lista vai parcial (limite de quantidade, pasta
+  alem da profundidade ou pasta que nao pode ser lida), isso e dito ao Jev;
+- a verificacao de segredos nos nomes nao usa esses limites de envio: ela
+  confere o nome de tudo o que aparece na pasta (arquivos, pastas, itens
+  ocultos, arquivos de credencial e atalhos), em qualquer profundidade, ate
+  50 mil itens. So o conteudo das pastas ocultas e de `node_modules` nao e
+  percorrido, e um atalho nao e seguido;
+- quando essa verificacao nao consegue terminar (uma pasta que nao pode ser
+  lida, ou mais de 50 mil itens), a pasta nao e tratada como vazia: o motivo
+  aparece junto com a decisao, o "pode seguir" do Jev vira pedido de
+  confirmacao e nada roda sem a pessoa aceitar (no terminal sem teclado,
+  `--confirmar`). Um segredo encontrado no que foi lido continua sem atalho.
+  A confirmacao vale para o motivo mostrado: se, na hora de executar, a
+  verificacao ficar incompleta por outro motivo (ou ficar incompleta depois
+  de uma decisao em que estava completa), nada roda, porque a pessoa nao
+  tinha sido avisada disso;
 - a chave fica em arquivo 600 (pasta 700) ou em `TYPESAFE_API_KEY`, nunca e
   exibida, e so vai no cabecalho `Authorization` para o endereco HTTPS
   configurado; redirecionamentos sao recusados;
@@ -238,7 +254,9 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   Jev, tanto na tarefa que o Jev liberou quanto na que a pessoa confirmou, no
   painel e no terminal. Um arquivo com token no nome que aparecer na pasta
   enquanto o TypeSafe responde, ou enquanto a pessoa decide, impede a
-  execucao. So o Jev desligado de proposito roda sem essa verificacao;
+  execucao. So o Jev desligado de proposito roda sem essa verificacao, e o
+  que vale e o estado dele na hora da decisao: desliga-lo em outro terminal
+  durante a espera nao dispensa a verificacao de uma decisao ja tomada;
 - no painel, a confirmacao vale so para o que foi mostrado: o mesmo pedido,
   a mesma pasta e a mesma lista de modelos dos agentes que participam. Se a
   lista mudar entre o aviso e a confirmacao (outro modelo, outra ordem, lista
