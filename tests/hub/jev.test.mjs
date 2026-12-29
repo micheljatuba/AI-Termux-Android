@@ -258,6 +258,10 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
   for (const name of ['user', 'key', 'monkey', 'secret-id', 'token-type', 'password-', 'api-keys-list', 'apis-key', 'pass', 'toke']) {
     assert.deepEqual(findSecrets(`${name}=${value}`), [], name);
   }
+  // So conta como atribuicao o nome seguido de ":" ou "="; citar a palavra numa frase nao torna o resto do texto um valor.
+  for (const text of [`${value} era o token antigo, ja revogado`, `${value}\ntoken`, `"${value}" token password secret`]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
 });
 
 test('a busca de segredos percorre textos longos e repetitivos sem travar', () => {
