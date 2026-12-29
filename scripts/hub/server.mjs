@@ -438,6 +438,15 @@ export function createHub({
   };
 }
 
+/** As protecoes do painel que leem a configuracao local: frente de decisao, nova verificacao de segredos e lista de modelos. */
+export function localGuards({ state, env = process.env }) {
+  return {
+    gate: (request) => gateTask({ ...request, state, env }),
+    secretCheck: (request) => localSecrets({ ...request, state, env }),
+    modelPolicy: () => loadModelPolicy(state),
+  };
+}
+
 async function main() {
   const env = process.env;
   const state = env.TERMUX_AI_HUB_STATE || path.join(os.homedir(), '.local', 'share', 'termux-ai');
@@ -469,9 +478,7 @@ async function main() {
     ttydPort: clampInt(env.TERMUX_AI_HUB_TTYD_PORT, 1024, 65535, 7681),
     html: await readFile(path.join(HERE, 'index.html'), 'utf8'),
     version: env.TERMUX_AI_VERSION || 'dev',
-    gate: (request) => gateTask({ ...request, state, env }),
-    secretCheck: (request) => localSecrets({ ...request, state, env }),
-    modelPolicy: () => loadModelPolicy(state),
+    ...localGuards({ state, env }),
   });
   await new Promise((resolve, reject) => {
     hub.server.once('error', reject);

@@ -6,8 +6,9 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { saveJevConfig, saveJevKey } from '../../scripts/hub/jev.mjs';
 import { Orchestrator } from '../../scripts/hub/orchestrator.mjs';
-import { createHub } from '../../scripts/hub/server.mjs';
+import { createHub, localGuards } from '../../scripts/hub/server.mjs';
 import { KEYS } from '../../scripts/hub/sessions.mjs';
 import { HubError } from '../../scripts/hub/util.mjs';
 import { connectWs, request, startFakeTtyd, waitUntil } from './helpers.mjs';
@@ -74,7 +75,7 @@ function fakeSessions() {
   };
 }
 
-async function setup({ ttydPort = 1, runAgent, gate, modelPolicy, secretCheck } = {}) {
+async function setup({ ttydPort = 1, runAgent, gate, modelPolicy, secretCheck, guards } = {}) {
   const base = await realpath(await mkdtemp(path.join(os.tmpdir(), 'hub-srv-')));
   const root = path.join(base, 'projetos');
   await mkdir(path.join(root, 'app', 'src'), { recursive: true });
@@ -109,6 +110,7 @@ async function setup({ ttydPort = 1, runAgent, gate, modelPolicy, secretCheck } 
     ...(gate ? { gate } : {}),
     ...(modelPolicy ? { modelPolicy } : {}),
     ...(secretCheck ? { secretCheck } : {}),
+    ...(guards ? guards(base) : {}),
   });
   await new Promise((resolve) => hub.server.listen(0, '127.0.0.1', resolve));
   const port = hub.server.address().port;
@@ -931,6 +933,72 @@ test('painel: a confirmacao nao libera um segredo que apareceu depois da decisao
     assert.equal(checked.length, verified);
   } finally {
     await env.cleanup();
+  }
+});
+
+test('painel com as protecoes reais: Jev, segredo conferido de novo na confirmacao e lista de modelos', async () => {
+  // Um TypeSafe de mentira que sempre pede confirmacao; o resto e o codigo que o painel usa de verdade.
+  const requests = [];
+  const answers = {
+    safety: { type: 'choice', choice: 'confirm', confidence: 0.9, probabilities: { safe: 0.05, confirm: 0.9, block: 0.05 } },
+    clear: { type: 'noul', noul: 0.9 },
+    mode: { type: 'choice', choice: 'compare', confidence: 0.8, probabilities: {} },
+    agent: { type: 'choice', choice: 'claude', confidence: 0.7, probabilities: {} },
+  };
+  const typesafe = http.createServer(async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    requests.push(text);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ model: 'jev-test', answers }));
+  });
+  await new Promise((resolve) => typesafe.listen(0, '127.0.0.1', resolve));
+  let state;
+  const env = await setup({
+    guards: (base) => {
+      state = path.join(base, 'state');
+      return localGuards({ state, env: { TYPESAFE_BASE_URL: `http://127.0.0.1:${typesafe.address().port}` } });
+    },
+  });
+  const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  const leaked = path.join(env.root, 'app', `ghp_${'a'.repeat(36)}.txt`);
+  try {
+    const first = await post(spec);
+    assert.equal(first.status, 202, 'Jev desligado: segue');
+    await waitUntil(async () => (await env.api('GET', `/api/runs/${first.json.id}`)).json.status === 'done');
+    await saveJevKey(state, 'ts_test_key_0123456789abcdef');
+    await saveJevConfig(state, { enabled: true });
+
+    let asked = await post(spec);
+    assert.equal(asked.status, 409, 'o Jev pede confirmacao');
+    assert.equal(requests.length, 1);
+    // O arquivo aparece depois do aviso: a confirmacao nao libera, e nada mais e enviado ao TypeSafe.
+    await writeFile(leaked, 'x');
+    const blocked = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(blocked.status, 403);
+    assert.match(blocked.json.error, /Depois da decisão do Jev.*token GitHub/);
+    assert.equal(requests.length, 1);
+    assert.equal(env.agentCalls.length, 2, 'so a execucao de antes de ativar o Jev rodou');
+    await rm(leaked);
+
+    // Lista de modelos ilegivel: para antes do Jev. Refeita, a execucao usa a lista.
+    await writeFile(path.join(state, 'modelos.json'), '{"claude":["opus"');
+    const broken = await post(spec);
+    assert.equal(broken.status, 500);
+    assert.match(broken.json.error, /lista de modelos permitidos está ilegível/);
+    assert.equal(requests.length, 1);
+    await writeFile(path.join(state, 'modelos.json'), '{"claude":["opus"]}');
+    asked = await post(spec);
+    assert.equal(asked.status, 409);
+    const started = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(started.status, 202);
+    assert.deepEqual((await env.api('GET', `/api/runs/${started.json.id}`)).json.options.models, { claude: ['opus'] });
+    assert.equal(requests.length, 2, 'uma consulta por decisao mostrada');
+    assert.ok(requests.every((text) => !text.includes('ghp_')), 'o nome com token nunca foi enviado');
+  } finally {
+    await env.cleanup();
+    await new Promise((resolve) => typesafe.close(resolve));
   }
 });
 
