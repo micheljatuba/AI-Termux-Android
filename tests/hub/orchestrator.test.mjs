@@ -283,6 +283,8 @@ test('maestro: o coordenador divide, os agentes executam e ele integra', async (
     assert.deepEqual(run.steps.slice(1, 3).map((step) => step.subtask), ['Mapear', 'Riscos']);
     assert.equal(run.result, 'INTEGRADO[true]');
     assert.ok(env.calls.every((call) => call.prompt.startsWith(READONLY_PREAMBLE)));
+    // O coordenador e avisado do limite de cada subtarefa: acima dele o plano e recusado, nao cortado.
+    assert.match(env.calls[0].prompt, /com no máximo 4000 caracteres/);
   } finally {
     await env.cleanup();
   }

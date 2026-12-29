@@ -110,7 +110,7 @@ function ownerAlive(owner) {
  * ela, dois que esperam poderiam remover, um a trava morta e o outro a trava nova de quem acabou de entrar. Com ela, a
  * trava morta so sai pelas maos de um processo por vez, e so se ainda for a mesma que ele viu.
  */
-async function removeDeadLock(lock, me) {
+async function removeDeadLock(lock, me, beforeRemove) {
   const seen = await lockOwner(lock);
   if (seen === null || ownerAlive(seen)) return false;
   const guard = `${lock}.limpando`;
@@ -120,6 +120,7 @@ async function removeDeadLock(lock, me) {
     return false;
   }
   try {
+    await beforeRemove?.();
     if ((await lockOwner(lock)) !== seen) return false;
     await unlink(lock);
     return true;
@@ -133,8 +134,10 @@ async function removeDeadLock(lock, me) {
 /**
  * Executa "work" com exclusividade sobre "file", entre processos: quem le, altera e grava de volta nao se intercala
  * com outra alteracao. Se a trava nao sair no prazo, nada e alterado e o erro diz como remove-la.
+ * "beforeRemove" existe para os testes: roda logo antes de uma trava morta ser removida, onde outro processo poderia
+ * ter entrado.
  */
-export async function withFileLock(file, work, { waitMs = LOCK_WAIT_MS } = {}) {
+export async function withFileLock(file, work, { waitMs = LOCK_WAIT_MS, beforeRemove } = {}) {
   const lock = `${file}.lock`;
   const me = `${process.pid}.${randomBytes(8).toString('hex')}`;
   const limit = Date.now() + waitMs;
@@ -147,7 +150,7 @@ export async function withFileLock(file, work, { waitMs = LOCK_WAIT_MS } = {}) {
         throw new HubError(500, `Não foi possível criar a trava de ${path.basename(file)} (${lock}): ${error?.code ?? 'erro'}`);
       }
     }
-    if (await removeDeadLock(lock, me)) continue;
+    if (await removeDeadLock(lock, me, beforeRemove)) continue;
     if (Date.now() >= limit) {
       throw new HubError(
         503,

@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { run } from '../../scripts/hub/cli.mjs';
 import { loadJevConfig, saveJevConfig } from '../../scripts/hub/jev.mjs';
 import { clearModelPolicy, loadModelPolicy, updateModelPolicy, withAgentModels } from '../../scripts/hub/models.mjs';
 import { withFileLock, writePrivateAtomic } from '../../scripts/hub/util.mjs';
@@ -63,6 +64,48 @@ test('trava: um por vez, e ela some no fim, mesmo quando o trabalho falha', asyn
   }
 });
 
+test('trava: quem termina so apaga a propria trava', async () => {
+  const ws = await workspace();
+  const other = `${process.pid}.fedcba9876543210`;
+  try {
+    await withFileLock(ws.file, async () => {
+      // A trava foi apagada a mao e outro comando entrou enquanto este ainda trabalhava.
+      await rm(ws.lock);
+      await symlink(other, ws.lock);
+    });
+    assert.equal(await readlink(ws.lock), other, 'a trava do outro continua la');
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test('retirada de trava morta: se outra entrou no lugar antes da remocao, a nova fica', async () => {
+  const ws = await workspace();
+  const live = `${process.pid}.fedcba9876543210`;
+  try {
+    await symlink(`${deadPid()}.${NONCE}`, ws.lock);
+    let swaps = 0;
+    await assert.rejects(
+      withFileLock(ws.file, async () => 'nao deveria entrar', {
+        waitMs: 100,
+        // Entre ver a trava morta e remove-la, outro processo a retirou e entrou.
+        beforeRemove: async () => {
+          swaps += 1;
+          if (swaps > 1) return;
+          await rm(ws.lock);
+          await symlink(live, ws.lock);
+        },
+      }),
+      (error) => error.status === 503,
+    );
+    assert.equal(swaps, 1, 'depois da troca a trava e de um processo vivo: ninguem tenta remover de novo');
+    assert.equal(await readlink(ws.lock), live, 'a trava de quem entrou nao foi removida');
+    assert.deepEqual(await readdir(ws.state), ['modelos.json.lock'], 'a segunda trava foi liberada');
+  } finally {
+    await ws.cleanup();
+  }
+});
+
 test('gravacao privada: arquivo 600 e inteiro, sem temporario dividido nem sobras', async () => {
   const ws = await workspace();
   try {
@@ -87,6 +130,35 @@ test('lista de modelos: alteracoes simultaneas nao tiram a lista uma da outra', 
     }
     assert.deepEqual(await readdir(ws.state), ['modelos.json'], 'sem trava nem temporario sobrando');
     assert.equal((await stat(ws.file)).mode & 0o777, 0o600);
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test('ia orquestrar modelos: o comando em paralelo grava a lista de todos os agentes', async () => {
+  const ws = await workspace();
+  const cli = async (...argv) => {
+    let out = '';
+    let err = '';
+    const sink = (add) => ({ write: add });
+    const code = await run(['modelos', ...argv], {
+      out: sink((text) => (out += text)),
+      err: sink((text) => (err += text)),
+      env: { TERMUX_AI_HUB_STATE: ws.state },
+      cwd: ws.state,
+      stdinIsTTY: true,
+      readInput: async () => '',
+    });
+    return { code, out, err };
+  };
+  try {
+    for (let round = 0; round < 10; round += 1) {
+      assert.equal((await cli('limpar')).code, 0);
+      const results = await Promise.all(AGENTS.map((agent) => cli(agent, `${agent}-c${round}`)));
+      for (const [index, agent] of AGENTS.entries()) assert.deepEqual(results[index], { code: 0, out: `${agent}: ${agent}-c${round}\n`, err: '' });
+      assert.deepEqual(await loadModelPolicy(ws.state), Object.fromEntries(AGENTS.map((agent) => [agent, [`${agent}-c${round}`]])), `rodada ${round}`);
+    }
+    assert.deepEqual(await readdir(ws.state), ['modelos.json'], 'sem trava nem temporario sobrando');
   } finally {
     await ws.cleanup();
   }
