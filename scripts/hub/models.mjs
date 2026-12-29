@@ -1,10 +1,10 @@
 // Modelos permitidos por agente na orquestracao, em todos os modos: o coordenador (ex.: Hermes) so escolhe dentro desta
 // lista e, onde ninguem escolhe (comparar, pipeline, juiz, coordenador), vale o primeiro dela.
 // Um agente sem lista usa o modelo padrao da conta. Guardado em <estado>/modelos.json (arquivo 600).
-import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { MODEL_NAME, supportsModel } from './agents.mjs';
-import { HubError } from './util.mjs';
+import { HubError, withFileLock, writePrivateAtomic } from './util.mjs';
 
 export const MAX_MODELS = 8;
 
@@ -56,22 +56,42 @@ export async function loadModelPolicy(state) {
 }
 
 /** Apaga todas as listas: os agentes voltam ao modelo padrao da conta. E o reparo de um arquivo ilegivel. */
-export async function clearModelPolicy(state) {
+export async function clearModelPolicy(state, { waitMs } = {}) {
   const file = policyFile(state);
-  try {
-    await rm(`${file}.next`, { force: true });
-    await rm(file, { force: true });
-  } catch (error) {
-    throw new HubError(500, `Não foi possível apagar a lista de modelos (${file}): ${error?.code ?? 'erro'}`);
-  }
+  await mkdir(state, { recursive: true });
+  await withFileLock(
+    file,
+    async () => {
+      try {
+        await rm(file, { force: true });
+      } catch (error) {
+        throw new HubError(500, `Não foi possível apagar a lista de modelos (${file}): ${error?.code ?? 'erro'}`);
+      }
+    },
+    { waitMs },
+  );
 }
 
 export async function saveModelPolicy(state, policy) {
   await mkdir(state, { recursive: true });
-  const file = policyFile(state);
-  await writeFile(`${file}.next`, `${JSON.stringify(sanitizePolicy(policy), null, 2)}\n`, { mode: 0o600 });
-  await chmod(`${file}.next`, 0o600);
-  await rename(`${file}.next`, file);
+  await writePrivateAtomic(policyFile(state), `${JSON.stringify(sanitizePolicy(policy), null, 2)}\n`);
+}
+
+/**
+ * Le a lista, aplica "change" e grava, tudo sob a mesma trava: duas alteracoes ao mesmo tempo (dois terminais) nao
+ * gravam uma por cima da outra, o que tiraria em silencio a lista de um agente. Devolve a lista gravada.
+ */
+export async function updateModelPolicy(state, change, { waitMs } = {}) {
+  await mkdir(state, { recursive: true });
+  return withFileLock(
+    policyFile(state),
+    async () => {
+      const next = sanitizePolicy(change(await loadModelPolicy(state)));
+      await saveModelPolicy(state, next);
+      return next;
+    },
+    { waitMs },
+  );
 }
 
 /** Nova politica com a lista de um agente trocada (lista vazia remove o agente). */

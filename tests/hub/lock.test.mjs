@@ -1,0 +1,197 @@
+// Gravacoes simultaneas do estado: a lista de modelos e a configuracao do Jev sao lidas, alteradas e gravadas de volta,
+// e dois comandos ao mesmo tempo nao podem perder a alteracao um do outro nem dividir o arquivo temporario.
+import assert from 'node:assert/strict';
+import { execFile, spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { loadJevConfig, saveJevConfig } from '../../scripts/hub/jev.mjs';
+import { clearModelPolicy, loadModelPolicy, updateModelPolicy, withAgentModels } from '../../scripts/hub/models.mjs';
+import { withFileLock, writePrivateAtomic } from '../../scripts/hub/util.mjs';
+import { trapRealHome } from './helpers.mjs';
+
+trapRealHome();
+
+const CLI = fileURLToPath(new URL('../../scripts/hub/cli.mjs', import.meta.url));
+const AGENTS = ['claude', 'codex', 'copilot', 'opencode'];
+const exec = promisify(execFile);
+const NONCE = '0123456789abcdef';
+// Numero de um processo que ja terminou.
+const deadPid = () => spawnSync(process.execPath, ['-e', '']).pid;
+const setModels = (agent, names) => (policy) => withAgentModels(policy, agent, names);
+
+async function workspace() {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'hub-lock-'));
+  const state = path.join(base, 'state');
+  await mkdir(state);
+  const file = path.join(state, 'modelos.json');
+  return { state, file, lock: `${file}.lock`, cleanup: () => rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) };
+}
+
+test('trava: um por vez, e ela some no fim, mesmo quando o trabalho falha', async () => {
+  const ws = await workspace();
+  try {
+    let inside = 0;
+    let peak = 0;
+    let done = 0;
+    await Promise.all(
+      Array.from({ length: 10 }, () =>
+        withFileLock(ws.file, async () => {
+          inside += 1;
+          peak = Math.max(peak, inside);
+          await new Promise((resolve) => setTimeout(resolve, 3));
+          inside -= 1;
+          done += 1;
+        }),
+      ),
+    );
+    assert.equal(peak, 1, 'nunca dois ao mesmo tempo');
+    assert.equal(done, 10);
+    await assert.rejects(
+      withFileLock(ws.file, async () => {
+        throw new Error('falhou no meio');
+      }),
+      /falhou no meio/,
+    );
+    assert.equal(await withFileLock(ws.file, async () => 'livre de novo'), 'livre de novo');
+    assert.deepEqual(await readdir(ws.state), [], 'nenhuma trava sobra');
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test('gravacao privada: arquivo 600 e inteiro, sem temporario dividido nem sobras', async () => {
+  const ws = await workspace();
+  try {
+    await Promise.all(Array.from({ length: 20 }, (_, index) => writePrivateAtomic(ws.file, `${'abcdefghijklmnopqrst'[index].repeat(5000)}\n`)));
+    assert.match(await readFile(ws.file, 'utf8'), /^([a-t])\1{4999}\n$/, 'o arquivo e de uma gravacao so');
+    assert.equal((await stat(ws.file)).mode & 0o777, 0o600);
+    assert.deepEqual(await readdir(ws.state), ['modelos.json']);
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test('lista de modelos: alteracoes simultaneas nao tiram a lista uma da outra', async () => {
+  const ws = await workspace();
+  try {
+    for (let round = 0; round < 10; round += 1) {
+      await clearModelPolicy(ws.state);
+      const saved = await Promise.all(AGENTS.map((agent) => updateModelPolicy(ws.state, setModels(agent, [`${agent}-m${round}`]))));
+      assert.deepEqual(await loadModelPolicy(ws.state), Object.fromEntries(AGENTS.map((agent) => [agent, [`${agent}-m${round}`]])), `rodada ${round}`);
+      // Cada alteracao devolve o que gravou: a lista do seu agente esta la.
+      for (const [index, agent] of AGENTS.entries()) assert.deepEqual(saved[index][agent], [`${agent}-m${round}`]);
+    }
+    assert.deepEqual(await readdir(ws.state), ['modelos.json'], 'sem trava nem temporario sobrando');
+    assert.equal((await stat(ws.file)).mode & 0o777, 0o600);
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test('lista de modelos: comandos simultaneos em processos diferentes ficam todos gravados', async () => {
+  const ws = await workspace();
+  const cli = (...args) => exec(process.execPath, [CLI, 'modelos', ...args], { env: { ...process.env, TERMUX_AI_HUB_STATE: ws.state } });
+  try {
+    for (let round = 0; round < 3; round += 1) {
+      await cli('limpar');
+      const results = await Promise.all(AGENTS.map((agent) => cli(agent, `${agent}-r${round}`)));
+      for (const [index, agent] of AGENTS.entries()) assert.equal(results[index].stdout.trim(), `${agent}: ${agent}-r${round}`);
+      assert.deepEqual(await loadModelPolicy(ws.state), Object.fromEntries(AGENTS.map((agent) => [agent, [`${agent}-r${round}`]])), `rodada ${round}`);
+    }
+    assert.deepEqual(await readdir(ws.state), ['modelos.json']);
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test('trava de um processo que morreu e retirada; a de um processo vivo ou irreconhecivel, nao', async () => {
+  const ws = await workspace();
+  const blocked = (error) =>
+    error.status === 503 && /nada foi alterado/.test(error.message) && error.message.includes(`rm -f '${ws.lock}' '${ws.lock}.limpando'`);
+  try {
+    await symlink(`${deadPid()}.${NONCE}`, ws.lock);
+    assert.deepEqual(await updateModelPolicy(ws.state, setModels('claude', ['opus'])), { claude: ['opus'] });
+    assert.deepEqual(await readdir(ws.state), ['modelos.json'], 'a trava morta saiu e a nova foi liberada');
+
+    // Processo vivo (este mesmo, noutra alteracao): espera, desiste sem alterar e diz como remover.
+    await symlink(`${process.pid}.${NONCE}`, ws.lock);
+    await assert.rejects(updateModelPolicy(ws.state, setModels('codex', ['gpt-5']), { waitMs: 120 }), blocked);
+    await assert.rejects(clearModelPolicy(ws.state, { waitMs: 120 }), blocked);
+    assert.deepEqual(await loadModelPolicy(ws.state), { claude: ['opus'] });
+    assert.equal(await readlink(ws.lock), `${process.pid}.${NONCE}`, 'a trava de quem esta vivo fica onde esta');
+    await rm(ws.lock);
+
+    // Dono fora do formato gravado por este programa: nao se mexe, mesmo que o numero seja de um processo morto.
+    const gone = deadPid();
+    for (const owner of ['sem-numero', `${gone}`, `${gone}.curto`, `0.${NONCE}`, `99999999.${NONCE}`, `${gone}.${NONCE}x`, `-${gone}.${NONCE}`]) {
+      await symlink(owner, ws.lock);
+      await assert.rejects(updateModelPolicy(ws.state, setModels('codex', ['gpt-5']), { waitMs: 60 }), blocked, owner);
+      assert.equal(await readlink(ws.lock), owner);
+      await rm(ws.lock);
+    }
+    // Um arquivo comum no lugar da trava tambem nao e apagado.
+    await writeFile(ws.lock, `${gone}.${NONCE}`);
+    await assert.rejects(updateModelPolicy(ws.state, setModels('codex', ['gpt-5']), { waitMs: 60 }), blocked);
+    assert.equal(await readFile(ws.lock, 'utf8'), `${gone}.${NONCE}`);
+    await rm(ws.lock);
+
+    // Retirada interrompida (sobrou a segunda trava): ninguem retira por cima; apagando as duas, volta a funcionar.
+    await symlink(`${gone}.${NONCE}`, ws.lock);
+    await symlink(`${gone}.${NONCE}`, `${ws.lock}.limpando`);
+    await assert.rejects(updateModelPolicy(ws.state, setModels('codex', ['gpt-5']), { waitMs: 60 }), blocked);
+    assert.deepEqual(await loadModelPolicy(ws.state), { claude: ['opus'] });
+    await rm(ws.lock);
+    await rm(`${ws.lock}.limpando`);
+    assert.deepEqual(await updateModelPolicy(ws.state, setModels('codex', ['gpt-5'])), { claude: ['opus'], codex: ['gpt-5'] });
+    assert.deepEqual(await readdir(ws.state), ['modelos.json']);
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test('lista ilegivel: a alteracao para, a trava e liberada e "limpar" repara mesmo com uma trava morta', async () => {
+  const ws = await workspace();
+  try {
+    await writeFile(ws.file, '{"claude":["opus"');
+    await assert.rejects(updateModelPolicy(ws.state, setModels('codex', ['gpt-5'])), /lista de modelos permitidos está ilegível/);
+    assert.equal(await readFile(ws.file, 'utf8'), '{"claude":["opus"', 'nada foi gravado por cima');
+    assert.deepEqual(await readdir(ws.state), ['modelos.json'], 'a trava nao fica presa depois do erro');
+    // Nome de modelo invalido: o erro de validacao tambem libera a trava.
+    await rm(ws.file);
+    await assert.rejects(updateModelPolicy(ws.state, setModels('codex', ['nome invalido'])), /Nome de modelo inválido/);
+    assert.deepEqual(await readdir(ws.state), []);
+
+    await writeFile(ws.file, '{"claude":["opus"');
+    await symlink(`${deadPid()}.${NONCE}`, ws.lock);
+    const { stdout } = await exec(process.execPath, [CLI, 'modelos', 'limpar'], { env: { ...process.env, TERMUX_AI_HUB_STATE: ws.state } });
+    assert.match(stdout, /Listas de modelos apagadas/);
+    assert.deepEqual(await readdir(ws.state), []);
+    assert.deepEqual(await loadModelPolicy(ws.state), {});
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test('configuracao do Jev: duas mudancas simultaneas ficam as duas gravadas', async () => {
+  const ws = await workspace();
+  const dir = path.join(ws.state, 'typesafe');
+  try {
+    for (let round = 0; round < 10; round += 1) {
+      await rm(dir, { recursive: true, force: true });
+      await saveJevConfig(ws.state, { enabled: false });
+      await Promise.all([saveJevConfig(ws.state, { enabled: true }), saveJevConfig(ws.state, { model: `jev-rodada-${round}` })]);
+      const config = await loadJevConfig({ state: ws.state, env: {} });
+      assert.equal(config.configError, '');
+      assert.equal(config.enabled, true, `rodada ${round}: a ativacao nao foi sobrescrita`);
+      assert.equal(config.model, `jev-rodada-${round}`, `rodada ${round}: o modelo nao foi sobrescrito`);
+    }
+    assert.deepEqual(await readdir(dir), ['config.json'], 'sem trava nem temporario sobrando');
+    assert.equal((await stat(path.join(dir, 'config.json'))).mode & 0o777, 0o600);
+  } finally {
+    await ws.cleanup();
+  }
+});

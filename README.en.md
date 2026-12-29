@@ -112,7 +112,8 @@ installed) coordinates and picks the agent and model for each subtask
 its list, in any mode: the first model applies wherever nobody picks one, such
 as compare, pipeline, the judge and the coordinator itself; if the saved list
 becomes unreadable, nothing runs until you rebuild it, and
-`ia orquestrar modelos limpar` clears every list). You confirm
+`ia orquestrar modelos limpar` clears every list; two terminals changing the
+list at once do not lose each other's change). You confirm
 the plan; agents stay read-only and propose, you apply. Auto mode stops when there is no Jev decision
 (`--sem-jev` only applies to the modes you pick yourself). When Jev picks
 `pipeline` the stages are fixed, with no coordinator; when it picks `direct`

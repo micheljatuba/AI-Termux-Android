@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { describeAgents, getAgent, supportsModel } from './agents.mjs';
 import { checkJev, describeGate, describeLateSecret, forgetJevKey, gateTask, loadJevConfig, localSecrets, saveJevConfig, saveJevKey } from './jev.mjs';
-import { clearModelPolicy, loadModelPolicy, saveModelPolicy, withAgentModels } from './models.mjs';
+import { clearModelPolicy, loadModelPolicy, updateModelPolicy, withAgentModels } from './models.mjs';
 import { Orchestrator } from './orchestrator.mjs';
 import { HubError, clampInt } from './util.mjs';
 
@@ -296,8 +296,8 @@ async function modelsCommand(rest, { state, say }) {
     say('Listas de modelos apagadas: todos os agentes voltam ao modelo padrão da conta.');
     return 0;
   }
-  const policy = await loadModelPolicy(state);
   if (rest.length === 0) {
+    const policy = await loadModelPolicy(state);
     say('Modelos permitidos por agente na orquestração (o coordenador escolhe dentro da lista; sem escolha, vale o primeiro):');
     for (const agent of describeAgents('').filter((item) => supportsModel(item.id))) {
       say(`  ${pad(agent.id, 9)} ${policy[agent.id]?.join(', ') ?? '(padrão da conta)'}`);
@@ -309,8 +309,8 @@ async function modelsCommand(rest, { state, say }) {
   if (extra.length > 0 || !list) throw new HubError(400, 'Uso: ia orquestrar modelos <agente> <modelo1,modelo2|limpar>  ou  ia orquestrar modelos limpar');
   const id = String(agent).toLowerCase();
   const names = list.toLowerCase() === 'limpar' ? [] : list.split(',');
-  const next = withAgentModels(policy, id, names);
-  await saveModelPolicy(state, next);
+  // Le, troca a lista deste agente e grava sob a mesma trava: outro terminal alterando ao mesmo tempo nao se perde.
+  const next = await updateModelPolicy(state, (current) => withAgentModels(current, id, names));
   say(next[id] ? `${id}: ${next[id].join(', ')}` : `${id}: padrão da conta`);
   return 0;
 }

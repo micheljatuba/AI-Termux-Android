@@ -23,6 +23,9 @@ import {
   taskText,
 } from '../../scripts/hub/jev.mjs';
 import { Orchestrator } from '../../scripts/hub/orchestrator.mjs';
+import { trapRealHome } from './helpers.mjs';
+
+trapRealHome();
 
 const KEY = 'ts_test_key_0123456789abcdef';
 const fakeToken = () => `ghp_${'a'.repeat(36)}`;
@@ -159,6 +162,12 @@ test('segredos com pontuacao e escapes sao detectados, sem barrar codigo, refere
     'Authorization-Token: Zx9!kQ#2mN@7pL$4vR&8tY*1',
     // Entre aspas o valor e literal: vale mesmo sem digito.
     '"password": "Correct-Horse-Battery-Staple!"',
+    // Um valor literal que so comeca com "$" ou "%" nao e uma referencia a variavel.
+    'token: $CorrectHorseBattery!1234',
+    'DB_PASSWORD=$2b$12$abcdefghijklmnopqrstuv',
+    'secret=$Prefixo-1234567890abcdefghij',
+    'password=%CorrectHorse9Battery!x1',
+    'API_KEY=%7BCorrectHorseBattery1234%7D',
     // Texto de chat, com o valor entre crases.
     'defina api_key: `CorrectHorseBattery!1234` no painel',
     'https://exemplo.dev/cb?access_token=abc123def456ghi789jkl0mno&state=xyz',
@@ -183,6 +192,9 @@ test('segredos com pontuacao e escapes sao detectados, sem barrar codigo, refere
     // Sem aspas: referencias, comparacoes e chamadas de codigo.
     'PASSWORD=$DATABASE_PASSWORD_VALUE_V2',
     'password=%DATABASE_PASSWORD_VALUE_V2%',
+    'TOKEN=$HOME/.config/app/token-2024.txt',
+    'password=$config.database.password_v2_value',
+    'password=%DATABASE_PASSWORD_VALUE_V2%-sufixo',
     'token: ${{ secrets.GITHUB_TOKEN_RELEASE_V2 }}',
     'TOKEN=$(curl -s https://exemplo.dev/v2/token)',
     'if (password==expected_password_hash_v2x) return;',
@@ -201,6 +213,72 @@ test('segredos com pontuacao e escapes sao detectados, sem barrar codigo, refere
     'tokenizer=cl100k_base, total_tokens: 152340, prompt_tokens: 120000',
     // O "&" seguido de "nome=" abre outro parametro, por mais longo que seja o nome.
     'GET /sessao?token_ttl=3600&refresh_interval_seconds=30&x=1',
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+});
+
+test('Bearer: num cabecalho Authorization a credencial vale mesmo so com letras', () => {
+  const letters = 'abcdefghijklmnopqrstuvwxyzABCD';
+  for (const text of [
+    `Authorization: Bearer ${letters}`,
+    `{"Authorization": "Bearer ${letters}"}`,
+    `curl -H 'authorization: bearer ${letters}' https://api.exemplo.dev`,
+    `req.set('Authorization', 'Bearer ${letters}')`,
+    `headers.Authorization = \`Bearer ${letters}\``,
+    `Proxy-Authorization: Bearer ${letters}`,
+    `Authorization=Bearer ${letters}`,
+    // So maiusculas, mas sem sublinhado: e um valor (base32), nao um marcador.
+    'Authorization: Bearer JBSWYLDPEHPKMFZAONXWKYLTMFZGK',
+    // Fora de um cabecalho continua valendo a regra de letra e digito.
+    'use Bearer abcdefghij0123456789 na chamada',
+    // Um valor sem digito que termina em "-Bearer" nao esconde o Bearer seguinte.
+    'Bearer abcdefghija_TOKENx-Bearer Zabcdefghijklmnopqrstu1',
+  ]) {
+    assert.deepEqual(findSecrets(`rode com ${text} e me diga o erro`), ['cabecalho Bearer'], text);
+  }
+  for (const text of [
+    // Marcadores e referencias no lugar do valor.
+    'Authorization: Bearer YOUR_ACCESS_TOKEN_HERE',
+    'Authorization: Bearer <seu-token-de-acesso-aqui>',
+    'Authorization: Bearer $GITHUB_TOKEN_FOR_RELEASES',
+    'Authorization: Bearer {{access_token_for_the_api}}',
+    'Authorization: Bearer curto',
+    // Prosa: a palavra Bearer fora de um cabecalho, seguida de uma palavra longa sem digito.
+    'o esquema Bearer authenticationmiddlewarefactory cuida disso',
+    'authorization: o esquema Bearer usaumtokenlongosemdigitosaqui',
+    'o cabecalho Authorization usa Bearer e o token vem do login',
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+});
+
+test('cabecalho Authorization com outro esquema: Basic, Token e ApiKey', () => {
+  for (const text of [
+    'curl -H "Authorization: Basic dXNlcjpzZW5oYXNlY3JldGExMjM0NTY=" https://api.exemplo.dev',
+    // Basic vale como o Bearer: base64 sem nenhum digito continua sendo usuario e senha.
+    'Authorization: Basic abcdefghijklmnopqrstuvwxyzABCD',
+    `{"Authorization": "Basic dXNlcjpzZW5oYXNlY3JldGExMjM0NTY="}`,
+    'Authorization: Token 9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b',
+    "req.set('Authorization', 'ApiKey abcdef0123456789abcdef0123')",
+    'authorization: api-key abcdef0123456789abcdef0123',
+    'Proxy-Authorization: Basic dXNlcjpzZW5oYXNlY3JldGExMjM0NTY=',
+  ]) {
+    assert.deepEqual(findSecrets(`rode com ${text} e me diga o erro`), ['cabecalho Authorization'], text);
+  }
+  for (const text of [
+    // Token e ApiKey sao tambem palavras comuns: sem digito, e uma frase ou um nome de funcao.
+    'Authorization: Token get_current_user_permissions',
+    'authorization: apikey configuracaodoservicoexterno',
+    // Marcadores e referencias.
+    'Authorization: Basic YOUR_BASE_CREDENTIALS_HERE',
+    'Authorization: Basic <base64 de usuario:senha>',
+    'Authorization: Token $API_TOKEN_FOR_SERVICE_V2',
+    'Authorization: Basic curto123',
+    // Fora de um cabecalho, estas palavras nao marcam uma credencial.
+    'use Basic abcdefghijklmnopqrstuvwxyzABCD como exemplo',
+    'o token 9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b identifica o commit',
+    'authorization: veja o token 9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b',
   ]) {
     assert.deepEqual(findSecrets(text), [], text);
   }
@@ -303,6 +381,17 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     'barras escapadas em serie': `${B}/`.repeat(size / 2),
     'url escapada em serie': `a:${B}/${B}/b:c`.repeat(size / 9),
     'bearer sem digito': `Bearer ${'A'.repeat(size)}`,
+    'bearer em serie': 'Bearer '.repeat(size / 7),
+    'cabecalho bearer em serie': 'Authorization: Bearer '.repeat(size / 22),
+    'cabecalho bearer com marcador longo': `Authorization: Bearer ${'A_'.repeat(size / 2)}A`,
+    'token em serie': 'token '.repeat(size / 6),
+    'cabecalho token em serie': 'Authorization: Token '.repeat(size / 21),
+    'cabecalho basic com marcador longo': `Authorization: Basic ${'A_'.repeat(size / 2)}A`,
+    'cabecalho token sem digito': `Authorization: Token ${'a'.repeat(size)}`,
+    'esquema fora do cabecalho': `Basic ${'a1'.repeat(size / 2)}`,
+    'referencia longa': `token=$A${'1'.repeat(size)}`,
+    'referencia com pontos': `token=$A${'.1'.repeat(size / 2)}`,
+    'referencia percentual longa': `token=%A1%${'.1'.repeat(size / 2)}`,
     'chave privada sem fim': `-----BEGIN ${'A '.repeat(size / 2)}`,
   };
   for (const [name, text] of Object.entries(inputs)) {
@@ -315,6 +404,9 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
   assert.deepEqual(findSecrets(`${'a'.repeat(size)} API_KEY=CorrectHorseBattery!1234`), ['atribuicao de segredo']);
   assert.deepEqual(findSecrets(`${'eyJ'.repeat(size / 3)} eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop`), ['JWT']);
   assert.deepEqual(findSecrets(`${'x'.repeat(size)} postgres://app:s3nh4@db.exemplo.dev/app`), ['credencial em URL']);
+  assert.deepEqual(findSecrets(`token=$A${'.1'.repeat(size / 2)}!`), ['atribuicao de segredo']);
+  assert.deepEqual(findSecrets(`Authorization: Bearer ${'A_'.repeat(size / 2)}a`), ['cabecalho Bearer']);
+  assert.deepEqual(findSecrets(`Authorization: Basic ${'A_'.repeat(size / 2)}a`), ['cabecalho Authorization']);
 });
 
 test('a requisicao leva tarefa, nomes de arquivos e perguntas tipadas, nunca o conteudo dos arquivos', () => {

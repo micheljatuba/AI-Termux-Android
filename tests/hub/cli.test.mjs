@@ -7,11 +7,12 @@ import test from 'node:test';
 import { describeAgents } from '../../scripts/hub/agents.mjs';
 import { HELP, run } from '../../scripts/hub/cli.mjs';
 import { Orchestrator } from '../../scripts/hub/orchestrator.mjs';
+import { trapRealHome } from './helpers.mjs';
+
+trapRealHome();
 
 const ok = (output) => ({ ok: true, output, error: '', code: 0, timedOut: false, cancelled: false, durationMs: 1500 });
 const bad = (error) => ({ ok: false, output: '', error, code: 1, timedOut: false, cancelled: false, durationMs: 10 });
-
-const NO_COLOR_ENV = { TERMUX_AI_HUB_STATE: '' };
 
 async function setup({ installed = ['claude', 'copilot', 'codex'], handlers = {} } = {}) {
   const base = await mkdtemp(path.join(os.tmpdir(), 'hub-cli-'));
@@ -32,7 +33,8 @@ async function setup({ installed = ['claude', 'copilot', 'codex'], handlers = {}
       err: { write: (text) => (err += text) },
       readInput: async () => '',
       stdinIsTTY: true,
-      env: NO_COLOR_ENV,
+      // O estado (lista de modelos, configuracao do Jev) fica na pasta do proprio teste, nunca no HOME de quem roda.
+      env: { TERMUX_AI_HUB_STATE: path.join(base, 'state') },
       cwd: work,
       orchestrator: make(),
       describe,
@@ -44,6 +46,21 @@ async function setup({ installed = ['claude', 'copilot', 'codex'], handlers = {}
   };
   return { base, work, calls, call, cleanup: () => rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) };
 }
+
+test('o estado dos testes e isolado: sem a pasta do teste, a lista de modelos viria do HOME', async () => {
+  const env = await setup();
+  try {
+    const argv = ['comparar', '-a', 'claude,copilot', 'Explique o projeto'];
+    assert.equal((await env.call(argv)).code, 0, 'com o estado do teste, roda');
+    // Sem TERMUX_AI_HUB_STATE o comando le ~/.local/share/termux-ai; aqui o HOME e uma armadilha com a lista corrompida.
+    const leaked = await env.call(argv, { env: {} });
+    assert.notEqual(leaked.code, 0);
+    assert.match(leaked.err, /lista de modelos permitidos está ilegível/);
+    assert.equal(env.calls.length, 2, 'so a primeira execucao chamou agentes');
+  } finally {
+    await env.cleanup();
+  }
+});
 
 test('ajuda: sem argumentos, --ajuda, --help e ajuda mostram o uso e saem com 0', async () => {
   const env = await setup();

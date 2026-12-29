@@ -873,6 +873,8 @@ test('painel: o Jev avalia so o que sera executado, e um pedido invalido nem e e
       { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'agy'] },
       { mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [{ role: 'custom', agent: 'claude', prompt: 'so uma etapa' }] },
       { mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [...kept, { role: 'custom', agent: 'claude', prompt: '   ' }] },
+      // Instrucao maior que o limite: recusada, e nao aprovada pela metade que o agente receberia.
+      { mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [kept[0], { role: 'custom', agent: 'copilot', prompt: `${'x'.repeat(3990)} NAO APAGUE NADA` }] },
       { mode: 'maestro', prompt: 'Explique o projeto', dir: 'app', agents: [] },
       { mode: 'inexistente', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] },
       { mode: 'compare', prompt: '   ', dir: 'app', agents: ['claude', 'copilot'] },
@@ -880,6 +882,13 @@ test('painel: o Jev avalia so o que sera executado, e um pedido invalido nem e e
       assert.equal((await post(body)).status, 400, JSON.stringify(body));
     }
     assert.equal(seen.length, consulted, 'pedido invalido: o Jev nao e consultado');
+    // No limite, o Jev avalia a instrucao inteira, a mesma que o agente recebe.
+    const whole = `${'x'.repeat(3984)} NAO APAGUE NADA`;
+    const accepted = await post({ mode: 'pipeline', prompt: 'Explique o projeto', dir: 'app', steps: [kept[0], { role: 'custom', agent: 'copilot', prompt: whole }] });
+    assert.equal(accepted.status, 202);
+    assert.equal(seen.at(-1).task, `Explique o projeto\n\nInstrucao da etapa 2: ${whole}`);
+    await waitUntil(async () => (await env.api('GET', `/api/runs/${accepted.json.id}`)).json.status === 'done');
+    assert.ok(env.agentCalls.at(-1).prompt.includes(whole), 'e o agente recebe a mesma instrucao, ate o fim');
   } finally {
     await env.cleanup();
   }

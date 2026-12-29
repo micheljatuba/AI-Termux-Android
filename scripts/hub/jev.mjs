@@ -6,9 +6,10 @@
 // impedem a requisicao. Sem resposta valida do Jev, a decisao e "indisponivel" e nada segue sem
 // confirmacao explicita (falha fechada).
 import { createHash } from 'node:crypto';
-import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { withFileLock, writePrivateAtomic } from './util.mjs';
 
 export const DEFAULT_BASE_URL = 'https://api.typesafe.ai';
 export const DEFAULT_MODEL = 'jev-latest';
@@ -45,6 +46,9 @@ const QUOTED_VALUES = [
 // caracteres de sintaxe de codigo (parenteses, colchetes, chaves, virgula, dois-pontos, igual), que encerram o valor,
 // e o "&" que abre outro parametro (max_tokens=4096&temperature=0.2 sao dois valores, nao um).
 const BARE_VALUE = /(?:\\[^A-Za-z0-9\s]|[A-Za-z0-9/+_.!@#$%^*?-]|&(?![A-Za-z_][A-Za-z0-9_.-]*=))+/y;
+// Sem aspas, e uma referencia e nao a credencial: $VAR, $VAR/caminho, $objeto.campo e %VAR%. Um valor literal que so
+// comeca com "$" ou "%" ($Senha!1234..., um hash $2b$12$...) conta como credencial.
+const BARE_POINTER = /^(?:\$[A-Za-z_][A-Za-z0-9_]*(?:[/.][A-Za-z0-9_./-]*)?|%[A-Za-z_][A-Za-z0-9_]*%.*)$/;
 // Entre aspas, mas so aponta para o valor: ${VAR}, $VAR, {{ var }}, <exemplo>, [oculto], %VAR% ou um endereco.
 const POINTER = /^(?:\$\{.*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{.*\}\}|<.*>|\[.*\]|%[A-Za-z_][A-Za-z0-9_]*%|[a-z][a-z0-9+.-]*:\/\/.*)$/i;
 
@@ -77,7 +81,7 @@ function assignedSecret(text) {
     const value = BARE_VALUE.exec(text)?.[0] ?? '';
     // Sem aspas, codigo e credencial se parecem: exige letra e digito e descarta referencias ($VAR, %VAR%), para
     // nao barrar "token = request.headers.authorization".
-    if (value.length >= SECRET_MIN && /[A-Za-z]/.test(value) && /[0-9]/.test(value) && !/^[$%]/.test(value)) return true;
+    if (value.length >= SECRET_MIN && /[A-Za-z]/.test(value) && /[0-9]/.test(value) && !BARE_POINTER.test(value)) return true;
   }
   return false;
 }
@@ -115,6 +119,40 @@ function jwt(text) {
   return false;
 }
 
+// Credencial num cabecalho Authorization (Authorization: Bearer ..., "Authorization": "Basic ...",
+// .set('Authorization', 'Bearer ...')). O valor e lido sem ser consumido: um esquema dentro dele (abc-Bearer <token>)
+// e conferido como outra ocorrencia. Referencias ($TOKEN, <token>, {token}) nao chegam a formar um valor, e o marcador
+// em maiusculas com sublinhado (YOUR_ACCESS_TOKEN_HERE) fica de fora.
+const TOKEN68 = '[A-Za-z0-9/+_.~-]{20,}';
+const BEARER = new RegExp(`\\bBearer\\s+(?=(${TOKEN68}))`, 'gi');
+const OTHER_SCHEME = new RegExp(`\\b(Basic|Token|Api-?Key)\\s+(?=(${TOKEN68}))`, 'gi');
+const AUTH_HEADER = /authorization["'`]?\s*[:=,]\s*["'`]?\s*$/i;
+const PLACEHOLDER = /^[A-Z]+(?:_[A-Z]+)+$/;
+const inAuthHeader = (text, index) => AUTH_HEADER.test(text.slice(Math.max(0, index - 40), index));
+
+// "Bearer <token>". Solto num texto, exige letra e digito, para nao barrar uma frase. No cabecalho, o que vem depois de
+// Bearer e a credencial, mesmo so com letras.
+function bearer(text) {
+  for (const match of text.matchAll(BEARER)) {
+    const value = match[1];
+    if (!/[A-Za-z]/.test(value)) continue;
+    if (/[0-9]/.test(value)) return true;
+    if (!PLACEHOLDER.test(value) && inAuthHeader(text, match.index)) return true;
+  }
+  return false;
+}
+
+// Os outros esquemas so contam dentro do cabecalho: fora dele, "basic" e "token" sao palavras comuns. Basic
+// (usuario:senha em base64) vale como o Bearer; Token e ApiKey, mesmo no cabecalho, exigem letra e digito.
+function authScheme(text) {
+  for (const match of text.matchAll(OTHER_SCHEME)) {
+    const value = match[2];
+    if (!/[A-Za-z]/.test(value) || PLACEHOLDER.test(value) || !inAuthHeader(text, match.index)) continue;
+    if (/[0-9]/.test(value) || /^basic$/i.test(match[1])) return true;
+  }
+  return false;
+}
+
 const SECRET_RULES = Object.freeze([
   ['chave privada', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ['token GitHub', /gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}/],
@@ -126,7 +164,8 @@ const SECRET_RULES = Object.freeze([
   ['JWT', jwt],
   ['credencial em URL', urlCredential],
   ['atribuicao de segredo', assignedSecret],
-  ['cabecalho Bearer', /\bBearer\s+(?=[A-Za-z0-9/+_.~-]*[0-9])(?=[A-Za-z0-9/+_.~-]*[A-Za-z])[A-Za-z0-9/+_.~-]{20,}/i],
+  ['cabecalho Bearer', bearer],
+  ['cabecalho Authorization', authScheme],
 ]);
 
 const SENSITIVE_DIRS = new Set(['.ssh', '.aws', '.gnupg', '.claude', '.codex', '.copilot', '.gemini', '.ia', 'node_modules']);
@@ -219,12 +258,14 @@ async function ensurePrivateDir(dir) {
 export async function saveJevConfig(state, changes) {
   const files = jevPaths(state);
   await ensurePrivateDir(files.dir);
-  // Um arquivo ilegivel ou corrompido e substituido por inteiro: e assim que "ia typesafe ativar" o conserta.
-  const { saved: current } = await readSavedConfig(files.config);
-  const next = { ...current, ...changes };
-  await writeFile(`${files.config}.next`, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-  await rename(`${files.config}.next`, files.config);
-  return next;
+  // Le, altera e grava sob a mesma trava: "ativar" num terminal e outra mudanca noutro nao se sobrepoem.
+  return withFileLock(files.config, async () => {
+    // Um arquivo ilegivel ou corrompido e substituido por inteiro: e assim que "ia typesafe ativar" o conserta.
+    const { saved: current } = await readSavedConfig(files.config);
+    const next = { ...current, ...changes };
+    await writePrivateAtomic(files.config, `${JSON.stringify(next, null, 2)}\n`);
+    return next;
+  });
 }
 
 export async function saveJevKey(state, key) {
@@ -232,9 +273,7 @@ export async function saveJevKey(state, key) {
   if (!KEY_PATTERN.test(value)) throw new Error('Chave invalida: cole a chave de API criada em console.typesafe.ai');
   const files = jevPaths(state);
   await ensurePrivateDir(files.dir);
-  await writeFile(`${files.key}.next`, `${value}\n`, { mode: 0o600 });
-  await chmod(`${files.key}.next`, 0o600);
-  await rename(`${files.key}.next`, files.key);
+  await writePrivateAtomic(files.key, `${value}\n`);
 }
 
 export async function forgetJevKey(state) {

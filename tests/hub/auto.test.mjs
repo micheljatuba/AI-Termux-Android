@@ -12,6 +12,9 @@ import { saveJevConfig, saveJevKey } from '../../scripts/hub/jev.mjs';
 import { loadModelPolicy, sanitizePolicy } from '../../scripts/hub/models.mjs';
 import { Orchestrator, parseMaestroPlan } from '../../scripts/hub/orchestrator.mjs';
 import { HubError } from '../../scripts/hub/util.mjs';
+import { trapRealHome } from './helpers.mjs';
+
+trapRealHome();
 
 test('cada agente recebe a flag de modelo conferida na sua CLI; nomes perigosos sao ignorados', () => {
   const claude = headlessCommand('claude', { prompt: 'p', dir: '/w', model: 'opus' });

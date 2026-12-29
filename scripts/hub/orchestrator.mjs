@@ -231,7 +231,8 @@ export function parseMaestroPlan(text, allowed, maxTasks, models = {}) {
   const tasks = [];
   for (const [index, item] of list.slice(0, maxTasks).entries()) {
     const prompt = typeof item?.prompt === 'string' ? item.prompt.trim() : '';
-    if (!prompt) return null;
+    // Instrucao longa demais invalida o plano (o coordenador e avisado do limite): cortar tiraria o final dela.
+    if (!prompt || prompt.length > LIMITS.subtaskPrompt) return null;
     const requested = String(item.agente ?? item.agent ?? '').toLowerCase();
     const agent = allowed.includes(requested) ? requested : allowed[index % allowed.length];
     const title = String(item.titulo ?? item.title ?? `Subtarefa ${index + 1}`).trim().slice(0, LIMITS.subtaskTitle);
@@ -241,7 +242,7 @@ export function parseMaestroPlan(text, allowed, maxTasks, models = {}) {
     const permitted = models[agent] ?? [];
     const requestedModel = String(item.modelo ?? item.model ?? '').trim();
     const model = permitted.includes(requestedModel) ? requestedModel : (permitted[0] ?? null);
-    tasks.push({ agent, ...(model ? { model } : {}), title: title || `Subtarefa ${index + 1}`, prompt: prompt.slice(0, LIMITS.subtaskPrompt) });
+    tasks.push({ agent, ...(model ? { model } : {}), title: title || `Subtarefa ${index + 1}`, prompt });
   }
   return tasks;
 }
@@ -302,7 +303,7 @@ function coordinatorPrompt(task, workers, maxTasks, models = {}, { retry = false
       ...(withModels
         ? ['- Quando o agente tiver modelos permitidos, escolha em "modelo" o mais adequado à subtarefa (o mais capaz só quando a subtarefa for difícil); se você omitir, vale o primeiro da lista. Sem lista, omita "modelo".']
         : []),
-      '- Cada prompt deve ser completo e autocontido (o agente não vê as outras subtarefas).',
+      `- Cada prompt deve ser completo e autocontido (o agente não vê as outras subtarefas), com no máximo ${LIMITS.subtaskPrompt} caracteres.`,
       '- Responda SOMENTE com JSON válido, sem texto fora do JSON, neste formato:',
       withModels
         ? '{"tarefas":[{"agente":"<id>","modelo":"<modelo permitido ou omitido>","titulo":"<título curto>","prompt":"<instrução completa>"}]}'
@@ -383,8 +384,10 @@ export function normalizeSpec(spec, installed) {
     options.steps = raw.map((item, index) => {
       const role = ROLES.includes(item?.role) ? item.role : defaults[Math.min(index, defaults.length - 1)];
       // So a etapa personalizada executa (e guarda) a propria instrucao; nas outras, um texto enviado e descartado.
-      const custom = role === 'custom' && typeof item?.prompt === 'string' ? item.prompt.trim().slice(0, LIMITS.subtaskPrompt) : '';
+      const custom = role === 'custom' && typeof item?.prompt === 'string' ? item.prompt.trim() : '';
       if (role === 'custom' && !custom) fail(`Etapa ${index + 1}: escreva a instrução da etapa personalizada`);
+      // Recusa em vez de cortar: uma instrucao cortada perderia justamente o final ("nao apague nada").
+      if (custom.length > LIMITS.subtaskPrompt) fail(`Etapa ${index + 1}: a instrução é longa demais (máximo de ${LIMITS.subtaskPrompt} caracteres)`);
       return { agent: pick(item?.agent, `Etapa ${index + 1}`), role, prompt: custom };
     });
   } else {

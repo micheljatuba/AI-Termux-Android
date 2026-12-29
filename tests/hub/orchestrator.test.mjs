@@ -242,6 +242,29 @@ test('etapa personalizada: "$&", "$\'" e marcadores dentro dos textos não são 
   }
 });
 
+test('pipeline: a instrucao personalizada no limite chega inteira ao agente', async () => {
+  const instruction = `${'x'.repeat(3984)} NAO APAGUE NADA`;
+  assert.equal(instruction.length, 4000);
+  const env = await setup({ claude: () => ok('PLANO'), copilot: () => ok('FEITO') });
+  try {
+    const run = env.orchestrator.start({
+      mode: 'pipeline',
+      prompt: 'tarefa',
+      dir: env.work,
+      steps: [
+        { agent: 'claude', role: 'plan' },
+        { agent: 'copilot', role: 'custom', prompt: `  ${instruction}  ` },
+      ],
+    });
+    assert.equal(run.options.steps[1].prompt, instruction);
+    await env.orchestrator.wait(run.id);
+    assert.equal(run.status, 'done');
+    assert.ok(env.calls[1].prompt.includes(instruction), 'o agente recebe a instrucao ate o fim');
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test('maestro: o coordenador divide, os agentes executam e ele integra', async () => {
   const env = await setup({
     claude: ({ prompt }) => {
@@ -427,6 +450,10 @@ test('parseMaestroPlan valida agentes, limites e formatos', () => {
   assert.equal(english[1].title, 'Subtarefa 2');
   assert.equal(parseMaestroPlan(PLAN, allowed, 1).length, 1);
   assert.equal(parseMaestroPlan('{"tarefas":[{"agente":"claude","prompt":"  "}]}', allowed, 4), null);
+  // Subtarefa longa demais invalida o plano (o coordenador e avisado do limite); no limite, segue inteira.
+  const plan = (prompt) => JSON.stringify({ tarefas: [{ agente: 'claude', titulo: 'T', prompt }] });
+  assert.equal(parseMaestroPlan(plan(`${'x'.repeat(3990)} NAO APAGUE NADA`), allowed, 4), null);
+  assert.equal(parseMaestroPlan(plan(`${'x'.repeat(3984)} NAO APAGUE NADA`), allowed, 4)[0].prompt.length, 4000);
   assert.equal(parseMaestroPlan('{"tarefas":[]}', allowed, 4), null);
   assert.equal(parseMaestroPlan('nada de json', allowed, 4), null);
   assert.equal(parseMaestroPlan('{"tarefas": "x"}', allowed, 4), null);
@@ -649,6 +676,11 @@ test('normalizeSpec recusa pedidos inválidos com mensagens claras', () => {
   reject({ mode: 'compare', prompt: 'a', agents: ['claude', 'copilot'], judge: 'hermes' }, /Hermes Agent não está instalado/);
   reject({ mode: 'pipeline', prompt: 'a', steps: [{ agent: 'claude' }] }, /2 a 6 etapas/);
   reject({ mode: 'pipeline', prompt: 'a', steps: [{ agent: 'claude', role: 'custom' }, { agent: 'copilot' }] }, /instrução da etapa personalizada/);
+  // Instrucao longa demais e recusada, nao cortada: o corte tiraria o final dela.
+  reject(
+    { mode: 'pipeline', prompt: 'a', steps: [{ agent: 'claude' }, { agent: 'copilot', role: 'custom', prompt: `${'x'.repeat(3990)} NAO APAGUE NADA` }] },
+    /Etapa 2: a instrução é longa demais \(máximo de 4000 caracteres\)/,
+  );
   reject({ mode: 'maestro', prompt: 'a', agents: [] }, /pelo menos 1 agente/);
   reject({ mode: 'maestro', prompt: 'a', agents: ['claude'], coordinator: 'codex2' }, /Coordenador/);
 });

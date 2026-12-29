@@ -131,6 +131,14 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   tarefa nao e enviada ao TypeSafe) ate a lista ser refeita; so a falta do
   arquivo significa "sem lista". O reparo e `ia orquestrar modelos limpar`,
   que apaga todas as listas de proposito;
+- alterar a lista de modelos ou a configuracao do Jev le o arquivo, muda e
+  grava de volta. Isso acontece sob uma trava, e cada gravacao usa um arquivo
+  temporario so dela: dois comandos ao mesmo tempo (dois terminais) nao gravam
+  um por cima do outro, o que tiraria em silencio a lista de um agente ou
+  desfaria a ativacao do Jev. A trava de um processo que morreu e retirada
+  sozinha; qualquer outra nao e tocada, e depois de 5 segundos o comando para
+  sem alterar nada e mostra como remove-la. Quem le (uma execucao comecando)
+  nao espera a trava: ve o arquivo antigo ou o novo, sempre inteiro;
 - a deteccao de segredos roda antes de qualquer resultado "sem decisao",
   inclusive o de configuracao ilegivel: `--sem-jev` e a confirmacao do painel
   nunca liberam uma tarefa com credencial. So o Jev desligado de proposito
@@ -139,14 +147,26 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   aspas (`API_KEY=...`) e cabecalhos `Bearer`, inclusive valores com pontuacao
   (`!`, `@`, `#`, `$`, `&`) e com escapes (`\"`, `\!`). Referencias como
   `${VAR}`, `<sua-chave>` e valores mascarados (`********`) nao contam;
+- um valor sem aspas que so comeca com `$` ou `%` (`token: $Senha!1234...`,
+  um hash `$2b$12$...`) conta como credencial. So fica de fora a referencia
+  simples a variavel: `$NOME`, `$NOME/caminho`, `$objeto.campo` e `%NOME%`;
+- num cabecalho `Authorization`, o que vem depois de `Bearer` ou de `Basic`
+  conta como credencial mesmo so com letras, com 20 caracteres ou mais; depois
+  de `Token` ou `ApiKey`, que tambem sao palavras comuns, conta com letra e
+  digito. Fica de fora o marcador em maiusculas com sublinhado
+  (`YOUR_ACCESS_TOKEN_HERE`). Fora de um cabecalho, so `Bearer` seguido de um
+  valor com letra e digito e credencial, para uma frase nao ser barrada;
 - credencial em endereco (`esquema://usuario:senha@host`) e detectada com o
   esquema em maiusculas ou minusculas, com o usuario vazio
   (`redis://:senha@host`) e com as barras escapadas de JSON (`https:\/\/...`);
 - limites conhecidos dessa deteccao, que e uma lista de formatos e nao uma
   garantia: valor com menos de 20 caracteres, senha com espacos, nome de
   campo fora da lista (`password`, `passwd`, `senha`, `secret`, `token`,
-  `api_key`) e senha passada como opcao de comando separada por espaco
-  (`--password valor`) passam. Nao cole credenciais na tarefa;
+  `api_key`), senha passada como opcao de comando separada por espaco
+  (`--password valor`, `curl -u usuario:senha`), chave posta direto no
+  cabecalho `Authorization`, sem esquema e sem um formato conhecido, e senha
+  sem aspas com a forma exata de uma referencia (`$` seguido so de letras,
+  digitos e sublinhado) passam. Nao cole credenciais na tarefa;
 - segredo nao tem atalho em nenhum momento: a verificacao local (tarefa e
   nomes de arquivos) e repetida na hora de executar, depois da confirmacao no
   painel ou da pergunta no terminal, sem nova consulta ao Jev. Um arquivo com
@@ -164,6 +184,11 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   modo, nao rodam e nao sao enviados. A confirmacao e um codigo de uso unico, com validade de 5
   minutos, preso ao pedido e a decisao mostrados: o servidor nao aceita um
   "confirmado" generico nem reaproveita o codigo em outro pedido;
+- nenhuma instrucao e cortada em silencio: a instrucao de uma etapa
+  personalizada com mais de 4000 caracteres e recusada (antes era cortada, e o
+  agente nao recebia o final dela, onde costumam ficar as restricoes), e uma
+  subtarefa do coordenador acima desse limite invalida o plano. O que o Jev
+  avalia e o que o agente recebe sao o mesmo texto, ate o fim;
 - a decisao e um filtro adicional, **nao uma garantia**: a classificacao de um
   modelo pode errar. Ela nao substitui as permissoes dos agentes nem a sua
   revisao.
