@@ -1498,6 +1498,8 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
     '{"url":"https://${HOST?missing}","email":"alice@example.com"}',
     '{"url":"https://db:${PORT:?missing}","email":"alice@example.com"}',
     '{"url":"https://${HOST:?missing}?x=1","email":"alice@example.com"}',
+    '{"url":"https://${HOST:?missing}:${PORT:?missing}#top","email":"alice@example.com"}',
+    // Com usuario e senha antes, a leitura para no "?" da referencia e nem chega ao host: so a senha conta.
     '{"url":"https://app:${A}@${HOST:?missing}:${PORT:?missing}#top","email":"alice@example.com"}',
     // O que pode vir entre a aspa que fecha e o texto do "@": separadores, textos completos e numeros.
     '{"https://app:${A}@host":"alice@example.com"}',
@@ -1589,6 +1591,9 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
     '{"url":"https://${HOST:?","senha":"x:S3cret@db"}',
     '{"url":"https://${HOST:?a?b}:1","senha":"S3cret@db"}',
     '{"url":"https://db:${PORT:?x}y","senha":"S3cret@db"}',
+    '{"url":"https://${HOST:?missing}:${PORT:?missing}x#top","senha":"S3cret@db"}',
+    '{"url":"https://app:S3cret@${HOST:?missing}:${PORT:?missing}#top","email":"alice@example.com"}',
+    'curl "https://${HOST:?missing}:${PORT:?missing}#top":S3cret@db',
     '{"u":"https://app:S3cret@${HOST:?x}","e":"a@b"}',
     'curl "https://${HOST:?missing}":S3cret@db',
     '{"url":"https://${A}${","senha":"x:S3cret@db"}',
