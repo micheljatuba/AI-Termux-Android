@@ -1430,7 +1430,20 @@ test('runHeadless com processo real: a chave do TypeSafe e o token do painel nao
   }
 });
 
-test('runHeadless com processo real: cancelar encerra também os processos filhos', { skip: !POSIX }, async () => {
+// Um zumbi (ja morto, ainda nao recolhido pelo pai) conta como encerrado.
+async function isRunning(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  const stat = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => '');
+  return !/^\d+ \(.*\) Z /.test(stat);
+}
+
+// O prazo e menor que o sono do filho: se o filho sobrevivesse, a saida ficaria aberta ate ele acabar sozinho,
+// e o teste passaria um minuto depois em vez de falhar.
+test('runHeadless com processo real: cancelar encerra também os processos filhos', { skip: !POSIX, timeout: 30000 }, async () => {
   const stub = await stubEnvironment({ agy: 'sleep 60 &\necho $! > "$STUB_DIR/filho.pid"\nwait' });
   try {
     const controller = new AbortController();
@@ -1444,31 +1457,17 @@ test('runHeadless com processo real: cancelar encerra também os processos filho
     controller.abort();
     const result = await pending;
     assert.equal(result.cancelled, true);
+    // O filho fica orfao ao morrer, e quem o recolhe e o init, quando quiser: ate la ele e um zumbi, ja encerrado.
     let alive = true;
     for (let attempt = 0; attempt < 50 && alive; attempt += 1) {
-      try {
-        process.kill(childPid, 0);
-        await sleep(40);
-      } catch {
-        alive = false;
-      }
+      alive = await isRunning(childPid);
+      if (alive) await sleep(40);
     }
     assert.equal(alive, false, 'o processo filho não pode sobreviver ao cancelamento');
   } finally {
     await stub.cleanup();
   }
 });
-
-// Um zumbi (ja morto, ainda nao recolhido pelo pai) conta como encerrado.
-async function isRunning(pid) {
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-  const stat = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => '');
-  return !/^\d+ \(.*\) Z /.test(stat);
-}
 
 test('runHeadless com processo real: se o processo principal sair, os agentes não ficam soltos', { skip: !POSIX, timeout: 30000 }, async () => {
   const stub = await stubEnvironment({ agy: 'sleep 60 &\necho $! > "$STUB_DIR/filho.pid"\nwait' });
