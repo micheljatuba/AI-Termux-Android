@@ -473,7 +473,7 @@ ia orquestrar auto "Revisar a seguranca do login e propor correcoes"
 
 1. **O Jev decide:** bloqueia tarefas perigosas, pede confirmacao ou mais detalhes e escolhe o modo.
 2. **O Hermes coordena** (ou o agente indicado pelo Jev, se o Hermes nao estiver instalado): divide a tarefa e escolhe, para cada parte, o agente e o modelo.
-3. **Voce ve o plano numa linha e confirma** (`--sim` sem terminal).
+3. **Voce ve o plano numa linha e confirma** (`--sim` sem terminal). Se o plano difere do que o Jev indicou, a linha diz por que: por exemplo, quando ele indica o Hermes, que nao le arquivos, o Hermes so coordena e a linha diz quem executa.
 4. Claude, Codex, Copilot, OpenCode e Antigravity executam as partes em paralelo; o Hermes integra a resposta final.
 
 O Hermes so escolhe modelos da lista que voce definir com `ia orquestrar modelos`;
@@ -545,7 +545,7 @@ agente roda com as travas da propria CLI:
 | Codex | `exec -s read-only`; sem sandbox funcional no Android, ele pode nao conseguir ler arquivos (veja [Codex no Android](#codex-no-android)) |
 | Antigravity | Modo `plan` |
 | OpenCode | Agente `plan`, com edicao negada |
-| Hermes | Apenas as ferramentas `web` e `search`, numa pasta vazia fora do projeto: nao le nem altera arquivos. Ao julgar ou integrar respostas de outros agentes, roda sem nenhuma ferramenta de rede |
+| Hermes | Apenas as ferramentas `web` e `search`, numa pasta vazia fora do projeto e de qualquer repositorio: nao le nem altera arquivos. Ao julgar ou integrar respostas de outros agentes, ou ao receber uma subtarefa escrita por um coordenador que le arquivos, roda sem nenhuma ferramenta de rede |
 
 O progresso e o resultado de cada etapa tambem aparecem no painel, na aba
 **Orquestrar**, com o historico na aba **Historico**.
@@ -609,7 +609,10 @@ nao contam como credencial; o texto colado a uma referencia (`%NOME%Senha...`,
 `${NOME:-senha-padrao...}` com ou sem aspas, `${PREFIXO}Senha...`) conta.
 Tambem nao contam o caminho de um arquivo (`"$HOME/.config/app/token.txt"`),
 a leitura do ambiente (`process.env.S3_SECRET_KEY`) e o nome que so descreve
-o segredo (`token_file`, `secret_name`, `tokenizer`). A deteccao e por formato e tem limites (por exemplo, senhas com
+o segredo (`token_file`, `secret_name`, `tokenizer`). Num endereco, a senha que e so uma referencia ou um valor
+mascarado (`postgres://app:${DB_PASSWORD}@db`, `postgres://app:********@db`)
+tambem nao conta; a senha escrita, sim. Senhas em outra escrita (acentos,
+cirilico, chines) contam com ou sem aspas. A deteccao e por formato e tem limites (por exemplo, senhas com
 menos de 20 caracteres passam), entao nao cole credenciais. Isso vale tambem quando
 o Jev esta sem decisao (por exemplo, com a configuracao ilegivel): `--sem-jev`
 e a confirmacao do painel nao liberam uma tarefa com credencial.
@@ -658,8 +661,11 @@ opcao `10` do menu; sem a instalacao, o comando apenas avisa como instalar.
 No painel e na orquestracao, o Hermes usa so as ferramentas `web` e `search`
 e roda numa pasta vazia, fora do projeto: ele nao le nem altera os arquivos.
 Quando o pedido traz respostas de outros agentes (juiz de uma comparacao,
-integracao do maestro, etapas seguintes de um pipeline), ele roda sem nenhuma
-ferramenta de rede. Ele aparece em `ia versoes` e em
+integracao do maestro, etapas seguintes de um pipeline) ou uma subtarefa
+escrita por um coordenador que le arquivos, ele roda sem nenhuma ferramenta
+de rede. Se a pasta temporaria (`TMPDIR`) ficar dentro do projeto ou de um
+repositorio Git, o Hermes nao roda na orquestracao e a mensagem diz o que
+ajustar. Ele aparece em `ia versoes` e em
 `ia diagnostico` (versao e login, sem exibir chaves).
 
 ## Continuar em outro aparelho

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -345,6 +345,36 @@ test('maestro: o coordenador divide, os agentes executam e ele integra', async (
     assert.ok(env.calls.every((call) => call.prompt.startsWith(READONLY_PREAMBLE)));
     // O coordenador e avisado do limite de cada subtarefa: acima dele o plano e recusado, nao cortado.
     assert.match(env.calls[0].prompt, /com no máximo 4000 caracteres/);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('maestro: subtarefa escrita por coordenador que le arquivos chega sem rede a quem a recebe', async () => {
+  const plan = '```json\n{"tarefas":[{"agente":"hermes","titulo":"Pesquisar","prompt":"Procure a documentacao"},{"agente":"copilot","titulo":"Riscos","prompt":"Liste os riscos"}]}\n```';
+  const planner = ({ prompt }) => ok(prompt.includes('maestro de uma equipe') ? plan : 'INTEGRADO');
+  const env = await setup({ claude: planner, hermes: planner, copilot: () => ok('RISCOS') });
+  const offlineOf = () => env.calls.splice(0).map((call) => [call.agent, call.offline]);
+  const spec = { mode: 'maestro', prompt: 'Analise o projeto', dir: env.work, agents: ['hermes', 'copilot'] };
+  try {
+    // Coordenador que le arquivos (Claude): o texto de cada subtarefa pode trazer o que estava no repositorio, e o
+    // Hermes que a recebe roda sem rede, como o que recebe respostas de outros agentes.
+    let run = env.orchestrator.start({ ...spec, coordinator: 'claude' });
+    await env.orchestrator.wait(run.id);
+    assert.equal(run.status, 'done', run.error);
+    let calls = offlineOf();
+    assert.deepEqual(calls[0], ['claude', false], 'plano: so a tarefa');
+    assert.deepEqual(calls.slice(1, -1).sort(), [['copilot', true], ['hermes', true]], 'subtarefas escritas por quem leu o projeto');
+    assert.deepEqual(calls.at(-1), ['claude', true], 'integracao');
+
+    // Coordenador que nao le arquivos (Hermes): a subtarefa nao tem como trazer o que esta no projeto.
+    run = env.orchestrator.start({ ...spec, coordinator: 'hermes' });
+    await env.orchestrator.wait(run.id);
+    assert.equal(run.status, 'done', run.error);
+    calls = offlineOf();
+    assert.deepEqual(calls[0], ['hermes', false], 'plano');
+    assert.deepEqual(calls.slice(1, -1).sort(), [['copilot', false], ['hermes', false]], 'subtarefas escritas por quem nao leu o projeto');
+    assert.deepEqual(calls.at(-1), ['hermes', true], 'integracao');
   } finally {
     await env.cleanup();
   }
@@ -946,6 +976,84 @@ test('runHeadless: quem nao le arquivos roda numa pasta vazia, fora do projeto, 
   }
 });
 
+test('runHeadless: o Hermes nao roda se a pasta temporaria fica dentro do projeto ou de um repositorio', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'hub-isolamento-'));
+  const before = process.env.TMPDIR;
+  const attempt = async (tmp, project, agent = 'hermes') => {
+    const fake = fakeSpawn((child) => {
+      child.stdout.write('ok\n');
+      child.emit('close', 0, null);
+    });
+    process.env.TMPDIR = tmp;
+    try {
+      const result = await runHeadless({ agent, prompt: 'x', dir: project, timeoutMs: 5000, spawnFn: fake.spawnFn });
+      return { result, spawned: fake.spawned, left: await readdir(tmp) };
+    } finally {
+      if (before === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = before;
+    }
+  };
+  const refused = (out, reason, note) => {
+    assert.equal(out.result.ok, false, note);
+    assert.match(out.result.error, /^Hermes Agent não roda: a pasta temporária \(.+\) /, note);
+    assert.match(out.result.error, reason, note);
+    assert.match(out.result.error, /Aponte TMPDIR para uma pasta fora do projeto e de repositórios\.$/, note);
+    assert.equal(out.spawned.length, 0, `${note}: o processo nem e iniciado`);
+    assert.deepEqual(out.left, [], `${note}: a pasta criada some`);
+  };
+  try {
+    const project = path.join(base, 'projeto');
+    await mkdir(path.join(project, '.tmp'), { recursive: true });
+    await writeFile(path.join(project, 'AGENTS.md'), 'instrucoes vindas do repositorio');
+    const free = path.join(base, 'livre');
+    await mkdir(free);
+
+    // TMPDIR dentro do projeto: a pasta "vazia" ficaria abaixo do AGENTS.md, que o Hermes carrega da raiz ate ela.
+    refused(await attempt(path.join(project, '.tmp'), project), /fica dentro da pasta do projeto/, 'dentro do projeto');
+    // Uma pasta do projeto com nome comecado por ".." continua sendo do projeto.
+    await mkdir(path.join(project, '..cache'));
+    refused(await attempt(path.join(project, '..cache'), project), /fica dentro da pasta do projeto/, 'pasta "..cache" do projeto');
+    // O projeto e a propria pasta temporaria.
+    refused(await attempt(free, free), /fica dentro da pasta do projeto/, 'o projeto e a pasta temporaria');
+    if (POSIX) {
+      // Os caminhos sao comparados depois de resolvidos os atalhos, de um lado e do outro.
+      await symlink(path.join(project, '.tmp'), path.join(base, 'atalho-tmp'));
+      refused(await attempt(path.join(base, 'atalho-tmp'), project), /fica dentro da pasta do projeto/, 'TMPDIR por um atalho');
+      await symlink(project, path.join(base, 'atalho-projeto'));
+      refused(await attempt(path.join(project, '.tmp'), path.join(base, 'atalho-projeto')), /fica dentro da pasta do projeto/, 'projeto por um atalho');
+    }
+
+    // O projeto e uma subpasta de um repositorio e TMPDIR e outra: fora do projeto, mas abaixo da mesma raiz Git.
+    const repo = path.join(base, 'repo');
+    await mkdir(path.join(repo, '.git'), { recursive: true });
+    await mkdir(path.join(repo, 'pacotes', 'app'), { recursive: true });
+    await mkdir(path.join(repo, '.tmp'));
+    refused(await attempt(path.join(repo, '.tmp'), path.join(repo, 'pacotes', 'app')), /fica dentro de um repositório Git \(.*repo\)/, 'no mesmo repositorio');
+    // Um repositorio qualquer acima da pasta temporaria tambem conta, e ".git" pode ser um arquivo (worktree).
+    const tree = path.join(base, 'worktree');
+    await mkdir(path.join(tree, 'a', 'tmp'), { recursive: true });
+    await writeFile(path.join(tree, '.git'), 'gitdir: /outro/lugar\n');
+    refused(await attempt(path.join(tree, 'a', 'tmp'), project), /fica dentro de um repositório Git \(.*worktree\)/, 'em outro repositorio');
+
+    // Fora do projeto e de repositorios: roda, na pasta vazia.
+    const out = await attempt(free, project);
+    assert.equal(out.result.ok, true, out.result.error);
+    assert.equal(out.spawned.length, 1);
+    assert.equal(await realpath(path.dirname(out.spawned[0].options.cwd)), await realpath(free), 'a pasta de trabalho fica na pasta temporaria');
+    assert.deepEqual(out.left, []);
+    // Uma pasta vizinha com nome parecido nao e "dentro do projeto".
+    await mkdir(path.join(base, 'projeto-tmp'));
+    assert.equal((await attempt(path.join(base, 'projeto-tmp'), project)).result.ok, true);
+
+    // Quem le arquivos roda na pasta do projeto de qualquer jeito: a pasta temporaria nao entra na conta.
+    const reader = await attempt(path.join(project, '.tmp'), project, 'claude');
+    assert.equal(reader.result.ok, true, reader.result.error);
+    assert.equal(reader.spawned[0].options.cwd, project);
+  } finally {
+    await removeTree(base);
+  }
+});
+
 test('runHeadless com processo real: o Hermes nao enxerga a pasta do projeto', { skip: !POSIX }, async () => {
   const stub = await stubEnvironment({ hermes: 'pwd > "$STUB_DIR/cwd.txt"\nls -A | wc -l > "$STUB_DIR/count.txt"\necho "ARGS:$*"' });
   const project = path.join(stub.base, 'projeto');
@@ -1001,7 +1109,7 @@ test('runHeadless: falhas explicam o motivo', async () => {
   assert.match((await runHeadless({ agent: 'agy', prompt: 'x', dir: '/tmp', timeoutMs: 5000, spawnFn: empty.spawnFn })).error, /sem resposta/);
 
   const missing = fakeSpawn((child) => child.emit('error', Object.assign(new Error('spawn hermes ENOENT'), { code: 'ENOENT' })));
-  assert.match((await runHeadless({ agent: 'hermes', prompt: 'x', dir: '/tmp', timeoutMs: 5000, spawnFn: missing.spawnFn })).error, /hermes não encontrado no PATH/);
+  assert.match((await runHeadless({ agent: 'hermes', prompt: 'x', dir: path.join(os.tmpdir(), 'projeto-que-nao-existe'), timeoutMs: 5000, spawnFn: missing.spawnFn })).error, /hermes não encontrado no PATH/);
 
   const throwing = (() => {
     throw new Error('EACCES');
@@ -1031,8 +1139,52 @@ test('runHeadless: tempo esgotado e cancelamento encerram o processo', async () 
 
   const early = new AbortController();
   early.abort();
-  const instant = await runHeadless({ agent: 'agy', prompt: 'x', dir: '/tmp', timeoutMs: 60000, signal: early.signal, spawnFn: fakeSpawn().spawnFn });
+  const never = fakeSpawn();
+  const instant = await runHeadless({ agent: 'agy', prompt: 'x', dir: '/tmp', timeoutMs: 60000, signal: early.signal, spawnFn: never.spawnFn });
+  assert.equal(instant.ok, false);
   assert.equal(instant.cancelled, true);
+  assert.equal(instant.error, 'Cancelado');
+  assert.equal(never.spawned.length, 0, 'cancelada antes de comecar: o processo nem e iniciado');
+
+  // Cancelada dentro da propria criacao do processo: ele e encerrado na hora, sem esperar o tempo limite.
+  const sync = new AbortController();
+  const inner = fakeSpawn();
+  const abrupt = await runHeadless({
+    agent: 'agy',
+    prompt: 'x',
+    dir: '/tmp',
+    timeoutMs: 1500,
+    signal: sync.signal,
+    spawnFn: (...args) => {
+      const child = inner.spawnFn(...args);
+      sync.abort();
+      return child;
+    },
+  });
+  assert.equal(abrupt.cancelled, true);
+  assert.equal(abrupt.timedOut, false);
+  assert.ok(inner.spawned[0].signals.includes('SIGTERM'));
+
+  // Hermes: o cancelamento chega enquanto a pasta de trabalho ainda esta sendo criada. O processo nao e iniciado.
+  const project = await mkdtemp(path.join(os.tmpdir(), 'hub-projeto-'));
+  try {
+    const during = new AbortController();
+    const hermes = fakeSpawn();
+    const preparing = runHeadless({ agent: 'hermes', prompt: 'x', dir: project, timeoutMs: 60000, signal: during.signal, spawnFn: hermes.spawnFn });
+    during.abort();
+    const stopped = await preparing;
+    assert.equal(stopped.cancelled, true);
+    assert.equal(stopped.error, 'Cancelado');
+    assert.equal(hermes.spawned.length, 0, 'cancelada durante a preparacao: o Hermes nao e iniciado');
+    // Cancelada depois de iniciado, o processo e encerrado como sempre.
+    const late = new AbortController();
+    const running = fakeSpawn(() => late.abort());
+    assert.equal((await runHeadless({ agent: 'hermes', prompt: 'x', dir: project, timeoutMs: 60000, signal: late.signal, spawnFn: running.spawnFn })).cancelled, true);
+    assert.equal(running.spawned.length, 1);
+    assert.ok(running.spawned[0].signals.includes('SIGTERM'));
+  } finally {
+    await removeTree(project);
+  }
 });
 
 test('runHeadless: OpenCode sem raciocínio e saídas enormes truncadas', async () => {

@@ -192,7 +192,11 @@ test('nomes de arquivos: a leitura tem teto na listagem inteira, sem carregar pa
 // barra a leitura.
 // A identidade do que a verificacao deixou sem conferir: a lista inteira das pastas que nao puderam ser lidas, em
 // ordem, e o teto quando ele foi atingido.
-const scanId = (unreadable, limit = null) => createHash('sha256').update(JSON.stringify([unreadable, limit])).digest('hex');
+// "stopped": onde a leitura parou no teto (a pasta, o primeiro item nao conferido e as pastas ainda por ler).
+const scanId = (unreadable, limit = null, stopped = []) =>
+  createHash('sha256')
+    .update(JSON.stringify([unreadable, limit === null ? null : [limit, ...stopped]]))
+    .digest('hex');
 
 const failingOpen = (codeFor) => async (dir) => {
   const code = codeFor(dir);
@@ -213,7 +217,7 @@ test('verificacao local dos nomes: a pasta inteira, sem os limites do que e envi
 
     // Teto de itens: acima dele a verificacao fica incompleta, e isso e dito.
     assert.deepEqual(await scan({ limit: 11 }), { secrets: [], count: 11, unverified: '', unverifiedId: '' }, 'exatamente no teto ainda e completa');
-    assert.deepEqual(await scan({ limit: 10 }), { secrets: [], count: 10, unverified: 'a pasta tem mais de 10 itens', unverifiedId: scanId([], 10) });
+    assert.deepEqual(await scan({ limit: 10 }), { secrets: [], count: 10, unverified: 'a pasta tem mais de 10 itens', unverifiedId: scanId([], 10, ['src/deep/deeper/deepest', 'longe.js', []]) });
 
     // Mais fundo do que a listagem enviada alcanca.
     const deep = path.join(ws.project, 'src', 'deep', 'deeper', 'deepest', `${token}.txt`);
@@ -244,7 +248,7 @@ test('verificacao local dos nomes: a pasta inteira, sem os limites do que e envi
         for (let index = 0; index < total; index += 1) yield { name: index === total - 1 ? `${token}.txt` : `f${index}.txt`, isDirectory: () => false };
       })();
     assert.deepEqual(await scan({ open: crowd(50_000) }), { secrets: ['token GitHub'], count: 50_000, unverified: '', unverifiedId: '' });
-    assert.deepEqual(await scan({ open: crowd(50_001) }), { secrets: [], count: 50_000, unverified: 'a pasta tem mais de 50000 itens', unverifiedId: scanId([], 50_000) });
+    assert.deepEqual(await scan({ open: crowd(50_001) }), { secrets: [], count: 50_000, unverified: 'a pasta tem mais de 50000 itens', unverifiedId: scanId([], 50_000, ['', `${token}.txt`, []]) });
 
     // Tudo o que aparece na pasta e conferido: nome de pasta, de item oculto, de arquivo de credencial e de atalho.
     for (const [kind, target, create] of [
@@ -320,7 +324,7 @@ test('verificacao local dos nomes: a pasta inteira, sem os limites do que e envi
       secrets: [],
       count: 8,
       unverified: 'não foi possível ler a pasta "docs" (EACCES); a pasta tem mais de 8 itens',
-      unverifiedId: scanId(['"docs" (EACCES)'], 8),
+      unverifiedId: scanId(['"docs" (EACCES)'], 8, ['src', 'deep', []]),
     });
     await rm(path.join(ws.project, 'docs'), { recursive: true });
     const broken = async () => {
@@ -363,6 +367,42 @@ test('verificacao local dos nomes: a pasta inteira, sem os limites do que e envi
     await rm(outside, { recursive: true, force: true });
     await ws.cleanup();
   }
+});
+
+test('verificacao local dos nomes: no teto, a identidade diz onde a leitura parou', async () => {
+  // Pasta de mentira: cada chave e uma pasta, com os itens na ordem em que a leitura os entrega.
+  const fake = (tree) => async (dir) => {
+    const rel = path.relative('/raiz', dir).split(path.sep).join('/');
+    return tree[rel].map((name) => ({ name, isDirectory: () => `${rel ? `${rel}/` : ''}${name}` in tree }));
+  };
+  const scan = (tree, limit) => scanProjectNames('/raiz', { limit, open: fake(tree) });
+  const base = { '': ['A', 'B'], A: ['a1', 'a2'], B: ['b1', 'b2'] };
+  const first = await scan(base, 3);
+  assert.deepEqual(first, { secrets: [], count: 3, unverified: 'a pasta tem mais de 3 itens', unverifiedId: scanId([], 3, ['A', 'a2', ['B']]) });
+  // A mesma pasta, lida de novo: a mesma identidade, e o aviso aceito continua valendo.
+  assert.equal((await scan(base, 3)).unverifiedId, first.unverifiedId);
+
+  // Nenhuma das duas leituras teve erro, o motivo mostrado e o mesmo, mas a segunda para em outra pasta: o que fica
+  // sem conferir e outro, e o aviso aceito para a primeira nao vale para ela.
+  const moved = await scan({ '': ['A', 'B'], A: [], B: ['b1', 'b2'] }, 3);
+  assert.equal(moved.unverified, first.unverified);
+  assert.equal(moved.unverifiedId, scanId([], 3, ['B', 'b2', []]));
+  assert.notEqual(moved.unverifiedId, first.unverifiedId);
+  // Na mesma pasta, parando em outro item.
+  assert.equal((await scan({ ...base, A: ['a0', 'a1', 'a2'] }, 3)).unverifiedId, scanId([], 3, ['A', 'a1', ['B']]));
+  // No mesmo item, com outra pasta ainda por ler.
+  assert.equal((await scan({ '': ['A', 'C'], A: ['a1', 'a2'], C: ['c1'] }, 3)).unverifiedId, scanId([], 3, ['A', 'a2', ['C']]));
+  // No mesmo lugar, com outro teto.
+  const wider = await scan({ ...base, '': ['x', 'A', 'B'] }, 4);
+  assert.equal(wider.unverifiedId, scanId([], 4, ['A', 'a2', ['B']]));
+  assert.notEqual(wider.unverifiedId, first.unverifiedId);
+  // A ordem em que as pastas por ler foram encontradas nao muda o que ficou sem conferir.
+  const pending = { A: ['a1'], B: [], C: [] };
+  const oneWay = await scan({ ...pending, '': ['A', 'B', 'C'] }, 3);
+  assert.equal(oneWay.unverifiedId, scanId([], 3, ['A', 'a1', ['B', 'C']]));
+  assert.equal((await scan({ ...pending, '': ['A', 'C', 'B'] }, 3)).unverifiedId, oneWay.unverifiedId);
+  // Exatamente no teto nao ha o que identificar.
+  assert.deepEqual(await scan(base, 6), { secrets: [], count: 6, unverified: '', unverifiedId: '' });
 });
 
 test(
@@ -1161,6 +1201,91 @@ test('atribuicao de segredo: senha em outra escrita conta; nome que descreve, re
   flagged('API_KEY=CorrectHorseBattery1234');
 });
 
+test('atribuicao de segredo: sem aspas, letras e simbolos de qualquer escrita; entre aspas, %VAR% so aponta', () => {
+  const P = 'CorrectHorseBattery1234';
+  const flagged = (text) => assert.deepEqual(findSecrets(text), ['atribuicao de segredo'], text);
+  const clean = (text) => assert.deepEqual(findSecrets(text), [], text);
+
+  // Sem aspas, a senha em outra escrita e lida inteira e conta como qualquer outra: 20 caracteres, letra e digito.
+  flagged('password=ПарольПарольПароль12345');
+  flagged('senha: 密码密码密码密码密码密码密码密码密码密码1234');
+  flagged('senha=SenhaDaAplicação2024Forte');
+  flagged('PASSWORD=çãõéíáúâêôàü12345678');
+  flagged(`token: Sen${'\u0303'}haDaAplicacao2024Forte`); // acento escrito em separado
+  flagged('password=абвгдежзийклмнопрст١٢٣'); // digitos de outra escrita
+  flagged('<password>ПарольПарольПароль12345</password>');
+  flagged('export DB_PASSWORD=ПарольПарольПароль12345 && ./deploy.sh');
+  // Simbolos fora do ASCII que um teclado escreve fazem parte do valor.
+  flagged('password=Tr0ub4dor€Horse£Battery');
+  flagged('password=Senha§Forte°2024¡Agora');
+  flagged('password=abc→def←ghi↑jkl↓mno1');
+  // Pontuacao fora do ASCII (reticencias, travessao, a aspa que fecha, ponto final chines) encerra o valor: o que
+  // vem colado depois dela nao e emendado.
+  clean('senha: exemplo1…substitua_pelo_valor_real');
+  clean('senha: exemplo1—substitua_pelo_valor_real');
+  clean('senha: “exemplo1”substitua_pelo_valor_real');
+  clean('token: abc123。然后继续写下去的说明文字不是口令的一部分');
+  // A regra do valor sem aspas continua a mesma: letra e digito, 20 caracteres, e o valor acaba no espaco.
+  clean('password=ПарольПарольПарольПароль'); // so letras
+  clean('password=١٢٣٤٥٦٧٨٩٠١٢٣٤٥٦٧٨٩٠١٢٣'); // so digitos
+  clean('password=€€€€€€€€€€€€€€€€€€€€€€€€'); // so simbolos
+  clean('password=Пароль12345'); // curta
+  clean('senha: configuração da aplicação em 2024');
+  clean('token: autenticação, sessão e renovação em 2 etapas');
+  // Referencia de codigo e caminho com letras de outra escrita continuam sendo referencia.
+  clean('token = self.configuração.token_de_acesso2');
+  clean('senha = config.usuário.senha_padrão_2024');
+  clean('token=./configuração/token-2024-app.txt');
+  clean('token=/home/usuário/Área/token-2024-app.txt');
+  clean('token=$HOME/Área/token-2024-app.txt');
+  clean('TOKEN="$HOME/Área/token-2024-app.txt"');
+  clean('TOKEN="${HOME}/Área/token-2024-app.txt"');
+  clean('password="$config.banco.senha_padrão_v2"');
+  clean('token = usuário.sessão.token_de_acesso2()');
+  // Tambem quando o nome comeca com a letra de outra escrita.
+  clean('senha = config.área.senha_padrão_2024');
+  clean('token = ação.sessão.token_de_acesso2()');
+  clean('password="$config.área.senha_padrão_v2"');
+  // E o que nao e referencia inteira continua contando.
+  flagged('token = usuário.sessão.token_de_acesso2');
+  flagged('token=./configuração+token2024-do-aplicativo');
+  flagged('password=config.usuário!SenhaPadrão2024x');
+  flagged('TOKEN="$HOME/Área token"'.replace(' token', '!CorrectHorseBattery1234'));
+
+  // Aspas tipograficas (texto colado de um documento ou de um chat) so marcam o trecho, como a crase.
+  flagged(`senha: “${P}”`);
+  flagged(`senha: «${P}»`);
+  flagged(`api_key: ‘${P}’`);
+  flagged(`password=„${P}“`);
+  flagged('senha: “ПарольПарольПароль12345”');
+  flagged(`api_key: \`${P}\``);
+  clean('senha: “Senha2024”'); // curta
+  clean('senha: “uma frase qualquer com 2024 no meio dela”');
+  clean(`senha: “” ${P}`); // o valor e o que vem logo depois da marca
+  assert.deepEqual(findSecrets(`senha: “${P}” e mais texto`), ['atribuicao de segredo'], 'o valor acaba na aspa que fecha');
+
+  // Entre aspas, %VAR% e referencia como sem elas: num valor que comeca com %VAR%, conta o que sobra sem as referencias.
+  clean('password="%DATABASE_PASSWORD_VALUE_V2%-sufixo"');
+  clean("password='%DATABASE_PASSWORD_VALUE_V2%-sufixo'");
+  clean('password="""%DATABASE_PASSWORD_VALUE_V2%-sufixo"""');
+  clean(String.raw`{"password": "%DATABASE_PASSWORD_VALUE_V2%-sufixo"}`);
+  clean(String.raw`"{\"password\": \"%DATABASE_PASSWORD_VALUE_V2%-sufixo\"}"`);
+  clean('password="%APP_DATABASE_PASSWORD%%APP_DATABASE_SUFFIX%"');
+  clean('password="%APP_DATABASE_PASSWORD%${APP_DATABASE_SUFFIX}"');
+  clean('password="%APP_DATABASE_PASSWORD%/${APP_DATABASE_SUFFIX}-v2"');
+  clean('password=%DATABASE_PASSWORD_VALUE_V2%-sufixo'); // sem aspas ja era assim
+  clean('password="${A}%DATABASE_PASSWORD_VALUE_V2%-sufixo"'); // %VAR% abre o texto que sobra sem a referencia
+  // O texto literal colado a referencia continua sendo julgado.
+  flagged(`password="%A%${P}"`);
+  flagged(`password='%A%${P}'`);
+  flagged(`password="%v%\${A}${P}"`);
+  flagged(`password="%A%%B%${P}"`);
+  // %VAR% so e referencia quando abre o valor: no meio, "%" e um caractere de senha como outro qualquer.
+  flagged('password="Correct%Horse%Battery1234"');
+  flagged('password="abc%DATABASE_PASSWORD_VALUE%"');
+  flagged('password="${A}Correct%Horse%Battery1234"');
+});
+
 test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () => {
   const ten = 'abcdefghij';
   for (const text of [
@@ -1221,6 +1346,70 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
   ]) {
     assert.deepEqual(findSecrets(text), [], text);
   }
+
+  // A senha do endereco: so o texto literal conta. Referencia inteira e valor mascarado nao sao a credencial.
+  for (const text of [
+    'postgres://app:${DB_PASSWORD}@db',
+    'postgres://${DB_USER}:${DB_PASSWORD}@db',
+    'postgres://${DB_USER:-app}:${DB_PASSWORD}@db', // o ":" de ${DB_USER:-app} faz parte do usuario
+    'postgres://${DB_USER:-{a}:b}:${DB_PASSWORD}@db', // com chaves dentro do valor padrao
+    'postgres://app:${DB_PASSWORD}${DB_SUFFIX}@db',
+    'postgres://app:${DB_PASSWORD:-${OUTRA}}@db',
+    'postgres://app:${DB_PASSWORD:-}@db',
+    'postgres://app:$DB_PASSWORD@db',
+    'postgres://app:$_@db',
+    'postgres://app:%DB_PASSWORD%@db',
+    'postgres://app:{{db_password}}@db',
+    'postgres://app:${{secrets.DB_PASSWORD}}@db',
+    'postgres://app:<senha>@db',
+    'postgres://app:[oculto]@db',
+    'socks5h://<username>:<password>@proxy-host',
+    'mongodb://${string}:${string}@${string}:${number}',
+    'postgres://user:********@db',
+    'https://***:***@proxy.exemplo.dev',
+    'postgres://user:••••••••@db',
+    'postgres://user:...@db',
+    'http://{}:{}@{}:9000/caminho',
+    'https://${GH_USER:-bot}@github.com/x', // usuario com valor padrao, sem senha
+    '{"url":"postgres:\\/\\/app:${DB_PASSWORD}@db"}', // barras escapadas, como em JSON
+  ]) {
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+  for (const text of [
+    // Texto literal colado a referencia, antes, depois ou entre duas.
+    'postgres://app:${DB_PASSWORD}S3cret@db',
+    'postgres://app:S3cret${DB_PASSWORD}@db',
+    'postgres://app:${A}x${B}@db',
+    'postgres://app:$DB_PASSWORD!x@db',
+    'postgres://app:%DB_PASSWORD%x@db',
+    'postgres://app:x%DB_PASSWORD%@db',
+    'postgres://app:<senha>123@db',
+    'postgres://app:{{db_password}}9@db',
+    // O valor padrao e texto literal.
+    'postgres://app:${DB_PASSWORD:-postgres}@db',
+    'postgres://app:${DB_PASSWORD:-${OUTRA:-postgres}}@db',
+    // A senha vem depois do usuario, com ou sem referencia nele.
+    'postgres://${DB_USER:-app}:S3cret@db',
+    'postgres://${DB_USER}:S3cret@db',
+    // Sem chaves, so o nome em maiusculas e lido como variavel: "$ecret" pode ser a senha.
+    'postgres://app:$ecret@db',
+    'postgres://app:$db_password@db',
+    'postgres://app:$Senha2024@db',
+    // Mascara com letra ou digito no meio, e senha com escape de endereco.
+    'postgres://app:***a***@db',
+    'postgres://app:****1@db',
+    'postgres://app:p%40ss@db',
+    'postgres://app:пароль@db',
+    // Chaves que nao se fecham nao sao referencia: na duvida, conta.
+    'postgres://app:${DB_PASSWORD@db',
+    'postgres://a${b:S3cret@db',
+    '{"url":"postgres:\\/\\/app:${DB_PASSWORD}S3cret@db"}',
+  ]) {
+    assert.deepEqual(findSecrets(text), ['credencial em URL'], text);
+  }
+  // O endereco so com referencias nao esconde o que vem depois dele.
+  assert.deepEqual(findSecrets('de postgres://app:${DB_PASSWORD}@db para postgres://app:S3cret@db2'), ['credencial em URL']);
+  assert.deepEqual(findSecrets('postgres://user:********@db e postgres://user:s3nh4@db'), ['credencial em URL']);
 
   // O nome: a palavra-chave vale ate o fim do nome, com prefixo e sufixo, e "api-key" aceita o hifen.
   const value = 'ExampleCredential0123456789';
@@ -1342,6 +1531,36 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
   })) {
     const started = process.hrtime.bigint();
     assert.deepEqual(findSecrets(text), ['atribuicao de segredo'], name);
+    const ms = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.ok(ms < 2000, `${name}: ${ms.toFixed(0)} ms para ${text.length} caracteres`);
+  }
+  // As leituras novas (letras de qualquer escrita sem aspas, %VAR% entre aspas, senha de endereco) tambem sao lineares.
+  for (const [name, text, expected] of [
+    ['url: chaves abertas em serie na senha', `a://b:${'${'.repeat(size / 2)}@c`, []],
+    ['url: chaves abertas em serie no usuario', `a://${'${a:'.repeat(size / 4)}@c`, ['credencial em URL']],
+    ['url: chaves fechadas em serie', `a://b:${'${a}'.repeat(size / 4)}@c`, []],
+    ['url: valor padrao aninhado', `a://b:${'${a:-'.repeat(size / 5)}${'}'.repeat(size / 5)}@c`, ['credencial em URL']],
+    ['url: menor-que em serie', `a://b:${'<'.repeat(size)}@c`, []],
+    ['url: colchetes em serie', `a://b:${'['.repeat(size)}@c`, []],
+    ['url: enderecos em serie com referencia', 'a://b:${C}@d '.repeat(size / 13), []],
+    ['url: enderecos em serie sem arroba', 'a://b:${C}'.repeat(size / 10), []],
+    ['url: dois-pontos em serie', `a://${':'.repeat(size)}@c`, []],
+    ['url: mascara longa', `a://b:${'*'.repeat(size)}@c`, []],
+    ['outra escrita: letras sem aspas', `password=${'é'.repeat(size)}`, []],
+    ['outra escrita: letras e digitos sem aspas', `password=${'я1'.repeat(size / 2)}`, ['atribuicao de segredo']],
+    ['outra escrita: simbolos sem aspas', `password=${'€'.repeat(size)}`, []],
+    ['outra escrita: acentos soltos', `password=${'e\u0301'.repeat(size / 2)}1`, ['atribuicao de segredo']],
+    ['outra escrita: nomes ligados por ponto', `token=self${'.çã1'.repeat(size / 4)}`, []],
+    ['outra escrita: caminho entre aspas', `token="$A/${'ç/'.repeat(size / 2)}"`, []],
+    ['outra escrita: campos entre aspas', `token="$A${'.ç1'.repeat(size / 3)}"`, []],
+    ['outra escrita: aspas tipograficas em serie', `senha: ${'“'.repeat(size)}`, []],
+    ['outra escrita: atribuicoes em serie', 'senha=çãé1 '.repeat(size / 11), []],
+    ['%VAR% em serie entre aspas', `password="${'%a%'.repeat(size / 3)}"`, []],
+    ['% em serie entre aspas', `password="%a%${'%'.repeat(size)}"`, []],
+    ['%VAR% com chaves entre aspas', `password="%a%${'${b}%c%'.repeat(size / 7)}"`, []],
+  ]) {
+    const started = process.hrtime.bigint();
+    assert.deepEqual(findSecrets(text), expected, name);
     const ms = Number(process.hrtime.bigint() - started) / 1e6;
     assert.ok(ms < 2000, `${name}: ${ms.toFixed(0)} ms para ${text.length} caracteres`);
   }

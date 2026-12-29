@@ -381,16 +381,49 @@ test('ia typesafe configurar, esquecer e ativar: a chave e a configuracao mudam 
   try {
     assert.deepEqual(await command('configurar'), ['grava chave', 'grava configuracao']);
     assert.deepEqual(await jevState(ws.state), { key: JEV_KEY, enabled: true });
-    assert.deepEqual(await command('esquecer'), ['apaga chave', 'grava configuracao']);
+    assert.deepEqual(await command('esquecer'), ['grava configuracao', 'apaga chave']);
     assert.deepEqual(await jevState(ws.state), { key: null, enabled: false });
     // Com a chave so na variavel de ambiente do comando, ativar vale e nao procura o arquivo.
     assert.deepEqual(await command('ativar', { TYPESAFE_API_KEY: JEV_KEY }), ['grava configuracao']);
     assert.deepEqual(await jevState(ws.state), { key: null, enabled: true });
-    assert.deepEqual(await command('esquecer'), ['apaga chave', 'grava configuracao']);
+    assert.deepEqual(await command('esquecer'), ['grava configuracao', 'apaga chave']);
     await saveJevKey(ws.state, JEV_KEY);
     // A chave e conferida dentro da mesma trava que grava a ativacao.
     assert.deepEqual(await command('ativar'), ['le chave', 'grava configuracao']);
     assert.deepEqual(await jevState(ws.state), { key: JEV_KEY, enabled: true });
+    // Esquecer grava a desativacao antes de apagar a chave. Se a gravacao falhar (disco cheio), nada mudou: a chave
+    // continua la e a frente continua ativa. Na ordem inversa sobraria a frente ativa e sem chave.
+    seen.length = 0;
+    const rename = fsPromises.rename;
+    fsPromises.rename = (from, to) => {
+      if (to === files.config) return Promise.reject(Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' }));
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(forgetJev(ws.state), { code: 'ENOSPC' });
+    } finally {
+      fsPromises.rename = rename;
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(seen.map(([step]) => step), [], 'a chave nao e tocada');
+    assert.deepEqual(await jevState(ws.state), { key: JEV_KEY, enabled: true });
+    assert.equal(owner(), null, 'a trava e liberada mesmo com a falha');
+    assert.deepEqual((await readdir(files.dir)).filter((name) => name.endsWith('.tmp')), [], 'sem arquivo temporario esquecido');
+    // E a chave que nao pode ser apagada depois da gravacao deixa a frente desligada, nunca ativa e sem chave.
+    const rm = fsPromises.rm;
+    fsPromises.rm = (target, ...rest) => {
+      if (target === files.key) return Promise.reject(Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }));
+      return rm(target, ...rest);
+    };
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(forgetJev(ws.state), { code: 'EACCES' });
+    } finally {
+      fsPromises.rm = rm;
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(await jevState(ws.state), { key: JEV_KEY, enabled: false });
   } finally {
     Object.assign(fsPromises, original);
     syncBuiltinESMExports();

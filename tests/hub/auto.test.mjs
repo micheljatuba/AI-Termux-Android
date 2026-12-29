@@ -203,9 +203,23 @@ test('autoPlan: a lista de modelos vale em todos os modos e o plano segue o agen
   const swapped = plan({ mode: 'direct', agent: 'codex' });
   assert.deepEqual(swapped.spec.agents, ['claude']);
   assert.match(swapped.summary, /atenção: o Jev indicou codex, que não está disponível para ler arquivos aqui$/);
-  // Indicar o proprio coordenador nao e troca.
-  assert.doesNotMatch(plan({ mode: 'direct', agent: 'hermes' }).summary, /atenção/);
-  assert.doesNotMatch(plan({ mode: 'maestro' }).summary, /atenção/);
+  // O Jev indicou o Hermes, que nao le arquivos: ele esta no plano, mas coordenando ou julgando. Quem executa e outro,
+  // e a linha do plano diz quem.
+  const viaHermes = plan({ mode: 'direct', agent: 'hermes' });
+  assert.deepEqual(viaHermes.spec, { mode: 'maestro', agents: ['claude'], coordinator: 'hermes', maxTasks: 1, models: { claude: ['sonnet', 'opus'] } });
+  assert.match(
+    viaHermes.summary,
+    /^Plano do Jev: direto · agente Claude Code · coordenador Hermes Agent · 1 subtarefa .* \(somente leitura\) · atenção: o Jev indicou hermes para executar, mas ele não lê arquivos: aqui ele só coordena, e quem executa é Claude Code$/,
+  );
+  assert.match(plan({ mode: 'maestro', agent: 'hermes' }).summary, /atenção: o Jev indicou hermes para executar, mas ele não lê arquivos: aqui ele só coordena, e quem executa é Claude Code, GitHub Copilot$/);
+  assert.match(plan({ mode: 'compare', agent: 'hermes' }).summary, /atenção: o Jev indicou hermes para executar, mas ele não lê arquivos: aqui ele só julga, e quem executa é Claude Code, GitHub Copilot$/);
+  // No pipeline nao ha coordenador, e sem o Hermes instalado ele nao esta aqui: nos dois casos fica fora do plano.
+  assert.match(plan({ mode: 'pipeline', agent: 'hermes' }).summary, /atenção: o Jev indicou hermes, que não está disponível para ler arquivos aqui$/);
+  assert.match(plan({ mode: 'direct', agent: 'hermes' }, { installed: noHermes }).summary, /atenção: o Jev indicou hermes, que não está disponível para ler arquivos aqui$/);
+  // Sem indicacao, ou com a de quem executa, nao ha o que avisar.
+  for (const route of [{ mode: 'maestro' }, { mode: 'direct' }, { mode: 'direct', agent: 'claude' }, { mode: 'maestro', agent: 'copilot' }, { mode: 'compare', agent: 'copilot' }, { mode: 'pipeline', agent: 'copilot' }]) {
+    assert.doesNotMatch(plan(route).summary, /atenção/, JSON.stringify(route));
+  }
 
   // Comparar e pipeline: ninguem escolhe modelo, entao o plano leva a lista e mostra o que vai rodar (o primeiro).
   const compare = plan({ mode: 'compare', agent: 'claude' });

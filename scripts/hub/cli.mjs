@@ -294,9 +294,17 @@ export function autoPlan({ route, installed, readers, policy }) {
     text = `maestro · coordenador ${label(coordinator)} · agentes ${order.map(label).join(', ')} · até 4 subtarefas${modelsText(allowedFor(order), { chosen: true })}`;
     if (route.mode === 'compare') notes.push('o Jev sugeriu comparar, que pede 2 agentes que leem arquivos; aqui só há 1');
   }
-  // O plano executado pode diferir do que o Jev indicou; quando difere, a linha do plano diz por que.
-  if (route.agent && route.agent !== lead && route.agent !== coordinator) {
-    notes.push(`o Jev indicou ${route.agent}, que não está disponível para ler arquivos aqui`);
+  // O plano executado pode diferir do que o Jev indicou; quando difere, a linha do plano diz por que. O agente
+  // indicado que nao le arquivos (o Hermes) pode ate estar no plano, mas coordenando ou julgando: quem executa e outro,
+  // e a linha diz quem.
+  if (route.agent && route.agent !== lead) {
+    const role = spec.coordinator === route.agent ? 'coordena' : spec.judge === route.agent ? 'julga' : null;
+    const executors = (spec.agents ?? []).map(label).join(', ');
+    notes.push(
+      role
+        ? `o Jev indicou ${route.agent} para executar, mas ele não lê arquivos: aqui ele só ${role}, e quem executa é ${executors}`
+        : `o Jev indicou ${route.agent}, que não está disponível para ler arquivos aqui`,
+    );
   }
   return { spec, summary: `Plano do Jev: ${text} (somente leitura)${notes.length ? ` · atenção: ${notes.join('; ')}` : ''}` };
 }

@@ -2,7 +2,7 @@
 // pipeline e maestro) e guarda o historico em disco.
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { READONLY_PREAMBLE, describeAgents, getAgent, headlessCommand } from './agents.mjs';
@@ -105,20 +105,44 @@ export function describeFailure(stdout, stderr, code) {
   return text ? `Saiu com código ${code}: ${text}` : `Saiu com código ${code} sem mensagem`;
 }
 
+// O Hermes carrega as instrucoes do repositorio (AGENTS.md, .hermes.md) da raiz Git ate a pasta de trabalho. A pasta
+// vazia so isola se estiver fora do projeto e de qualquer repositorio: com TMPDIR apontando para dentro do projeto,
+// ela seria criada ali. Os caminhos sao comparados depois de resolvidos os atalhos.
+async function isolationProblem(folder, project) {
+  const real = await realpath(folder);
+  const projectReal = await realpath(project).catch(() => path.resolve(project));
+  const rel = path.relative(projectReal, real);
+  const outside = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  if (!outside) return 'fica dentro da pasta do projeto';
+  for (let current = real; ; current = path.dirname(current)) {
+    if (await lstat(path.join(current, '.git')).then(() => true, () => false)) return `fica dentro de um repositório Git (${current})`;
+    if (path.dirname(current) === current) return '';
+  }
+}
+
 // Executa um agente uma unica vez (headless, somente leitura). "offline": o pedido traz respostas de outros agentes.
 // Quem nao le arquivos (Hermes) roda numa pasta vazia, criada so para esta execucao: dentro do projeto ele carregaria
 // as instrucoes do repositorio (AGENTS.md), e texto controlado pelo repositorio chegaria a um agente com ferramentas
 // de rede.
 export async function runHeadless(options) {
-  if (getAgent(options.agent)?.reads !== false) return spawnHeadless(options, options.dir);
+  const agent = getAgent(options.agent);
+  // Quem nao tem execucao automatica (o terminal) nem chega a ter pasta: a recusa vem de spawnHeadless.
+  if (agent?.reads !== false || !agent.headless) return spawnHeadless(options, options.dir);
+  const refused = (error) => ({ ok: false, output: '', error, code: null, timedOut: false, cancelled: false, durationMs: 0 });
   let empty;
   try {
     empty = await mkdtemp(path.join(os.tmpdir(), 'ia-hub-'));
   } catch (error) {
-    const message = `Não foi possível criar a pasta de trabalho de ${labelOf(options.agent)}: ${error.message}`;
-    return { ok: false, output: '', error: message, code: null, timedOut: false, cancelled: false, durationMs: 0 };
+    return refused(`Não foi possível criar a pasta de trabalho de ${labelOf(options.agent)}: ${error.message}`);
   }
   try {
+    // Sem conseguir conferir onde a pasta ficou (a leitura falha), a execucao acaba em erro: o agente nao roda.
+    const problem = await isolationProblem(empty, options.dir);
+    if (problem) {
+      return refused(
+        `${labelOf(options.agent)} não roda: a pasta temporária (${os.tmpdir()}) ${problem}. Aponte TMPDIR para uma pasta fora do projeto e de repositórios.`,
+      );
+    }
     return await spawnHeadless(options, empty);
   } finally {
     await rm(empty, { recursive: true, force: true }).catch(() => {});
@@ -139,6 +163,9 @@ function spawnHeadless({ agent, prompt, dir, model = null, offline = false, time
     ...extra,
   });
   if (!spec) return Promise.resolve(failure(`${labelOf(agent)} não suporta execução automática`));
+  // Cancelada antes de comecar (por exemplo, enquanto a pasta de trabalho era criada): o processo nem e iniciado, e
+  // nenhuma chamada chega ao provedor.
+  if (signal?.aborted) return Promise.resolve(failure('Cancelado', { cancelled: true }));
 
   return new Promise((resolve) => {
     let stdout = '';
@@ -680,7 +707,8 @@ export class Orchestrator extends EventEmitter {
     return step;
   }
 
-  // "fed": o pedido desta etapa traz respostas de outros agentes (juiz, integracao, etapa seguinte do pipeline).
+  // "fed": o pedido desta etapa traz texto escrito por outros agentes (juiz, integracao, etapa seguinte do pipeline,
+  // subtarefa escrita por um coordenador que le arquivos).
   async #runStep(run, signal, step, prompt, { fed = false } = {}) {
     if (signal.aborted) {
       step.status = 'cancelled';
@@ -841,7 +869,10 @@ export class Orchestrator extends EventEmitter {
     });
     this.#changed(run);
 
-    await Promise.all(workers.map(({ task, step }) => this.#runStep(run, signal, step, withPreamble(task.prompt))));
+    // O texto de cada subtarefa foi escrito pelo coordenador. Se ele le arquivos, esse texto pode trazer o que estava
+    // no repositorio, e quem o recebe roda sem rede, como quem recebe respostas de outros agentes.
+    const fed = getAgent(coordinator)?.reads !== false;
+    await Promise.all(workers.map(({ task, step }) => this.#runStep(run, signal, step, withPreamble(task.prompt), { fed })));
     if (signal.aborted) return;
     const results = workers.map(({ task, step }) => ({ ...task, status: step.status, output: step.output, error: step.error }));
     if (!results.some((entry) => entry.status === 'done')) {

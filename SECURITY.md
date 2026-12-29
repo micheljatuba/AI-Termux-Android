@@ -132,7 +132,12 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   outras pastas sem conferir (ou ficar incompleta depois de uma decisao em
   que estava completa), nada roda, porque a pessoa nao tinha sido avisada
   disso. A comparacao usa a lista inteira de pastas e erros, e nao o resumo
-  mostrado ("pasta X e mais 1"), que seria igual para pastas diferentes;
+  mostrado ("pasta X e mais 1"), que seria igual para pastas diferentes.
+  Quando o motivo e o teto de 50 mil itens, entra tambem onde a leitura
+  parou: a pasta que estava sendo lida, o primeiro item nao conferido e as
+  pastas que ainda faltavam. Se a pasta mudar entre o aviso e a execucao e a
+  leitura parar em outro ponto, o que fica sem conferir e outro e nada roda
+  ate um novo aviso ser aceito;
 - seguir sem a decisao do Jev e seguir com a verificacao local incompleta sao
   dois riscos, e cada um pede o seu aceite: `--sem-jev` aceita so o primeiro.
   Com o Jev indisponivel e a verificacao incompleta, sem terminal e preciso
@@ -186,7 +191,10 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   tempo, `esquecer` nunca avisa "chave apagada" com uma chave que o outro
   gravou no meio do caminho, e a frente de decisao nao fica ativa sem chave:
   um comando entra inteiro antes ou inteiro depois do outro. Se a trava nao
-  sair, o comando para sem apagar nem gravar nada;
+  sair, o comando para sem apagar nem gravar nada. `esquecer` grava a
+  desativacao antes de apagar a chave: se a gravacao falhar (disco cheio),
+  nada mudou, e se a chave nao puder ser apagada a frente fica desligada,
+  nunca ativa e sem chave;
 - a deteccao de segredos roda antes de qualquer resultado "sem decisao",
   inclusive o de configuracao ilegivel: `--sem-jev` e a confirmacao do painel
   nunca liberam uma tarefa com credencial. So o Jev desligado de proposito
@@ -197,7 +205,12 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   `${VAR}`, `<sua-chave>` e valores mascarados (`********`) nao contam. Letra
   e digito de qualquer escrita contam: uma senha so com caracteres chineses,
   cirilicos ou acentuados e uma senha, e so um valor feito apenas de sinais e
-  tratado como mascarado;
+  tratado como mascarado. Vale com e sem aspas: sem elas, o valor e lido com
+  as letras e os digitos de qualquer escrita e com os simbolos fora do ASCII
+  que um teclado escreve (`€`, `£`, `§`, `°`), e continua precisando de letra
+  e digito e de 20 caracteres. Aspas tipograficas (`senha: “valor”`, texto
+  colado de um documento) so marcam o trecho, como a crase: o valor dentro
+  delas segue a regra do valor sem aspas;
 - o nome precisa guardar o segredo, e nao descreve-lo. Nome que termina numa
   palavra como `file`, `path`, `url`, `name`, `field`, `type`, `ref` ou
   `version`, separada por `_` ou pela maiuscula (`token_file`, `secret_name`,
@@ -241,7 +254,9 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   continua julgado pelo tamanho, como antes;
 - uma referencia nao leva junto o texto literal colado nela: o que sobra do
   valor sem as referencias e julgado como qualquer outro valor. Vale para
-  `%NOME%Senha...1234`, para o texto entre duas referencias
+  `%NOME%Senha...1234` (com ou sem aspas: num valor que comeca com `%NOME%`,
+  conta o texto que sobra sem as referencias, entao `"%NOME%-sufixo"` so
+  aponta para o valor), para o texto entre duas referencias
   (`"${A}Senha...1234${B}"`, tambem com `{{a}}`, `<a>` e `[a]`) e para o
   valor padrao de `${NOME:-padrao}`, inclusive um dentro do outro (ate 8
   niveis; alem disso o valor e tratado como credencial). Um valor com
@@ -275,7 +290,14 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   (`new AuthenticationHeaderValue("Basic", "...")`);
 - credencial em endereco (`esquema://usuario:senha@host`) e detectada com o
   esquema em maiusculas ou minusculas, com o usuario vazio
-  (`redis://:senha@host`) e com as barras escapadas de JSON (`https:\/\/...`);
+  (`redis://:senha@host`) e com as barras escapadas de JSON (`https:\/\/...`).
+  So o texto literal da senha conta: uma referencia inteira
+  (`${DB_PASSWORD}`, `$DB_PASSWORD`, `%DB_PASSWORD%`, `{{senha}}`, `<senha>`,
+  `[oculto]`) e um valor mascarado (`********`) nao sao a credencial. O texto
+  colado a uma referencia (`${DB_PASSWORD}S3cret`) e o valor padrao
+  (`${DB_PASSWORD:-postgres}`) contam, e a senha comeca no primeiro `:` fora
+  de `${...}` (o de `${DB_USER:-app}` faz parte do usuario). Sem chaves, so o
+  nome em maiusculas e lido como variavel: `$ecret` pode ser a senha e conta;
 - limites conhecidos dessa deteccao, que e uma lista de formatos e nao uma
   garantia: valor com menos de 20 caracteres, senha com espacos, nome de
   campo fora da lista (`password`, `passwd`, `senha`, `secret`, `token`,
@@ -289,6 +311,10 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   (`setBearerAuth("...")`, `HTTPBasicAuth("usuario", "senha")`), senha
   com a forma exata de uma referencia, com ou sem aspas (`$` seguido so de
   letras, digitos e sublinhado, e tambem `$nome/caminho` e `$nome.campo`),
+  valor entre aspas que comeca com `%NOME%` e tem menos de 20 caracteres
+  fora das referencias (`"%NOME%Senha2024"`), senha de endereco com a forma
+  de uma variavel em maiusculas (`$SENHA`), escrita inteira dentro de um
+  marcador (`<Senha2024>`, `[Senha2024]`) ou feita so de sinais,
   valor sem aspas que comeca como leitura de objeto conhecido (`self.`,
   `config.`, `process.env.`) ou como caminho (`./`, `../`, `/home/`, `/etc/`
   e as outras pastas da lista), nomes ligados por ponto seguidos de `(`,
@@ -302,7 +328,11 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   espaco dentro das chaves (`${NOME:-duas palavras}Senha...1234`), literal
   bruto ou formatado (`r"Senha...1234"`, `f"Senha...1234"`, quase sempre uma
   expressao regular ou um modelo) e outros prefixos e delimitadores de texto
-  (`@"..."`, `r#"..."#`, `%q(...)`) passam. Nao cole credenciais na tarefa;
+  (`@"..."`, `r#"..."#`, `%q(...)`) passam. No sentido contrario, um trecho
+  sem espacos com 20 caracteres ou mais, letra e digito, logo depois de um
+  nome como `senha:` ou `token:`, e barrado mesmo sendo uma frase: acontece
+  em linguas escritas sem espaco entre as palavras, e a saida e reescrever o
+  trecho. Nao cole credenciais na tarefa;
 - segredo nao tem atalho em nenhum momento: a verificacao local (tarefa e
   nomes de arquivos) e repetida logo antes de iniciar, sem nova consulta ao
   Jev, tanto na tarefa que o Jev liberou quanto na que a pessoa confirmou, no
@@ -310,7 +340,12 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   enquanto o TypeSafe responde, ou enquanto a pessoa decide, impede a
   execucao. So o Jev desligado de proposito roda sem essa verificacao, e o
   que vale e o estado dele na hora da decisao: desliga-lo em outro terminal
-  durante a espera nao dispensa a verificacao de uma decisao ja tomada;
+  durante a espera nao dispensa a verificacao de uma decisao ja tomada. No
+  painel, um pedido que chega com uma confirmacao que nao vale mais (vencida,
+  ja usada ou de outro pedido) e encontra o Jev desligado e recusado, em vez
+  de virar um pedido novo sem verificacao: quem confirma acha que esta
+  aceitando a decisao que viu. Enviado de novo, sem confirmacao, ele segue
+  como qualquer pedido com o Jev desligado;
 - o Hermes nao le arquivos, mas pode receber texto que veio deles: como juiz
   de uma comparacao, ao integrar as subtarefas do maestro e nas etapas de um
   pipeline depois da primeira, o pedido traz respostas de agentes que leram o
@@ -318,10 +353,21 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   de tarefas interna, `-t todo`), para que uma instrucao plantada num arquivo
   nao consiga mandar o trecho citado para um endereco externo. As ferramentas
   `web` e `search` ficam so para os papeis em que o pedido e a tarefa escrita
-  pela pessoa (plano do maestro, primeira etapa). Alem disso, ele roda numa
-  pasta vazia, criada para cada execucao e apagada no fim, e nao na pasta do
-  projeto: dentro dela ele carregaria o `AGENTS.md` do repositorio como
-  instrucao. Se a pasta nao puder ser criada, ele nao roda. Limites: isso
+  pela pessoa (plano do maestro, primeira etapa). A subtarefa do maestro
+  tambem entra nessa regra quando o coordenador le arquivos
+  (`maestro -a hermes -c claude`): o texto dela foi escrito por quem leu o
+  projeto, e o Hermes que a recebe roda sem rede; com o Hermes coordenando,
+  o texto da subtarefa nao tem como trazer o que esta no projeto. Alem
+  disso, ele roda numa pasta vazia, criada para cada execucao e apagada no
+  fim, e nao na pasta do projeto: dentro dela ele carregaria o `AGENTS.md`
+  do repositorio como instrucao, que ele le da raiz Git ate a pasta de
+  trabalho. Por isso a pasta vazia precisa ficar fora do projeto e de
+  qualquer repositorio Git, com os atalhos ja resolvidos: se `TMPDIR`
+  aponta para dentro do projeto (ou de um repositorio), o Hermes nao roda e
+  a mensagem diz para apontar `TMPDIR` para outro lugar. Se a pasta nao
+  puder ser criada, ele tambem nao roda, e uma execucao cancelada antes de
+  o processo comecar (inclusive enquanto a pasta e criada) nao o inicia.
+  Limites: isso
   nao foi validado com um Hermes de verdade (a leitura foi do codigo-fonte
   da versao 1.0.6); uma pasta de trabalho configurada no proprio Hermes
   (`terminal.cwd`) continua valendo; e os outros agentes leem o projeto por

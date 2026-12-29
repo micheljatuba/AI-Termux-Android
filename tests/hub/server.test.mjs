@@ -523,7 +523,9 @@ test('API de execuções: iniciar, acompanhar por revisão, enviar o resultado e
     await env.api('POST', `/api/runs/${id}/send`, { body: { name: 'ia-claude-1', enter: true } });
     assert.equal(env.sessions.calls.at(-1)[3].enter, true);
 
-    assert.equal((await env.api('POST', `/api/runs/${id}/cancel`)).status, 409);
+    // A execucao aparece como concluida um instante antes de terminar de gravar o resultado. So depois disso ela
+    // recusa o cancelamento e aceita ser apagada; num disco lento, esse instante e maior que as chamadas acima.
+    await waitUntil(async () => (await env.api('POST', `/api/runs/${id}/cancel`)).status === 409, { message: 'a execução concluída deveria recusar o cancelamento' });
     assert.equal((await env.api('DELETE', `/api/runs/${id}`)).status, 200);
     assert.equal((await env.api('GET', `/api/runs/${id}`)).status, 404);
     assert.equal((await env.api('GET', '/api/runs/..%2f..%2fetc')).status, 404);
@@ -1251,6 +1253,21 @@ test('painel com as protecoes reais: Jev, segredo conferido de novo antes de ini
     assert.equal(env.agentCalls.length, callsWhenOff);
     // Com o Jev desligado, um pedido novo roda sem a verificacao, como sempre.
     assert.equal((await post(spec)).status, 202);
+    // Ja a confirmacao que nao vale mais (gasta na tentativa acima, inventada ou no formato antigo) nao vira pedido
+    // novo: quem confirma acha que esta aceitando a decisao que viu, tomada com o Jev ativo. Com o Jev desligado nesse
+    // meio tempo, a execucao comecaria sem a verificacao local, e o arquivo com segredo esta la. Nada roda.
+    const countRuns = async () => (await env.api('GET', '/api/runs')).json.runs.length;
+    const runsWhenStale = await countRuns();
+    for (const stale of [asked.json.confirm, 'codigo-inventado', true, 0, '']) {
+      const refused = await post({ ...spec, confirmed: stale });
+      assert.equal(refused.status, 409, JSON.stringify(stale));
+      assert.equal(refused.json.jev, 'stale');
+      assert.equal(refused.json.confirm, undefined, 'sem codigo novo: nao ha decisao a confirmar');
+      assert.match(refused.json.error, /confirmação não vale mais.*o Jev foi desligado.*Nada foi executado/);
+    }
+    assert.equal(await countRuns(), runsWhenStale, 'nenhuma execucao e criada');
+    // Sem confirmacao no pedido, e um pedido novo, que com o Jev desligado segue.
+    for (const none of [null, false]) assert.equal((await post({ ...spec, confirmed: none })).status, 202, JSON.stringify(none));
     // De novo ativo, o arquivo fundo na pasta barra ja na decisao, sem nenhum envio.
     await saveJevConfig(state, { enabled: true });
     const sentBefore = requests.length;

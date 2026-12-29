@@ -98,6 +98,9 @@ function decorate(session, now) {
   return { ...session, idleSec, state };
 }
 
+const STALE_CONFIRMATION =
+  'A confirmação não vale mais (venceu, já foi usada ou o pedido mudou) e o Jev foi desligado nesse meio tempo. Nada foi executado; envie o pedido de novo.';
+
 export function createHub({
   token,
   root,
@@ -299,6 +302,10 @@ export function createHub({
       if (!confirmation) {
         const verdict = await gate({ task, dir, agents });
         if (verdict.status === 'disabled') {
+          // O pedido trouxe uma confirmacao que nao vale (vencida, ja usada ou de outro pedido), entao houve um aviso
+          // de uma decisao tomada com o Jev ativo, e a pessoa acha que esta confirmando aquela decisao. Tratar isso
+          // como pedido novo com o Jev desligado iniciaria a execucao sem a verificacao local de segredos.
+          if (confirmed != null && confirmed !== false) return sendJson(res, 409, { error: STALE_CONFIRMATION, jev: 'stale' });
           jevActive = false;
         } else {
           const message = describeGate(verdict);
