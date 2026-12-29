@@ -168,14 +168,56 @@ test('autoPlan: o Jev escolhe o modo, o Hermes coordena e os leitores executam',
   assert.deepEqual(maestro.spec, { mode: 'maestro', agents: ['copilot', 'claude'], coordinator: 'hermes', maxTasks: 4, models: { claude: ['opus'] } });
   assert.match(maestro.summary, /coordenador Hermes Agent/);
   assert.match(maestro.summary, /claude \(opus\)/);
-  assert.equal(autoPlan({ route: { mode: 'direct', agent: 'claude' }, installed, readers, policy: {} }).spec.maxTasks, 1);
-  const compare = autoPlan({ route: { mode: 'compare', agent: 'claude' }, installed, readers, policy: {} }).spec;
-  assert.deepEqual(compare, { mode: 'compare', agents: ['claude', 'copilot'], judge: 'hermes' });
+  assert.doesNotMatch(maestro.summary, /atenção/);
+  const compare = autoPlan({ route: { mode: 'compare', agent: 'claude' }, installed, readers, policy: {} });
+  assert.deepEqual(compare.spec, { mode: 'compare', agents: ['claude', 'copilot'], judge: 'hermes', models: {} });
+  assert.match(compare.summary, /modelos: padrão de cada conta/);
   const pipeline = autoPlan({ route: { mode: 'pipeline', agent: 'copilot' }, installed, readers, policy: {} }).spec;
   assert.deepEqual(pipeline.steps.map((step) => step.agent), ['copilot', 'claude', 'copilot']);
+  assert.deepEqual(pipeline.models, {});
   const noHermes = installed.map((agent) => ({ ...agent, installed: agent.id !== 'hermes' && agent.installed }));
   assert.equal(autoPlan({ route: { mode: 'maestro', agent: 'copilot' }, installed: noHermes, readers, policy: {} }).spec.coordinator, 'copilot');
   assert.throws(() => autoPlan({ route: { mode: 'maestro' }, installed, readers: [], policy: {} }), /Nenhum agente que lê arquivos/);
+});
+
+test('autoPlan: a lista de modelos vale em todos os modos e o plano segue o agente indicado pelo Jev', () => {
+  const installed = describeAgents('').map((agent) => ({ ...agent, installed: ['claude', 'copilot', 'hermes'].includes(agent.id) }));
+  const readers = ['claude', 'copilot'];
+  const policy = { claude: ['sonnet', 'opus'], copilot: ['gpt-5.4'], codex: ['x'] };
+  const plan = (route, extra = {}) => autoPlan({ route, installed, readers, policy, ...extra });
+
+  // Direto: so o agente indicado pelo Jev executa; o coordenador nao pode trocar por outro.
+  const direct = plan({ mode: 'direct', agent: 'copilot' });
+  assert.deepEqual(direct.spec, { mode: 'maestro', agents: ['copilot'], coordinator: 'hermes', maxTasks: 1, models: { copilot: ['gpt-5.4'] } });
+  assert.match(direct.summary, /Plano do Jev: direto · agente GitHub Copilot · coordenador Hermes Agent · 1 subtarefa · modelos: copilot \(gpt-5\.4\) \(somente leitura\)$/);
+  // Sem o Hermes, o agente indicado tambem coordena, e a lista dele continua valendo.
+  const noHermes = installed.map((agent) => ({ ...agent, installed: agent.id !== 'hermes' && agent.installed }));
+  assert.deepEqual(plan({ mode: 'direct', agent: 'claude' }, { installed: noHermes }).spec, {
+    mode: 'maestro', agents: ['claude'], coordinator: 'claude', maxTasks: 1, models: { claude: ['sonnet', 'opus'] },
+  });
+  // O Jev indicou um agente que nao le arquivos aqui: o plano troca e diz que trocou.
+  const swapped = plan({ mode: 'direct', agent: 'codex' });
+  assert.deepEqual(swapped.spec.agents, ['claude']);
+  assert.match(swapped.summary, /atenção: o Jev indicou codex, que não está disponível para ler arquivos aqui$/);
+  // Indicar o proprio coordenador nao e troca.
+  assert.doesNotMatch(plan({ mode: 'direct', agent: 'hermes' }).summary, /atenção/);
+  assert.doesNotMatch(plan({ mode: 'maestro' }).summary, /atenção/);
+
+  // Comparar e pipeline: ninguem escolhe modelo, entao o plano leva a lista e mostra o que vai rodar (o primeiro).
+  const compare = plan({ mode: 'compare', agent: 'claude' });
+  assert.deepEqual(compare.spec.models, { claude: ['sonnet', 'opus'], copilot: ['gpt-5.4'] });
+  assert.match(compare.summary, /juiz Hermes Agent · modelo fixo: claude \(sonnet\), copilot \(gpt-5\.4\); os demais, padrão da conta/);
+  const pipeline = plan({ mode: 'pipeline', agent: 'claude' });
+  assert.deepEqual(pipeline.spec.models, { claude: ['sonnet', 'opus'], copilot: ['gpt-5.4'] });
+  assert.match(pipeline.summary, /sem coordenador · modelo fixo: claude \(sonnet\), copilot \(gpt-5\.4\)/);
+  // Maestro: o coordenador escolhe, entao o plano mostra a lista inteira.
+  assert.match(plan({ mode: 'maestro', agent: 'claude' }).summary, /até 4 subtarefas · modelos: claude \(sonnet, opus\), copilot \(gpt-5\.4\)/);
+
+  // Comparar com um unico leitor nao e possivel: segue como maestro e o plano diz por que.
+  const lone = plan({ mode: 'compare', agent: 'claude' }, { readers: ['claude'] });
+  assert.equal(lone.spec.mode, 'maestro');
+  assert.deepEqual(lone.spec.agents, ['claude']);
+  assert.match(lone.summary, /atenção: o Jev sugeriu comparar, que pede 2 agentes que leem arquivos; aqui só há 1$/);
 });
 
 test('ia orquestrar auto: precisa do Jev, mostra o plano e so executa com confirmacao', async () => {
@@ -217,18 +259,52 @@ test('ia orquestrar auto: precisa do Jev, mostra o plano e so executa com confir
     assert.equal(res.code, 3, 'bloqueio do Jev vence o --sim');
     assert.equal(res.calls.length, 0);
 
+    // Daqui em diante a lista do Claude e "opus, sonnet": onde ninguem escolhe, ele roda com o primeiro, nunca fora dela.
+    const modelsOf = (calls, agent) => [...new Set(calls.filter((request) => request.agent === agent).map((request) => request.model ?? null))];
     env.reply({ json: jev({ mode: 'compare' }) });
     res = await env.call(['auto', 'Qual abordagem e melhor?', '--sim']);
     assert.equal(res.code, 0, res.err);
-    assert.match(res.err, /Plano do Jev: comparar · Claude Code, GitHub Copilot · juiz Hermes Agent/);
+    assert.match(res.err, /Plano do Jev: comparar · Claude Code, GitHub Copilot · juiz Hermes Agent · modelo fixo: claude \(opus\); os demais, padrão da conta/);
+    assert.deepEqual(modelsOf(res.calls, 'claude'), ['opus'], 'comparar: o Claude roda com o primeiro da lista');
+    assert.deepEqual(modelsOf(res.calls, 'copilot'), [null], 'agente sem lista segue no padrao da conta');
+    assert.deepEqual(modelsOf(res.calls, 'hermes'), [null], 'o juiz sem lista tambem');
 
     // No pipeline nao ha coordenador nem escolha de modelo, e o plano mostrado diz isso.
     env.reply({ json: jev({ mode: 'pipeline' }) });
     res = await env.call(['auto', 'Adicionar cache', '--sim']);
     assert.equal(res.code, 0, res.err);
-    assert.match(res.err, /Plano do Jev: pipeline · planejar: .* · sem coordenador; cada etapa usa o modelo padrão da conta/);
+    assert.match(res.err, /Plano do Jev: pipeline · planejar: .* · sem coordenador · modelo fixo: claude \(opus\); os demais, padrão da conta/);
+    assert.match(res.err, /1\. Planejar · Claude Code \(opus\)/, 'a etapa mostra o modelo que rodou');
     assert.ok(res.calls.length > 0);
-    assert.ok(res.calls.every((request) => request.agent !== 'hermes' && !request.model), 'pipeline: sem Hermes e sem modelo escolhido');
+    assert.ok(res.calls.every((request) => request.agent !== 'hermes'), 'pipeline: sem Hermes');
+    assert.deepEqual(modelsOf(res.calls, 'claude'), ['opus'], 'pipeline: o Claude nao sai da lista');
+    assert.deepEqual(modelsOf(res.calls, 'copilot'), [null]);
+
+    // Direto: a subtarefa unica fica com o agente que o Jev indicou, mesmo que o coordenador peca outro.
+    env.reply({ json: jev({ mode: 'direct', agent: 'copilot' }) });
+    res = await env.call(['auto', 'Explicar o modulo de login', '--sim']);
+    assert.equal(res.code, 0, res.err);
+    assert.match(res.err, /Plano do Jev: direto · agente GitHub Copilot · coordenador Hermes Agent · 1 subtarefa/);
+    const workers = res.calls.filter((request) => request.prompt.includes('faca a parte 1'));
+    assert.deepEqual(workers.map((request) => request.agent), ['copilot'], 'o coordenador pediu o Claude; quem executa e o agente do Jev');
+
+    // Modos escolhidos a mao seguem a mesma lista.
+    for (const argv of [
+      ['comparar', '-a', 'claude,copilot', '-j', 'claude', 'Qual abordagem e melhor?'],
+      ['pipeline', '-e', 'planejar:claude,revisar:copilot', 'Adicionar cache'],
+      ['maestro', '-a', 'copilot', '-c', 'claude', 'Mapear o projeto'],
+    ]) {
+      env.reply({ json: jev({ mode: 'maestro' }) });
+      res = await env.call(argv);
+      assert.equal(res.code, 0, `${argv[0]}: ${res.err}`);
+      assert.deepEqual(modelsOf(res.calls, 'claude'), ['opus'], `${argv[0]}: o Claude (agente, juiz ou coordenador) roda com o primeiro da lista`);
+      assert.deepEqual(modelsOf(res.calls, 'copilot'), [null], `${argv[0]}: o Copilot nao tem lista`);
+    }
+    // Sem lista, tudo volta ao padrao da conta.
+    assert.equal((await env.call(['modelos', 'claude', 'limpar'])).code, 0);
+    res = await env.call(['comparar', '-a', 'claude,copilot', 'Qual abordagem e melhor?']);
+    assert.equal(res.code, 0, res.err);
+    assert.deepEqual(modelsOf(res.calls, 'claude'), [null]);
   } finally {
     await env.cleanup();
   }

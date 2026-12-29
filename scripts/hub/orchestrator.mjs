@@ -392,9 +392,10 @@ export function normalizeSpec(spec, installed) {
     if (options.agents.length < 1) fail('Escolha pelo menos 1 agente para executar as subtarefas');
     options.coordinator = pick(spec.coordinator || options.agents[0], 'Coordenador');
     options.maxTasks = clampInt(spec.maxTasks, 1, 6, 4);
-    const policy = sanitizePolicy(spec.models);
-    options.models = Object.fromEntries(Object.entries(policy).filter(([agent]) => options.agents.includes(agent)));
   }
+  // A lista de modelos vale em todos os modos e para todo agente que participa (juiz e coordenador inclusive).
+  const involved = new Set([...options.agents, options.judge, options.coordinator, ...options.steps.map((step) => step.agent)]);
+  options.models = Object.fromEntries(Object.entries(sanitizePolicy(spec.models)).filter(([agent]) => involved.has(agent)));
   return { prompt, options };
 }
 
@@ -615,6 +616,13 @@ export class Orchestrator extends EventEmitter {
       durationMs: null,
       ...extra,
     };
+    // Agente com lista de modelos so roda com um deles. Onde ninguem escolhe (comparar, pipeline, juiz, coordenador),
+    // vale o primeiro da lista, nunca o padrao da conta, que pode estar fora dela.
+    const listed = run.options.models?.[agent]?.[0];
+    if (step.model == null && listed) {
+      step.model = listed;
+      step.title = `${title} (${listed})`;
+    }
     run.steps.push(step);
     return step;
   }

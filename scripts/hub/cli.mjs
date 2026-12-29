@@ -59,7 +59,9 @@ Outros comandos:
   ver ID       Mostra o resultado de uma execução (--tudo mostra cada etapa)
   decidir      Pergunta ao TypeSafe Jev o risco, a clareza e o melhor agente/modo
   modelos      Modelos permitidos por agente: "modelos claude opus,sonnet"
-               (o primeiro vale quando o coordenador não escolhe um da lista);
+               Vale em todos os modos. No maestro o coordenador escolhe na
+               lista; onde ninguém escolhe (comparar, pipeline, juiz,
+               coordenador) vale o primeiro.
                "modelos claude limpar" volta ao padrão da conta
   typesafe     status | configurar | testar | ativar | desativar | esquecer
 
@@ -227,31 +229,49 @@ export function autoPlan({ route, installed, readers, policy }) {
   const order = [lead, ...readers.filter((id) => id !== lead)];
   const coordinator = hermes ? 'hermes' : lead;
   const label = (id) => getAgent(id)?.label ?? id;
-  const allowed = Object.fromEntries(Object.entries(policy).filter(([agent]) => order.includes(agent)));
-  const modelsText = Object.keys(allowed).length
-    ? ` · modelos: ${Object.entries(allowed).map(([agent, names]) => `${agent} (${names.join(', ')})`).join(', ')}`
-    : ' · modelos: padrão de cada conta';
+  const allowedFor = (ids) => Object.fromEntries(Object.entries(policy).filter(([agent]) => ids.includes(agent)));
+  // Com coordenador escolhendo, mostra a lista; onde ninguem escolhe, mostra o modelo que vai rodar (o primeiro da lista).
+  const modelsText = (allowed, { chosen }) => {
+    if (Object.keys(allowed).length === 0) return ' · modelos: padrão de cada conta';
+    const each = Object.entries(allowed).map(([agent, names]) => `${agent} (${chosen ? names.join(', ') : names[0]})`);
+    return chosen ? ` · modelos: ${each.join(', ')}` : ` · modelo fixo: ${each.join(', ')}; os demais, padrão da conta`;
+  };
+  const notes = [];
   let spec;
   let text;
   if (route.mode === 'compare' && order.length >= 2) {
-    spec = { mode: 'compare', agents: order.slice(0, 3), judge: coordinator };
-    text = `comparar · ${spec.agents.map(label).join(', ')} · juiz ${label(coordinator)}`;
+    const agents = order.slice(0, 3);
+    const models = allowedFor([...agents, coordinator]);
+    spec = { mode: 'compare', agents, judge: coordinator, models };
+    text = `comparar · ${agents.map(label).join(', ')} · juiz ${label(coordinator)}${modelsText(models, { chosen: false })}`;
   } else if (route.mode === 'pipeline') {
-    spec = { mode: 'pipeline', steps: ROLE_ORDER.map((role, index) => ({ role, agent: order[index % order.length] })) };
+    const steps = ROLE_ORDER.map((role, index) => ({ role, agent: order[index % order.length] }));
+    const models = allowedFor(steps.map((step) => step.agent));
+    spec = { mode: 'pipeline', steps, models };
     // O pipeline segue em etapas fixas: nao ha coordenador nem escolha de modelo, e o resumo diz isso.
-    text = `pipeline · ${spec.steps.map((step) => `${step.role === 'plan' ? 'planejar' : step.role === 'implement' ? 'implementar' : 'revisar'}: ${label(step.agent)}`).join(' → ')} · sem coordenador; cada etapa usa o modelo padrão da conta`;
+    text = `pipeline · ${steps.map((step) => `${step.role === 'plan' ? 'planejar' : step.role === 'implement' ? 'implementar' : 'revisar'}: ${label(step.agent)}`).join(' → ')} · sem coordenador${modelsText(models, { chosen: false })}`;
+  } else if (route.mode === 'direct') {
+    // Direto: a subtarefa unica vai para o agente que o Jev indicou; o coordenador so escreve o pedido e escolhe o modelo.
+    const models = allowedFor([lead, coordinator]);
+    spec = { mode: 'maestro', agents: [lead], coordinator, maxTasks: 1, models };
+    text = `direto · agente ${label(lead)} · coordenador ${label(coordinator)} · 1 subtarefa${modelsText(allowedFor([lead]), { chosen: true })}`;
   } else {
-    const maxTasks = route.mode === 'direct' ? 1 : 4;
-    spec = { mode: 'maestro', agents: order, coordinator, maxTasks, models: allowed };
-    text = `maestro · coordenador ${label(coordinator)} · agentes ${order.map(label).join(', ')} · até ${maxTasks} subtarefa${maxTasks > 1 ? 's' : ''}${modelsText}`;
+    const models = allowedFor([...order, coordinator]);
+    spec = { mode: 'maestro', agents: order, coordinator, maxTasks: 4, models };
+    text = `maestro · coordenador ${label(coordinator)} · agentes ${order.map(label).join(', ')} · até 4 subtarefas${modelsText(allowedFor(order), { chosen: true })}`;
+    if (route.mode === 'compare') notes.push('o Jev sugeriu comparar, que pede 2 agentes que leem arquivos; aqui só há 1');
   }
-  return { spec, summary: `Plano do Jev: ${text} (somente leitura)` };
+  // O plano executado pode diferir do que o Jev indicou; quando difere, a linha do plano diz por que.
+  if (route.agent && route.agent !== lead && route.agent !== coordinator) {
+    notes.push(`o Jev indicou ${route.agent}, que não está disponível para ler arquivos aqui`);
+  }
+  return { spec, summary: `Plano do Jev: ${text} (somente leitura)${notes.length ? ` · atenção: ${notes.join('; ')}` : ''}` };
 }
 
 async function modelsCommand(rest, { state, say }) {
   const policy = await loadModelPolicy(state);
   if (rest.length === 0) {
-    say('Modelos permitidos por agente na orquestração (o coordenador escolhe dentro da lista):');
+    say('Modelos permitidos por agente na orquestração (o coordenador escolhe dentro da lista; sem escolha, vale o primeiro):');
     for (const agent of describeAgents('').filter((item) => supportsModel(item.id))) {
       say(`  ${pad(agent.id, 9)} ${policy[agent.id]?.join(', ') ?? '(padrão da conta)'}`);
     }
@@ -579,6 +599,8 @@ export async function run(
     }
     if (values.agentes && !splitList(values.agentes).length) throw new HubError(400, 'A lista de agentes está vazia');
     const chosen = values.agentes ? splitList(values.agentes) : defaults;
+    // Mesma regra do painel e do modo auto, em todos os modos: agente com lista so roda com um modelo dela.
+    if (mode !== 'auto') spec.models = await loadModelPolicy(state);
     if (mode === 'auto') {
       // o plano do Jev e do coordenador ja definiu agentes, modo e modelos
     } else if (mode === 'compare') {
@@ -586,8 +608,6 @@ export async function run(
       if (values.juiz) spec.judge = values.juiz.toLowerCase() === 'auto' ? defaults[0] : values.juiz.toLowerCase();
     } else if (mode === 'maestro') {
       spec.agents = chosen;
-      // Mesma regra do painel e do modo auto: o coordenador so escolhe modelos da lista permitida.
-      spec.models = await loadModelPolicy(state);
       if (values.coordenador) spec.coordinator = values.coordenador.toLowerCase();
       if (values['max-tarefas']) spec.maxTasks = clampInt(values['max-tarefas'], 1, 6, 4);
     } else {

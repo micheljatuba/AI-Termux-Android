@@ -1,4 +1,5 @@
-// Modelos permitidos por agente na orquestracao: o coordenador (ex.: Hermes) so escolhe dentro desta lista.
+// Modelos permitidos por agente na orquestracao, em todos os modos: o coordenador (ex.: Hermes) so escolhe dentro desta
+// lista e, onde ninguem escolhe (comparar, pipeline, juiz, coordenador), vale o primeiro dela.
 // Um agente sem lista usa o modelo padrao da conta. Guardado em <estado>/modelos.json (arquivo 600).
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';

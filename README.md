@@ -477,10 +477,13 @@ ia orquestrar auto "Revisar a seguranca do login e propor correcoes"
 4. Claude, Codex, Copilot, OpenCode e Antigravity executam as partes em paralelo; o Hermes integra a resposta final.
 
 O Hermes so escolhe modelos da lista que voce definir com `ia orquestrar modelos`;
-sem lista, cada agente usa o modelo padrao da sua conta. Com lista, a subtarefa
-nunca roda fora dela: se o coordenador omitir ou errar o modelo, vale o
+sem lista, cada agente usa o modelo padrao da sua conta. Com lista, o agente
+nunca roda fora dela, **em nenhum modo**: no maestro o coordenador escolhe
+dentro dela, e onde ninguem escolhe (comparar, pipeline, juiz, o proprio
+coordenador, ou quando o coordenador omite ou erra o modelo) vale o
 **primeiro da lista**, entao coloque primeiro o que voce prefere. A mesma lista
-vale para `ia orquestrar maestro` e para o painel. Aceitam modelo: Claude Code
+vale no terminal e no painel, e cada etapa mostra o modelo com que rodou.
+Aceitam modelo: Claude Code
 (`--model`), Codex (`-m`), Copilot (`--model`) e OpenCode (`-m
 provedor/modelo`). O modo auto exige o Jev ativo e segue em **somente leitura**:
 os agentes propoem, voce aplica.
@@ -491,9 +494,15 @@ Dois limites do modo auto:
   for recusada, o modo auto para, mesmo com `--sem-jev`. Escolha o modo voce
   mesmo (`comparar`, `pipeline` ou `maestro`) ou tente de novo.
 - **No pipeline nao ha coordenador.** Quando o Jev escolhe `pipeline`, as etapas
-  planejar, implementar e revisar sao fixas e cada uma usa o modelo padrao da
-  conta; o Hermes e a lista de modelos entram no `maestro` e, como juiz, no
-  `comparar`. O plano mostrado antes da confirmacao diz qual e o caso.
+  planejar, implementar e revisar sao fixas e ninguem escolhe o modelo: o agente
+  com lista usa o primeiro dela e os demais, o padrao da conta. O Hermes entra
+  no `maestro` e, como juiz, no `comparar`.
+
+O plano mostrado antes da confirmacao diz o que vai rodar. Quando o Jev indica
+`direto`, a tarefa fica com o agente que ele indicou (o coordenador so escreve o
+pedido e escolhe o modelo). Se o plano precisar diferir do que o Jev indicou
+(agente que nao le arquivos neste aparelho, ou `comparar` com um unico agente),
+a linha do plano avisa e diz por que.
 
 > [!NOTE]
 > **Somente leitura, sempre.** Na orquestracao os agentes leem e analisam o
@@ -504,7 +513,7 @@ Dois limites do modo auto:
 | Comando ou opcao | O que faz |
 | --- | --- |
 | `ia orquestrar agentes` | Lista os agentes e o que cada um consegue fazer |
-| `ia orquestrar modelos [agente lista\|limpar]` | Mostra ou define os modelos que o coordenador pode escolher por agente |
+| `ia orquestrar modelos [agente lista\|limpar]` | Mostra ou define os modelos permitidos por agente (valem em todos os modos) |
 | `ia orquestrar historico` | Lista as ultimas execucoes (as 50 mais recentes ficam salvas) |
 | `ia orquestrar ver ID [--tudo]` | Mostra o resultado de uma execucao; `--tudo` inclui cada etapa |
 | `-d PASTA`, `-t SEGUNDOS`, `--json` | Pasta de trabalho (padrao: a atual), tempo limite por etapa (30 a 1800; padrao 600) e saida em JSON |

@@ -842,6 +842,23 @@ test('painel: modelos permitidos vem da configuracao local, nunca do navegador',
     assert.equal(started.status, 202);
     const run = (await env.api('GET', `/api/runs/${started.json.id}`)).json;
     assert.deepEqual(run.options.models, { claude: ['opus'] });
+
+    // A mesma lista vale nos outros modos do painel: comparar (agentes e juiz) e pipeline.
+    for (const body of [
+      { mode: 'compare', prompt: 'Qual abordagem?', dir: 'app', agents: ['copilot', 'codex'], judge: 'claude', models: { claude: ['--evil'] } },
+      { mode: 'pipeline', prompt: 'Adicionar cache', dir: 'app', steps: [{ role: 'plan', agent: 'claude' }, { role: 'review', agent: 'copilot' }] },
+    ]) {
+      const other = await env.api('POST', '/api/runs', { body });
+      assert.equal(other.status, 202, body.mode);
+      const detail = (await env.api('GET', `/api/runs/${other.json.id}`)).json;
+      assert.deepEqual(detail.options.models, { claude: ['opus'] }, body.mode);
+      const mine = detail.steps.filter((step) => step.agent === 'claude');
+      assert.ok(mine.length > 0 && mine.every((step) => step.model === 'opus' && step.title.endsWith('(opus)')), `${body.mode}: o Claude roda com o modelo da lista`);
+      assert.ok(detail.steps.filter((step) => step.agent !== 'claude').every((step) => !step.model), `${body.mode}: agente sem lista fica no padrao da conta`);
+    }
+    // Lista de um agente que nao participa nao entra na execucao.
+    const unrelated = await env.api('POST', '/api/runs', { body: { mode: 'compare', prompt: 'Qual abordagem?', dir: 'app', agents: ['copilot', 'codex'] } });
+    assert.deepEqual((await env.api('GET', `/api/runs/${unrelated.json.id}`)).json.options.models, {});
   } finally {
     await env.cleanup();
   }

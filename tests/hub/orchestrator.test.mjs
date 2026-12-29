@@ -279,6 +279,56 @@ test('maestro: plano inválido é pedido de novo uma vez e depois vira erro', as
   }
 });
 
+test('modelos permitidos: valem em todos os modos, so para quem participa, e nomes invalidos nao entram', async () => {
+  const answer = ({ prompt }) =>
+    ok(prompt.includes('maestro de uma equipe') ? '{"tarefas":[{"agente":"copilot","titulo":"A","prompt":"faça A"}]}' : 'RESPOSTA');
+  const env = await setup({ claude: answer, copilot: answer, codex: answer });
+  // Entra uma lista suja: nome com cara de opcao, agente que nao aceita modelo, valor que nao e lista, agente de fora.
+  const models = { claude: ['--evil', 'sonnet', 'opus'], copilot: ['gpt-5.4'], hermes: ['x'], codex: 'nao-e-lista', opencode: ['a/b'] };
+  const finish = async (spec) => {
+    env.calls.length = 0;
+    const run = env.orchestrator.start({ prompt: 'TAREFA', dir: env.work, models, ...spec });
+    await env.orchestrator.wait(run.id);
+    assert.equal(run.status, 'done', run.error);
+    return run;
+  };
+  const used = (agent) => [...new Set(env.calls.filter((call) => call.agent === agent).map((call) => call.model ?? null))];
+  try {
+    // Comparar: agentes e juiz. O Claude so e juiz e mesmo assim fica na lista dele.
+    let run = await finish({ mode: 'compare', agents: ['copilot', 'codex'], judge: 'claude' });
+    assert.deepEqual(run.options.models, { claude: ['sonnet', 'opus'], copilot: ['gpt-5.4'] });
+    assert.deepEqual(used('claude'), ['sonnet'], 'juiz com lista: o primeiro dela');
+    assert.deepEqual(used('copilot'), ['gpt-5.4']);
+    assert.deepEqual(used('codex'), [null], 'lista invalida e descartada: padrao da conta');
+    assert.deepEqual(run.steps.map((step) => step.title), ['GitHub Copilot (gpt-5.4)', 'Codex', 'Juiz · Claude Code (sonnet)']);
+
+    // Pipeline: cada etapa.
+    run = await finish({ mode: 'pipeline', steps: [{ role: 'plan', agent: 'claude' }, { role: 'review', agent: 'codex' }] });
+    assert.deepEqual(run.options.models, { claude: ['sonnet', 'opus'] }, 'a lista de quem nao participa fica de fora');
+    assert.deepEqual(used('claude'), ['sonnet']);
+    assert.deepEqual(used('codex'), [null]);
+
+    // Maestro: o coordenador tambem roda com um modelo da lista, no plano e na integracao.
+    run = await finish({ mode: 'maestro', agents: ['copilot'], coordinator: 'claude' });
+    assert.deepEqual(run.options.models, { claude: ['sonnet', 'opus'], copilot: ['gpt-5.4'] });
+    assert.deepEqual(used('claude'), ['sonnet']);
+    assert.equal(env.calls.filter((call) => call.agent === 'claude').length, 2, 'plano e integracao');
+    assert.deepEqual(used('copilot'), ['gpt-5.4']);
+    assert.deepEqual(run.steps.map((step) => step.title), ['Plano · Claude Code (sonnet)', 'A · GitHub Copilot (gpt-5.4)', 'Integração · Claude Code (sonnet)']);
+
+    // Sem lista nada muda: nenhum modelo e os titulos de sempre.
+    env.calls.length = 0;
+    const plain = env.orchestrator.start({ mode: 'compare', prompt: 'TAREFA', dir: env.work, agents: ['claude', 'copilot'] });
+    await env.orchestrator.wait(plain.id);
+    assert.deepEqual(plain.options.models, {});
+    assert.ok(env.calls.every((call) => !call.model));
+    assert.deepEqual(plain.steps.map((step) => step.title), ['Claude Code', 'GitHub Copilot']);
+    assert.ok(plain.steps.every((step) => !('model' in step)), 'a etapa sem modelo nao ganha o campo');
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test('maestro: a nova tentativa repete o pedido inteiro, com a equipe e os modelos permitidos', async () => {
   let attempts = 0;
   const env = await setup({

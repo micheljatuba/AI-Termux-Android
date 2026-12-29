@@ -121,6 +121,9 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   `ia web status` e `ia typesafe configurar` avisam, comparando o codigo
   instalado com o que o painel carregou ao subir. Ele nao e reiniciado
   sozinho, porque isso encerraria as sessoes de agente abertas;
+- a lista de modelos permitidos (`ia orquestrar modelos`) vale em todos os
+  modos, no terminal e no painel: agente com lista nunca roda no modelo padrao
+  da conta, e o navegador nao consegue mudar a lista;
 - a deteccao de segredos roda antes de qualquer resultado "sem decisao",
   inclusive o de configuracao ilegivel: `--sem-jev` e a confirmacao do painel
   nunca liberam uma tarefa com credencial. So o Jev desligado de proposito

@@ -109,10 +109,13 @@ until then, and the installer and `ia web start` warn about it.
 installed) coordinates and picks the agent and model for each subtask
 (Claude for one part, Codex for another) from the models you allow with
 `ia orquestrar modelos claude opus,sonnet` (a listed agent never runs outside
-its list: the first model applies when the coordinator names none). You confirm
+its list, in any mode: the first model applies wherever nobody picks one, such
+as compare, pipeline, the judge and the coordinator itself). You confirm
 the plan; agents stay read-only and propose, you apply. Auto mode stops when there is no Jev decision
-(`--sem-jev` only applies to the modes you pick yourself), and when Jev picks
-`pipeline` the stages are fixed, with no coordinator or model choice.
+(`--sem-jev` only applies to the modes you pick yourself). When Jev picks
+`pipeline` the stages are fixed, with no coordinator; when it picks `direct`
+the task stays with the agent Jev named. If the plan has to differ from Jev's
+choice, the plan line says so.
 
 ## Compatibility and security
 
