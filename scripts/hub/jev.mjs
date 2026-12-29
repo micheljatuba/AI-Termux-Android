@@ -410,11 +410,27 @@ const URL_HOST = new RegExp(String.raw`^(?:[A-Za-z0-9._~%-]|${URL_REF})+(?::(?:\
 const URL_BEFORE_VALUE = /[,:[{]/;
 const URL_SEPARATOR = /[,:[\]{}]/;
 const URL_LITERAL = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/y;
-/** Onde a aspa se fecha, a partir de `from`; -1 se nao se fecha. A aspa com mais uma barra antes e parte do texto. */
+/**
+ * Onde a aspa se fecha, a partir de `from`. Antes dela as barras contam aos pares: cada par e uma barra do texto, e a
+ * que sobra escapa a aspa, que entao e parte do texto ("C:\\" termina em barra e fecha; "a\"b" continua). Na aspa com
+ * barra (\"), de dados dentro de um texto, uma das barras e da propria aspa e cada barra do texto vem escrita com
+ * duas.
+ * Devolve -1 se o texto segue aberto ate o fim, e -2 se nao da para dizer onde ele fecha: barras em numero que nao
+ * cabe nessa escrita (a aspa sem barra, no meio de dados escritos com barra, fecha o texto de fora), ou aspa simples
+ * depois de barra, que num shell fecha o texto e em codigo e parte dele.
+ */
 function closingQuote(text, from, quote) {
-  let end = text.indexOf(quote, from);
-  while (end > 0 && text[end - 1] === '\\') end = text.indexOf(quote, end + 1);
-  return end;
+  const mark = quote.slice(-1);
+  const own = quote.length - 1;
+  for (let at = text.indexOf(mark, from); at !== -1; at = text.indexOf(mark, at + 1)) {
+    // As barras logo antes desta aspa: a contagem para na aspa que abriu o texto, ou no comeco dele.
+    let slashes = 0;
+    while (text[at - slashes - 1] === '\\') slashes += 1;
+    if ((slashes + own) % quote.length !== 0) return -2;
+    if (((slashes - own) / quote.length) % 2 === 0) return at - own;
+    if (mark === "'") return -2;
+  }
+  return -1;
 }
 /**
  * true quando o que vem depois da aspa que fecha tem forma de dados: comeca num separador, segue com separadores,
@@ -432,7 +448,7 @@ function dataAfterQuote(rest, quote) {
       return false;
     } else if (rest.startsWith(quote, at)) {
       const end = closingQuote(rest, at + quote.length, quote);
-      if (end === -1) return true;
+      if (end < 0) return end === -1;
       separated = false;
       at = end + quote.length;
     } else {
@@ -467,7 +483,7 @@ function insideQuotes(text, scheme, read) {
   const quote = text[start - 2] === '\\' ? `\\${mark}` : mark;
   if (!URL_BEFORE_VALUE.test(text[start - 1 - quote.length] ?? '')) return read;
   const end = closingQuote(read, 0, quote);
-  if (end === -1 || !dataAfterQuote(read.slice(end + quote.length), quote)) return read;
+  if (end < 0 || !dataAfterQuote(read.slice(end + quote.length), quote)) return read;
   const inside = read.slice(0, end);
   const at = inside.lastIndexOf('@');
   if (!URL_HOST.test(inside.slice(at + 1).split(/[?#]/, 1)[0])) return read;

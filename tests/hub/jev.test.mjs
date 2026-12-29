@@ -1505,6 +1505,13 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
     // Dados dentro de um texto: a aspa escapada com mais uma barra antes e parte do texto de dentro.
     '{\\"url\\":\\"https://user:\\\\\\"${DB_PASSWORD}\\\\\\"@host\\",\\"email\\":\\"alice@example.com\\"}',
     '{\\"url\\":\\"https://app:${A}@host\\",\\"nota\\":\\"a\\\\\\"b\\",\\"email\\":\\"alice@example.com\\"}',
+    // Barras antes da aspa contam aos pares: o texto que termina em barra fecha na aspa seguinte.
+    '{"url":"https://host","path":"C:\\\\","email":"alice@example.com"}',
+    '{"url":"https://host?p=C:\\\\","email":"alice@example.com"}',
+    '{"url":"https://host","nota":"a\\\\\\"b","email":"alice@example.com"}',
+    '[\'https://host:8080\',\'C:\\\\\',\'alice@example.com\']',
+    '{\\"url\\":\\"https://host\\",\\"path\\":\\"C:\\\\\\\\\\",\\"email\\":\\"alice@example.com\\"}',
+    '{\\"url\\":\\"https://host\\",\\"nota\\":\\"a\\nb\\",\\"email\\":\\"alice@example.com\\"}',
     // Em forma de dados, o texto seguinte e outro campo, mesmo que pareca o resto de uma senha.
     '{"url":"https://app:1234","senha":"S3cret@db"}',
   ]) {
@@ -1576,6 +1583,23 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
     // Aspas escapadas se fecham com aspa escapada: a aspa sem barra no meio delas nao fecha nada.
     '{\\"url\\":\\"https://app:1234","senha\\":\\"S3cret@db\\"}',
     '{\\"url\\":\\"https://app:1234\\\\\\",\\"senha\\":\\"S3cret@db\\"}',
+    // Barras aos pares antes da aspa: o texto fechou ali, e o que vem colado depois e texto solto.
+    '{"u":"https://app:1234","x\\\\"S3cret@db',
+    '{"u":"https://app:1234","x\\\\\\\\"S3cret@db',
+    '[\'https://app:1234\',\'x\\\\\'S3cret@db',
+    '{\\"u\\":\\"https://app:1234\\",\\"x\\\\\\\\\\"S3cret@db',
+    // Aspa simples depois de uma barra: num shell fecha o texto, em codigo e parte dele. Sem como saber, nada e
+    // cortado.
+    '[\'https://app:1234\',\'x\\\'S3cret@db',
+    '[\'https://app:1234\',\'x\\\\\\\'S3cret@db',
+    // Dados escritos com barra: barras em numero que nao cabe nessa escrita, e a aspa sem barra, que fecha o texto
+    // de fora. O que vem depois ja nao e dado.
+    '{\\"u\\":\\"https://app:1234\\",\\"x\\\\"S3cret@db',
+    '{\\"u\\":\\"https://app:1234\\",\\"x"S3cret@db',
+    '{\\"u\\":\\"https://app:1234\\",\\"a"b\\",\\"x\\":\\"S3cret@db\\"}',
+    '{\\"u\\":\\"https://app:12"34\\",\\"x\\":\\"S3cret@db\\"}',
+    // O endereco que termina em barra nao e um endereco completo.
+    '{"u":"https://app:1234\\\\","x":"S3cret@db"}',
   ]) {
     assert.deepEqual(findSecrets(text), ['credencial em URL'], text);
   }
@@ -1591,6 +1615,8 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
     '<a href="https://app:${SENHA}@host">ana@empresa.dev</a>',
     'url=`https://app:${SENHA}@host`,email=`ana@empresa.dev`',
     '[`https://app:${SENHA}@host`,`ana@empresa.dev`]',
+    // Aspa simples com barra antes (apostrofo em codigo): nao da para dizer onde o texto fecha.
+    '[\'https://host:8080\',\'it\\\'s\',\'alice@example.com\']',
     '{"url":"http://[::1]:8080","email":"ana@empresa.dev"}',
   ]) {
     assert.deepEqual(findSecrets(text), ['credencial em URL'], text);
@@ -1740,6 +1766,11 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     ['url: separadores em serie depois da aspa que fecha', `{"u":"a://b:1"${','.repeat(size)}x@d}`, ['credencial em URL']],
     ['url: numeros em serie depois da aspa que fecha', `{"u":"a://b"${',1'.repeat(size / 2)},"x@d"}`, []],
     ['url: aspas com barra em serie no texto seguinte', `{"u":"a://b","${'\\"'.repeat(size / 2)}x@d"}`, []],
+    ['url: barras em serie antes da aspa que fecha o texto seguinte', `{"u":"a://b","${'\\\\'.repeat(size / 2)}","x@d"}`, []],
+    ['url: barras em serie e aspa escapada no texto seguinte', `{"u":"a://b","${'\\\\'.repeat(size / 2)}\\"x@d"}`, []],
+    ['url: textos terminados em barra em serie', `{"u":"a://b"${',"c\\\\"'.repeat(size / 6)},"x@d"}`, []],
+    ['url: aspas com barras em serie em dados escritos com barra', `{\\"u\\":\\"a://b\\",\\"${'\\\\\\"'.repeat(size / 3)}x@d\\"}`, []],
+    ['url: aspas simples com barra em serie', `['a://b:1','${"\\'".repeat(size / 2)}x@d']`, ['credencial em URL']],
     ['url: referencias em serie no host', `{"u":"a://${'$aa'.repeat(size / 3)}!","x@d"}`, []],
     ['url: referencias com chaves em serie no host', `{"u":"a://${'${a:-b}'.repeat(size / 7)}!","x@d"}`, []],
     ['url: aspas com barra em serie na senha', `"a://b:${'\\"'.repeat(size / 2)}x@c"`, ['credencial em URL']],
