@@ -404,8 +404,10 @@ const URL_USERINFOS = [/([^/\s?#]*)@/y, /([^/\s@]*)@/y];
 const URL_QUOTE = /["']/;
 // Referencia a variavel, com valor padrao simples ou sem: ${PORTA}, ${PORTA:-5432}, $PORTA. Completa: "${PORTA" nao e.
 const URL_REF = String.raw`\$\{[A-Za-z_][A-Za-z0-9_]*(?::?[-=?+][A-Za-z0-9._-]*)?\}|\$[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_])`;
-// Host, com porta opcional (numero ou referencia): o que sobra de um endereco completo depois do usuario e da senha.
-const URL_HOST = new RegExp(String.raw`^(?:[A-Za-z0-9._~%-]|${URL_REF})+(?::(?:\d+|${URL_REF}))?$`);
+// Host, com porta opcional (numero ou referencia), ate o fim ou ate o "?" ou o "#" que abre o resto do endereco: o
+// que sobra de um endereco completo depois do usuario e da senha. A referencia e lida inteira, e o "?" de
+// ${HOST:?falta} e parte dela.
+const URL_HOST = new RegExp(String.raw`^(?:[A-Za-z0-9._~%-]|${URL_REF})+(?::(?:\d+|${URL_REF}))?(?=[?#]|$)`);
 // Separadores de dados compactos (JSON): os que podem vir antes de um texto entre aspas, e todos.
 const URL_BEFORE_VALUE = /[,:[{]/;
 const URL_SEPARATOR = /[,:[\]{}]/;
@@ -486,7 +488,7 @@ function insideQuotes(text, scheme, read) {
   if (end < 0 || !dataAfterQuote(read.slice(end + quote.length), quote)) return read;
   const inside = read.slice(0, end);
   const at = inside.lastIndexOf('@');
-  if (!URL_HOST.test(inside.slice(at + 1).split(/[?#]/, 1)[0])) return read;
+  if (!URL_HOST.test(inside.slice(at + 1))) return read;
   return inside.slice(0, Math.max(0, at));
 }
 const URL_POINTER = /^(?:\$[A-Z_][A-Z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)$/;

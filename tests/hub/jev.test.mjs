@@ -1493,6 +1493,12 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
     '{"url":"https://host?x=1","email":"alice@example.com"}',
     '{"url":"https://host#top","email":"alice@example.com"}',
     '{"url":"https://host:8080?x=1#top","email":"alice@example.com"}',
+    // O "?" de uma referencia com mensagem de erro (${HOST:?falta}) e parte dela, e nao o comeco da query.
+    '{"url":"https://${HOST:?missing}","email":"alice@example.com"}',
+    '{"url":"https://${HOST?missing}","email":"alice@example.com"}',
+    '{"url":"https://db:${PORT:?missing}","email":"alice@example.com"}',
+    '{"url":"https://${HOST:?missing}?x=1","email":"alice@example.com"}',
+    '{"url":"https://app:${A}@${HOST:?missing}:${PORT:?missing}#top","email":"alice@example.com"}',
     // O que pode vir entre a aspa que fecha e o texto do "@": separadores, textos completos e numeros.
     '{"https://app:${A}@host":"alice@example.com"}',
     '["https://app:${A}@host"],["alice@example.com"]',
@@ -1579,6 +1585,12 @@ test('JWT, credencial em URL e o nome do segredo: os limites de cada regra', () 
     '{"url":"https://user:${PORT","senha":"S3cret@db"}',
     '{"url":"https://user:$PORT}","senha":"S3cret@db"}',
     '{"url":"https://user:${PORT:-}}","senha":"S3cret@db"}',
+    // A referencia com "?" tambem tem de ser completa, e depois dela so vem o fim, "?" ou "#".
+    '{"url":"https://${HOST:?","senha":"x:S3cret@db"}',
+    '{"url":"https://${HOST:?a?b}:1","senha":"S3cret@db"}',
+    '{"url":"https://db:${PORT:?x}y","senha":"S3cret@db"}',
+    '{"u":"https://app:S3cret@${HOST:?x}","e":"a@b"}',
+    'curl "https://${HOST:?missing}":S3cret@db',
     '{"url":"https://${A}${","senha":"x:S3cret@db"}',
     // Aspas escapadas se fecham com aspa escapada: a aspa sem barra no meio delas nao fecha nada.
     '{\\"url\\":\\"https://app:1234","senha\\":\\"S3cret@db\\"}',
@@ -1773,6 +1785,8 @@ test('a busca de segredos percorre textos longos e repetitivos sem travar', () =
     ['url: aspas simples com barra em serie', `['a://b:1','${"\\'".repeat(size / 2)}x@d']`, ['credencial em URL']],
     ['url: referencias em serie no host', `{"u":"a://${'$aa'.repeat(size / 3)}!","x@d"}`, []],
     ['url: referencias com chaves em serie no host', `{"u":"a://${'${a:-b}'.repeat(size / 7)}!","x@d"}`, []],
+    ['url: referencias com interrogacao em serie no host', `{"u":"a://${'${a?b}'.repeat(size / 6)}!","x@d"}`, []],
+    ['url: referencias com interrogacao em serie e query', `{"u":"a://${'${a?b}'.repeat(size / 6)}?c","x@d"}`, []],
     ['url: aspas com barra em serie na senha', `"a://b:${'\\"'.repeat(size / 2)}x@c"`, ['credencial em URL']],
     ['url: enderecos entre aspas em serie com e-mail', `[${'"a://b:${C}@d","e@f",'.repeat(size / 21)}]`, []],
     ['url: esquema composto longo entre aspas', `["${'a:'.repeat(size / 2)}//b:\${C}@d","e@f"]`, []],
