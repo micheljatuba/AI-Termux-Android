@@ -126,7 +126,11 @@ externa do TypeSafe (`https://api.typesafe.ai`) antes de rodar os agentes:
   reiniciado;
 - a lista de modelos permitidos (`ia orquestrar modelos`) vale em todos os
   modos, no terminal e no painel: agente com lista nunca roda no modelo padrao
-  da conta, e o navegador nao consegue mudar a lista;
+  da conta, e o navegador nao consegue mudar a lista. Se o arquivo da lista
+  ficar ilegivel ou tiver uma entrada invalida, nenhuma execucao comeca (e a
+  tarefa nao e enviada ao TypeSafe) ate a lista ser refeita; so a falta do
+  arquivo significa "sem lista". O reparo e `ia orquestrar modelos limpar`,
+  que apaga todas as listas de proposito;
 - a deteccao de segredos roda antes de qualquer resultado "sem decisao",
   inclusive o de configuracao ilegivel: `--sem-jev` e a confirmacao do painel
   nunca liberam uma tarefa com credencial. So o Jev desligado de proposito

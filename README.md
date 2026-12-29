@@ -483,6 +483,8 @@ dentro dela, e onde ninguem escolhe (comparar, pipeline, juiz, o proprio
 coordenador, ou quando o coordenador omite ou erra o modelo) vale o
 **primeiro da lista**, entao coloque primeiro o que voce prefere. A mesma lista
 vale no terminal e no painel, e cada etapa mostra o modelo com que rodou.
+Se o arquivo da lista ficar ilegivel, nada roda ate voce refaze-la
+(`ia orquestrar modelos limpar` apaga todas e volta ao padrao da conta).
 Aceitam modelo: Claude Code
 (`--model`), Codex (`-m`), Copilot (`--model`) e OpenCode (`-m
 provedor/modelo`). O modo auto exige o Jev ativo e segue em **somente leitura**:
@@ -513,7 +515,7 @@ a linha do plano avisa e diz por que.
 | Comando ou opcao | O que faz |
 | --- | --- |
 | `ia orquestrar agentes` | Lista os agentes e o que cada um consegue fazer |
-| `ia orquestrar modelos [agente lista\|limpar]` | Mostra ou define os modelos permitidos por agente (valem em todos os modos) |
+| `ia orquestrar modelos [agente lista\|limpar]` | Mostra ou define os modelos permitidos por agente (valem em todos os modos); `ia orquestrar modelos limpar` apaga todas as listas |
 | `ia orquestrar historico` | Lista as ultimas execucoes (as 50 mais recentes ficam salvas) |
 | `ia orquestrar ver ID [--tudo]` | Mostra o resultado de uma execucao; `--tudo` inclui cada etapa |
 | `-d PASTA`, `-t SEGUNDOS`, `--json` | Pasta de trabalho (padrao: a atual), tempo limite por etapa (30 a 1800; padrao 600) e saida em JSON |

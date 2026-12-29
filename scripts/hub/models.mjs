@@ -1,7 +1,7 @@
 // Modelos permitidos por agente na orquestracao, em todos os modos: o coordenador (ex.: Hermes) so escolhe dentro desta
 // lista e, onde ninguem escolhe (comparar, pipeline, juiz, coordenador), vale o primeiro dela.
 // Um agente sem lista usa o modelo padrao da conta. Guardado em <estado>/modelos.json (arquivo 600).
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { MODEL_NAME, supportsModel } from './agents.mjs';
 import { HubError } from './util.mjs';
@@ -22,11 +22,47 @@ export function sanitizePolicy(raw) {
   return policy;
 }
 
+const unreadable = (why) =>
+  new HubError(
+    500,
+    `A lista de modelos permitidos está ilegível (${why}); nada roda até ela ser refeita. ` +
+      'Apague-a com "ia orquestrar modelos limpar" (todos os agentes voltam ao modelo padrão da conta) e defina de novo com "ia orquestrar modelos <agente> <modelos>".',
+  );
+
+/**
+ * Le a lista gravada. So a ausencia do arquivo significa "sem lista". Arquivo ilegivel, corrompido ou com uma entrada
+ * que nao e uma lista valida nao pode liberar o modelo padrao da conta em silencio: interrompe a execucao (falha
+ * fechada). Tudo o que este programa grava passa por sanitizePolicy, entao o arquivo valido e igual ao proprio saneado.
+ */
 export async function loadModelPolicy(state) {
+  let text;
   try {
-    return sanitizePolicy(JSON.parse(await readFile(policyFile(state), 'utf8')));
+    text = await readFile(policyFile(state), 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return {};
+    throw unreadable(`não foi possível ler o arquivo: ${error?.code ?? 'erro'}`);
+  }
+  let raw;
+  try {
+    raw = JSON.parse(text);
   } catch {
-    return {};
+    throw unreadable('o arquivo não é um JSON válido');
+  }
+  const policy = sanitizePolicy(raw);
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw unreadable('o arquivo não tem o formato esperado');
+  const wrong = Object.keys(raw).find((agent) => !Object.hasOwn(policy, agent) || JSON.stringify(policy[agent]) !== JSON.stringify(raw[agent]));
+  if (wrong !== undefined) throw unreadable(`entrada inválida para "${String(wrong).slice(0, 40)}"`);
+  return policy;
+}
+
+/** Apaga todas as listas: os agentes voltam ao modelo padrao da conta. E o reparo de um arquivo ilegivel. */
+export async function clearModelPolicy(state) {
+  const file = policyFile(state);
+  try {
+    await rm(`${file}.next`, { force: true });
+    await rm(file, { force: true });
+  } catch (error) {
+    throw new HubError(500, `Não foi possível apagar a lista de modelos (${file}): ${error?.code ?? 'erro'}`);
   }
 }
 

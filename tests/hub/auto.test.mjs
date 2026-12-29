@@ -1,7 +1,7 @@
 // Modo auto: o Jev decide, o coordenador (Hermes, se instalado) escolhe agente e modelo por subtarefa.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,8 +9,9 @@ import test from 'node:test';
 import { describeAgents, headlessCommand } from '../../scripts/hub/agents.mjs';
 import { autoPlan, run } from '../../scripts/hub/cli.mjs';
 import { saveJevConfig, saveJevKey } from '../../scripts/hub/jev.mjs';
-import { sanitizePolicy } from '../../scripts/hub/models.mjs';
+import { loadModelPolicy, sanitizePolicy } from '../../scripts/hub/models.mjs';
 import { Orchestrator, parseMaestroPlan } from '../../scripts/hub/orchestrator.mjs';
+import { HubError } from '../../scripts/hub/util.mjs';
 
 test('cada agente recebe a flag de modelo conferida na sua CLI; nomes perigosos sao ignorados', () => {
   const claude = headlessCommand('claude', { prompt: 'p', dir: '/w', model: 'opus' });
@@ -386,6 +387,98 @@ test('ia orquestrar modelos: lista, define, limpa e recusa entradas invalidas', 
     assert.deepEqual(JSON.parse(await readFile(path.join(env.state, 'modelos.json'), 'utf8')), { claude: ['opus', 'sonnet'] }, 'lista anterior preservada');
     assert.equal((await env.call(['modelos', 'claude', 'limpar'])).code, 0);
     assert.deepEqual(JSON.parse(await readFile(path.join(env.state, 'modelos.json'), 'utf8')), {});
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('lista de modelos ilegivel: nada roda nem sai do aparelho ate ela ser refeita; so a falta do arquivo e "sem lista"', async () => {
+  const env = await setup({ answer: jev({ mode: 'maestro', agent: 'claude' }) });
+  const file = path.join(env.state, 'modelos.json');
+  let fetched = 0;
+  const fetchImpl = async () => {
+    fetched += 1;
+    throw new Error('a tarefa nao deveria sair do aparelho');
+  };
+  try {
+    await env.enable();
+    assert.deepEqual(await loadModelPolicy(env.state), {}, 'sem arquivo: sem lista');
+    assert.equal((await env.call(['modelos', 'claude', 'sonnet'])).code, 0);
+    const good = await readFile(file, 'utf8');
+    assert.deepEqual(await loadModelPolicy(env.state), { claude: ['sonnet'] });
+
+    // Cada caso abaixo fazia a lista sumir em silencio e o Claude rodar no modelo padrao da conta.
+    const broken = {
+      'JSON cortado': good.slice(0, Math.floor(good.length / 2)),
+      vazio: '',
+      'lista no lugar do objeto': '["sonnet"]',
+      nulo: 'null',
+      'texto no lugar da lista': '{"claude":"sonnet"}',
+      'lista vazia': '{"claude":[]}',
+      'nome que viraria flag': '{"claude":["--dangerously-skip-permissions"]}',
+      'nome com espaco': '{"claude":[" sonnet"]}',
+      'nome repetido': '{"claude":["sonnet","sonnet"]}',
+      'agente com nome errado': '{"cluade":["sonnet"]}',
+      'agente sem escolha de modelo': '{"claude":["sonnet"],"hermes":["x"]}',
+      'chave __proto__': '{"__proto__":["sonnet"]}',
+      'chave constructor': '{"claude":["sonnet"],"constructor":["x"]}',
+    };
+    const runs = [
+      ['comparar', 'Explique o projeto'],
+      ['pipeline', 'Explique o projeto'],
+      ['maestro', 'Explique o projeto'],
+      ['auto', '--sim', 'Explique o projeto'],
+      ['comparar', '--sem-jev', '--confirmar', 'Explique o projeto'],
+    ];
+    for (const [name, text] of Object.entries(broken)) {
+      await writeFile(file, text);
+      await assert.rejects(loadModelPolicy(env.state), (error) => error instanceof HubError && /está ilegível/.test(error.message), name);
+      const res = await env.call(runs[Object.keys(broken).indexOf(name) % runs.length], { fetchImpl });
+      assert.equal(res.code, 2, name);
+      assert.match(res.err, /lista de modelos permitidos está ilegível/, name);
+      assert.match(res.err, /ia orquestrar modelos limpar/, `${name}: diz como reparar`);
+      assert.equal(res.calls.length, 0, `${name}: nenhum agente roda`);
+    }
+    await writeFile(file, broken['JSON cortado']);
+    for (const argv of runs) {
+      const res = await env.call(argv, { fetchImpl });
+      assert.equal(res.code, 2, argv.join(' '));
+      assert.equal(res.calls.length, 0, argv.join(' '));
+    }
+    assert.equal(fetched, 0, 'com a lista ilegivel a tarefa nem e enviada ao TypeSafe');
+
+    // Um arquivo que nao da para ler tambem para (aqui, uma pasta no lugar dele).
+    await rm(file);
+    await mkdir(file);
+    await assert.rejects(loadModelPolicy(env.state), /não foi possível ler o arquivo/);
+    assert.equal((await env.call(['comparar', 'Explique o projeto'], { fetchImpl })).code, 2);
+    await rm(file, { recursive: true });
+
+    // Ver e alterar a lista tambem param: definir um agente nao apaga em silencio o que havia para os outros.
+    await writeFile(file, broken['JSON cortado']);
+    let res = await env.call(['modelos']);
+    assert.equal(res.code, 2);
+    assert.match(res.err, /está ilegível/);
+    res = await env.call(['modelos', 'claude', 'opus']);
+    assert.equal(res.code, 2);
+    assert.equal(await readFile(file, 'utf8'), broken['JSON cortado']);
+    // "decidir" so consulta o Jev, nao executa agente: continua disponivel.
+    res = await env.call(['decidir', 'Explique o projeto']);
+    assert.equal(res.code, 0);
+    assert.equal(res.calls.length, 0);
+
+    // O reparo: apagar todas as listas, de proposito, e definir de novo.
+    res = await env.call(['modelos', 'limpar']);
+    assert.equal(res.code, 0);
+    assert.match(res.out, /todos os agentes voltam ao modelo padrão da conta/);
+    await assert.rejects(stat(file), { code: 'ENOENT' });
+    assert.equal((await env.call(['modelos', 'limpar'])).code, 0, 'sem arquivo tambem funciona');
+    assert.equal((await env.call(['modelos', 'claude', 'opus'])).code, 0);
+    assert.deepEqual(await loadModelPolicy(env.state), { claude: ['opus'] });
+    res = await env.call(['comparar', 'Explique o projeto']);
+    assert.equal(res.code, 0);
+    const claude = res.calls.filter((request) => request.agent === 'claude');
+    assert.ok(claude.length > 0 && claude.every((request) => request.model === 'opus'), 'refeita a lista, o Claude roda com o modelo dela');
   } finally {
     await env.cleanup();
   }

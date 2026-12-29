@@ -833,6 +833,44 @@ test('frente de decisao (Jev) no servidor: bloqueio recusa, confirmacao vale so 
   }
 });
 
+test('painel: lista de modelos ilegivel interrompe antes de consultar o Jev e sem gastar a confirmacao', async () => {
+  const seen = [];
+  let policy = async () => ({ claude: ['opus'] });
+  const env = await setup({
+    gate: async (request) => {
+      seen.push(request);
+      return { status: 'unavailable', reason: 'Sem conexao com o TypeSafe' };
+    },
+    modelPolicy: () => policy(),
+  });
+  const spec = { mode: 'compare', prompt: 'Explique o projeto', dir: 'app', agents: ['claude', 'copilot'] };
+  const post = (body) => env.api('POST', '/api/runs', { body });
+  try {
+    const asked = await post(spec);
+    assert.equal(asked.status, 409);
+    policy = async () => {
+      throw new HubError(500, 'A lista de modelos permitidos está ilegível (teste); nada roda até ela ser refeita.');
+    };
+    const consulted = seen.length;
+    let res = await post(spec);
+    assert.equal(res.status, 500);
+    assert.match(res.json.error, /lista de modelos permitidos está ilegível/, 'o painel mostra o motivo, nao um erro generico');
+    assert.equal(res.json.confirm, undefined);
+    assert.equal(seen.length, consulted, 'o Jev nao e consultado: a tarefa nao sai do aparelho');
+    res = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(res.status, 500, 'a confirmacao nao libera uma execucao sem a lista');
+    assert.equal(env.agentCalls.length, 0, 'nenhum agente roda');
+    assert.deepEqual((await env.api('GET', '/api/runs')).json.runs, [], 'nenhuma execucao foi criada');
+
+    policy = async () => ({ claude: ['opus'] });
+    res = await post({ ...spec, confirmed: asked.json.confirm });
+    assert.equal(res.status, 202, 'refeita a lista, a confirmacao ja dada continua valendo');
+    assert.deepEqual((await env.api('GET', `/api/runs/${res.json.id}`)).json.options.models, { claude: ['opus'] });
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test('painel: modelos permitidos vem da configuracao local, nunca do navegador', async () => {
   const env = await setup({ modelPolicy: async () => ({ claude: ['opus'] }) });
   try {

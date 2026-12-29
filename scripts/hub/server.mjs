@@ -276,6 +276,9 @@ export function createHub({
         .filter((agent) => agent.installed && agent.orchestrable)
         .map((agent) => agent.id);
       const { confirmed, models: _models, ...spec } = body;
+      // Modelos permitidos vem so da configuracao local, nunca do navegador. Lidos antes da consulta ao Jev e do uso
+      // do codigo de confirmacao: com a lista ilegivel a execucao para aqui, sem enviar a tarefa nem gastar o codigo.
+      const models = await modelPolicy();
       // A confirmacao fica presa ao pedido e a decisao que a pessoa viu: o Jev nao e consultado de novo (a segunda
       // resposta poderia ser outra, nunca mostrada), e um pedido diferente exige nova decisao.
       const requestKey = digest(JSON.stringify([spec, dir])).toString('hex');
@@ -290,8 +293,6 @@ export function createHub({
           if (needsConfirmation) return sendJson(res, 409, { error: message, jev: 'confirm', confirm: issueConfirmation(requestKey) });
         }
       }
-      // Modelos permitidos vem so da configuracao local, nunca do navegador.
-      const models = await modelPolicy();
       return sendJson(res, 202, { ...orchestrator.start({ ...spec, dir, models }), serverTime: Date.now() });
     }
 

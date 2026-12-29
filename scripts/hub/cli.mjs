@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { describeAgents, getAgent, supportsModel } from './agents.mjs';
 import { checkJev, describeGate, forgetJevKey, gateTask, loadJevConfig, saveJevConfig, saveJevKey } from './jev.mjs';
-import { loadModelPolicy, saveModelPolicy, withAgentModels } from './models.mjs';
+import { clearModelPolicy, loadModelPolicy, saveModelPolicy, withAgentModels } from './models.mjs';
 import { Orchestrator } from './orchestrator.mjs';
 import { HubError, clampInt } from './util.mjs';
 
@@ -62,7 +62,9 @@ Outros comandos:
                Vale em todos os modos. No maestro o coordenador escolhe na
                lista; onde ninguém escolhe (comparar, pipeline, juiz,
                coordenador) vale o primeiro.
-               "modelos claude limpar" volta ao padrão da conta
+               "modelos claude limpar" volta ao padrão da conta;
+               "modelos limpar" apaga todas as listas. Lista ilegível
+               interrompe a execução até ser refeita.
   typesafe     status | configurar | testar | ativar | desativar | esquecer
 
 Frente de decisão (TypeSafe Jev, opcional): com "ia typesafe configurar", toda
@@ -269,17 +271,23 @@ export function autoPlan({ route, installed, readers, policy }) {
 }
 
 async function modelsCommand(rest, { state, say }) {
+  // Vem antes da leitura: e o reparo de uma lista ilegivel.
+  if (rest.length === 1 && rest[0].toLowerCase() === 'limpar') {
+    await clearModelPolicy(state);
+    say('Listas de modelos apagadas: todos os agentes voltam ao modelo padrão da conta.');
+    return 0;
+  }
   const policy = await loadModelPolicy(state);
   if (rest.length === 0) {
     say('Modelos permitidos por agente na orquestração (o coordenador escolhe dentro da lista; sem escolha, vale o primeiro):');
     for (const agent of describeAgents('').filter((item) => supportsModel(item.id))) {
       say(`  ${pad(agent.id, 9)} ${policy[agent.id]?.join(', ') ?? '(padrão da conta)'}`);
     }
-    say('Defina com: ia orquestrar modelos claude opus,sonnet  ·  limpe com: ia orquestrar modelos claude limpar');
+    say('Defina com: ia orquestrar modelos claude opus,sonnet  ·  limpe com: ia orquestrar modelos claude limpar  ·  apague todas com: ia orquestrar modelos limpar');
     return 0;
   }
   const [agent, list = '', ...extra] = rest;
-  if (extra.length > 0 || !list) throw new HubError(400, 'Uso: ia orquestrar modelos <agente> <modelo1,modelo2> | limpar');
+  if (extra.length > 0 || !list) throw new HubError(400, 'Uso: ia orquestrar modelos <agente> <modelo1,modelo2|limpar>  ou  ia orquestrar modelos limpar');
   const id = String(agent).toLowerCase();
   const names = list.toLowerCase() === 'limpar' ? [] : list.split(',');
   const next = withAgentModels(policy, id, names);
@@ -566,6 +574,8 @@ export async function run(
       return result.status === 'secret' ? 3 : 4;
     }
 
+    // Lida antes da consulta ao Jev: com a lista ilegivel a execucao nao segue, entao a tarefa nem sai do aparelho.
+    const policy = await loadModelPolicy(state);
     const canAsk = stdinIsTTY && !fromStdin;
     const verdict = await gate({ task: prompt, dir, agents: installedIds, state, env, fetchImpl });
     if (mode === 'auto' && verdict.status === 'disabled') {
@@ -586,7 +596,7 @@ export async function run(
     }
     let spec = { mode, prompt, dir, timeoutSec: clampInt(values.tempo, 30, 1800, 600) };
     if (mode === 'auto') {
-      const plan = autoPlan({ route: verdict.decision.route, installed, readers: defaults, policy: await loadModelPolicy(state) });
+      const plan = autoPlan({ route: verdict.decision.route, installed, readers: defaults, policy });
       spec = { ...plan.spec, prompt, dir, timeoutSec: spec.timeoutSec };
       warn(plan.summary);
       if (!values.sim) {
@@ -600,7 +610,7 @@ export async function run(
     if (values.agentes && !splitList(values.agentes).length) throw new HubError(400, 'A lista de agentes está vazia');
     const chosen = values.agentes ? splitList(values.agentes) : defaults;
     // Mesma regra do painel e do modo auto, em todos os modos: agente com lista so roda com um modelo dela.
-    if (mode !== 'auto') spec.models = await loadModelPolicy(state);
+    if (mode !== 'auto') spec.models = policy;
     if (mode === 'auto') {
       // o plano do Jev e do coordenador ja definiu agentes, modo e modelos
     } else if (mode === 'compare') {
