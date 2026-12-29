@@ -535,11 +535,13 @@ diagnose_network() {
 }
 
 web_service_active() {
-    local expected="$2" pid_file="$HOME/.local/share/termux-ai/web/$1.pid" pid
+    local expected="$2" pid_file="$HOME/.local/share/termux-ai/web/$1.pid" pid cmdline
     [[ -f "$pid_file" ]] || return 1
     IFS= read -r pid < "$pid_file" || return 1
     [[ $pid =~ ^[1-9][0-9]*$ && -r "/proc/$pid/cmdline" ]] || return 1
-    tr '\0' ' ' < "/proc/$pid/cmdline" | grep -Fq -- "$expected"
+    # Sem "| grep -q": com pipefail, o grep sai no primeiro acerto e o SIGPIPE do outro lado vira "nao achou".
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline")" || return 1
+    [[ $cmdline == *"$expected"* ]]
 }
 
 diagnose_local() {

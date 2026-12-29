@@ -26,11 +26,13 @@ fail() {
 }
 
 service_pid() {
-    local name="$1" expected="$2" pid_file="$web_dir/$1.pid" pid
+    local name="$1" expected="$2" pid_file="$web_dir/$1.pid" pid cmdline
     [[ -f "$pid_file" ]] || return 1
     IFS= read -r pid < "$pid_file" || return 1
     [[ $pid =~ ^[1-9][0-9]*$ && -r "/proc/$pid/cmdline" ]] || return 1
-    tr '\0' ' ' < "/proc/$pid/cmdline" | grep -Fq -- "$expected" || return 1
+    # Sem "| grep -q": com pipefail, o grep sai no primeiro acerto e o SIGPIPE do outro lado vira "nao achou".
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline")" || return 1
+    [[ $cmdline == *"$expected"* ]] || return 1
     printf '%s\n' "$pid"
 }
 
@@ -245,9 +247,11 @@ stop_panel() {
 
 # Encerra a instancia que ainda roda sem token (versao anterior), para a nova subir protegida.
 stop_without_token() {
-    local name="$1" expected="$2" marker="$3" pid
+    local name="$1" expected="$2" marker="$3" pid cmdline
     pid="$(service_pid "$name" "$expected")" || return 0
-    tr '\0' ' ' < "/proc/$pid/cmdline" | grep -Fq -- "$marker" && return 0
+    # Se a leitura falhar, segue para o reinicio: na duvida, a instancia sobe de novo com token.
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline")" || cmdline=''
+    [[ -n $cmdline && $cmdline == *"$marker"* ]] && return 0
     printf '%s rodava sem token (versao anterior); reiniciando com token.\n' "$name"
     stop_service "$name" "$expected" > /dev/null
 }

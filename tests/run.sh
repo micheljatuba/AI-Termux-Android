@@ -613,11 +613,35 @@ wait_ttyd_args '-i lo -p 7680 -b /' || fail_test 'the menu terminal did not star
 grep -Fq -- "-i lo -p 7680 -b /$terminal_token/menu -W -O -m 1 " "$TERMUX_AI_TEST_TTYD_ARGS" \
     || fail_test "the menu terminal is not behind the token: $(< "$TERMUX_AI_TEST_TTYD_ARGS")"
 grep -Fxq "Terminal: http://127.0.0.1:7680/$terminal_token/menu/" <<< "$terminal_out" || fail_test "the terminal link is missing: $terminal_out"
-if run_panel_webui status | grep -Fq "$terminal_token"; then
+# A saida vai para uma variavel: "status | grep -q" com pipefail da SIGPIPE no status quando o grep acerta antes da ultima
+# linha, e a checagem passaria mesmo com o token impresso.
+status_out="$(run_panel_webui status)"
+if grep -Fq -- "$terminal_token" <<< "$status_out"; then
     fail_test 'the general status printed the token'
 fi
-run_panel_webui status terminal | grep -Fq "http://127.0.0.1:7680/$terminal_token/menu/" || fail_test 'status terminal did not show the link'
+grep -Fq 'terminal ativo em 127.0.0.1:7680 ' <<< "$status_out" || fail_test "the general status did not report the terminal: $status_out"
+status_out="$(run_panel_webui status terminal)"
+grep -Fq -- "http://127.0.0.1:7680/$terminal_token/menu/" <<< "$status_out" || fail_test 'status terminal did not show the link'
+# Um terminal que ja esta atras do token e mantido: iniciar de novo nao o reinicia.
+terminal_pid="$(< "$panel_state/web/terminal.pid")"
+terminal_out="$(run_panel_webui start terminal)"
+grep -Fq 'terminal ja esta ativo' <<< "$terminal_out" || fail_test "a second start did not keep the terminal: $terminal_out"
+if grep -Fq 'rodava sem token' <<< "$terminal_out"; then
+    fail_test 'a terminal that already had the token was restarted'
+fi
+assert_equal "$(< "$panel_state/web/terminal.pid")" "$terminal_pid" 'keeps the running terminal on a second start'
 run_panel_webui stop terminal > /dev/null
+# PID reaproveitado: o arquivo aponta para um processo vivo que nao e o servico. Ele nao conta como ativo nem e encerrado.
+env PATH="$real_path" sleep 300 &
+unrelated_pid=$!
+fake_pids+=("$unrelated_pid")
+printf '%s\n' "$unrelated_pid" > "$panel_state/web/terminal.pid"
+status_out="$(run_panel_webui status terminal)"
+grep -Fxq 'terminal parado' <<< "$status_out" || fail_test "a foreign process counted as the terminal: $status_out"
+terminal_out="$(run_panel_webui stop terminal)"
+grep -Fxq 'terminal nao esta ativo.' <<< "$terminal_out" || fail_test "stop acted on a foreign process: $terminal_out"
+kill -0 "$unrelated_pid" 2> /dev/null || fail_test 'stop killed a process that is not the terminal'
+kill "$unrelated_pid" 2> /dev/null || true
 (
     cd "$panel_work"
     env HOME="$panel_home" PATH="$real_path" nohup bash "$panel_home/.local/bin/ttyd" -i lo -p 7680 -W -O -m 1 \
