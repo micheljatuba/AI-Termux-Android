@@ -650,18 +650,27 @@ case "$stage" in
         embedding_requirements="$HOME/.local/share/termux-ai/tools/embeddinggemma-requirements.txt"
         [[ -f $embedding_requirements ]] \
             || fail 'Lista de versoes do EmbeddingGemma ausente. Execute novamente bash install.sh pelo Termux.'
+        # Com ambiente ja criado, vale o Python dele. Sem ambiente, vale o Python do sistema, conferido antes de criar
+        # qualquer coisa: um ambiente vazio deixado para tras faria o "ia web" tentar subir o EmbeddingGemma e falhar.
+        embedding_python=python3
+        if [[ -e "$HOME/.venv-ai" ]]; then
+            embedding_python="$HOME/.venv-ai/bin/python3"
+            [[ -x $embedding_python ]] || fail "$HOME/.venv-ai existe, mas nao e um ambiente Python utilizavel."
+        fi
+        # A lista so tem entradas para estes Pythons e processadores. Fora deles o pip nao instalaria nada.
+        "$embedding_python" -c 'import platform, sys; sys.exit(not ((3, 10) <= sys.version_info[:2] <= (3, 14) and platform.machine() in ("aarch64", "x86_64")))' \
+            || fail 'O EmbeddingGemma so tem pacotes fixados para Python 3.10 a 3.14 em Linux de 64 bits (aarch64 ou x86_64).'
         if [[ ! -e "$HOME/.venv-ai" ]]; then
             python3 -m venv "$HOME/.venv-ai"
         fi
         [[ -x "$HOME/.venv-ai/bin/python3" && -x "$HOME/.venv-ai/bin/pip" ]] \
             || fail "$HOME/.venv-ai existe, mas nao e um ambiente Python utilizavel."
-        # A lista so tem entradas para estes Pythons e processadores. Fora deles o pip nao instalaria nada.
-        "$HOME/.venv-ai/bin/python3" -c 'import platform, sys; sys.exit(not ((3, 10) <= sys.version_info[:2] <= (3, 14) and platform.machine() in ("aarch64", "x86_64")))' \
-            || fail 'O EmbeddingGemma so tem pacotes fixados para Python 3.10 a 3.14 em Linux de 64 bits (aarch64 ou x86_64).'
         # So entra o que esta na lista: cada pacote e cada dependencia na versao fixada, com o hash do arquivo
         # conferido antes de instalar. Nada e compilado no aparelho; sem pacote pronto, a instalacao para.
         # O PyTorch vem do site oficial dele, na versao so de CPU; todo o resto vem do PyPI.
-        "$HOME/.venv-ai/bin/pip" install --require-hashes --only-binary=:all: -r "$embedding_requirements"
+        # --force-reinstall: sem ele o pip aceita o que ja esta no ambiente na versao fixada sem conferir hash nenhum,
+        # e o que uma instalacao antiga deixou ficaria la sem verificacao.
+        "$HOME/.venv-ai/bin/pip" install --require-hashes --only-binary=:all: --force-reinstall -r "$embedding_requirements"
         # Quem instalou antes ficou com as bibliotecas de GPU que o PyTorch do PyPI exigia, cerca de 4 GiB. O pip nao
         # remove sozinho o que deixou de ser necessario. Saem so os pacotes com esses nomes, depois da instalacao nova.
         gpu_leftovers="$("$HOME/.venv-ai/bin/python3" -c 'import importlib.metadata, re; print("\n".join(sorted({d.metadata["Name"] for d in importlib.metadata.distributions() if re.match(r"(nvidia-|cuda-|triton$)", str(d.metadata["Name"]).lower().replace("_", "-"))})))')"

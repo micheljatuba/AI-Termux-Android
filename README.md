@@ -314,6 +314,10 @@ Quem instalou antes desta mudanca pode rodar `ia embeddinggemma install` de
 novo: ele troca o PyTorch pelo de CPU e remove as bibliotecas de GPU que
 sobraram, cerca de 4 GiB.
 
+Cada execucao do comando reinstala todos os pacotes da lista, com o hash
+conferido de novo. Por isso rodar outra vez demora, mesmo sem nada novo para
+baixar.
+
 Busca de arquivos fica restrita a pasta atual de onde `ia web` foi iniciado.
 Programas que usam o endpoint compativel com OpenAI
 (`http://127.0.0.1:8085/v1/embeddings`) devem enviar

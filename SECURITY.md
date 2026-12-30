@@ -496,6 +496,11 @@ Descritas aqui para que voce possa decidir com informacao completa:
   (`download.pytorch.org`), na versao so de CPU, pelo endereco direto de cada
   arquivo e com o hash conferido do mesmo jeito. O do PyPI exige cerca de 3 GiB
   de bibliotecas de GPU que o aparelho nao usa.
+  Cada execucao reinstala todos os pacotes da lista, inclusive sobre um ambiente
+  criado antes de a lista existir: o pip, sozinho, aceitaria sem conferir o que
+  ja estivesse instalado na versao fixada. Pacotes de fora da lista que ja
+  estivessem em `~/.venv-ai` nao sao conferidos nem removidos, com excecao das
+  bibliotecas de GPU.
   Isso protege contra uma publicacao trocada ou adulterada depois que a lista
   foi gerada, **nao** contra um pacote que ja estivesse comprometido na versao
   fixada. A lista envelhece: as correcoes de seguranca desses pacotes so chegam
