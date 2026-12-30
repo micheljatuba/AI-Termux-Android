@@ -299,11 +299,19 @@ ia embeddinggemma install
 ```
 
 Esse comando instala Python e as dependencias opcionais (`sentence-transformers`,
-`fastapi` e `uvicorn`) no Linux. Reserve alguns GiB; a primeira inferencia baixa
-o modelo (cerca de 1,5 GiB) e pode levar mais tempo. Busca de arquivos fica
-restrita a pasta atual de onde `ia web` foi iniciado. Programas que usam o
-endpoint compativel com OpenAI (`http://127.0.0.1:8085/v1/embeddings`) devem
-enviar `Authorization: Bearer <token>`; o token fica em
+`fastapi` e `uvicorn`) no Linux, nas versoes fixadas em
+`scripts/embeddinggemma-requirements.txt` e com o hash de cada arquivo conferido
+antes de instalar.
+
+E uma instalacao grande: em aparelhos ARM, cerca de 3 GiB de download e 9 GiB em
+disco (6 GiB instalados e 3 GiB de cache do pip). Quase tudo sao bibliotecas de
+GPU que o PyTorch exige no Linux e que o aparelho nao usa. A primeira inferencia
+ainda baixa o modelo (cerca de 1,5 GiB) e pode levar mais tempo.
+
+Busca de arquivos fica restrita a pasta atual de onde `ia web` foi iniciado.
+Programas que usam o endpoint compativel com OpenAI
+(`http://127.0.0.1:8085/v1/embeddings`) devem enviar
+`Authorization: Bearer <token>`; o token fica em
 `~/.local/share/termux-ai/web/token`, dentro do Linux.
 
 ## Primeiro uso
@@ -1069,6 +1077,11 @@ node --test tests/hub/*.test.mjs
 bash tests/run.sh
 shellcheck --severity=warning install.sh bin/ia scripts/setup-linux.sh scripts/add-opencode-ubuntu.sh scripts/menu.bash scripts/webui.sh scripts/web-menu.sh scripts/embeddinggemma-launcher.sh scripts/hub/attach.sh tests/run.sh
 ```
+
+As versoes do EmbeddingGemma ficam em `scripts/embeddinggemma-requirements.txt`,
+gerado pelo [uv](https://docs.astral.sh/uv/) a partir de
+`scripts/embeddinggemma-requirements.in`. Para atualizar, rode de novo o comando
+do cabecalho do arquivo com uma data mais nova em `--exclude-newer`.
 
 A suite verifica argumentos, conflitos, preservacao de configuracoes,
 repeticao da instalacao, validacao de downloads, consulta e atualizacao de

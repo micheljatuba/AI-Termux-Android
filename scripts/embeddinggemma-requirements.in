@@ -1,0 +1,10 @@
+# Pacotes que o EmbeddingGemma usa diretamente. A instalacao nao le este arquivo: ela usa
+# embeddinggemma-requirements.txt, gerado a partir daqui, com a versao exata de cada pacote e de cada
+# dependencia e o hash de cada arquivo publicado.
+#
+# Para atualizar as versoes, rode de novo o comando do cabecalho daquele arquivo com uma data mais nova em
+# --exclude-newer. A data fica pelo menos duas semanas atras: uma publicacao adulterada costuma ser retirada
+# do PyPI antes disso.
+sentence-transformers
+fastapi
+uvicorn

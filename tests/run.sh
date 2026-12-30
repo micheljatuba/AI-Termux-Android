@@ -505,7 +505,72 @@ assert_equal "$(readlink "$assets_home/.local/bin/embedding")" embeddinggemma 'i
 for hub_file in util.mjs agents.mjs jev.mjs models.mjs orchestrator.mjs sessions.mjs server.mjs cli.mjs index.html attach.sh tmux.conf; do
     cmp "$assets_home/.local/share/termux-ai/hub/$hub_file" "$project_root/scripts/hub/$hub_file"
 done
+cmp "$assets_home/.local/share/termux-ai/tools/embeddinggemma-requirements.txt" "$project_root/scripts/embeddinggemma-requirements.txt"
 printf '%s\n' 'PASS Linux guest assets and optional command installation'
+
+# Instalacao do EmbeddingGemma dentro do Linux, com um ambiente Python de mentira que guarda o que o pip recebeu.
+embedding_home="$test_root/embedding-home"
+embedding_list="$embedding_home/.local/share/termux-ai/tools/embeddinggemma-requirements.txt"
+mkdir -p "$embedding_home/.venv-ai/bin" "$embedding_home/.local/share/termux-ai/tools"
+printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\0" "$@" > "$HOME/pip.args"' > "$embedding_home/.venv-ai/bin/pip"
+# O Python de mentira so recusa a conferencia de versao, e so quando o teste pede um Python antigo.
+printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$2" >> "$HOME/python.calls"' \
+    '[[ $2 != *version_info* || ! -e "$HOME/python.old" ]]' > "$embedding_home/.venv-ai/bin/python3"
+chmod +x "$embedding_home/.venv-ai/bin/pip" "$embedding_home/.venv-ai/bin/python3"
+expect_failure 'EmbeddingGemma was installed without the pinned list' env HOME="$embedding_home" bash "$setup_script" embeddinggemma-install
+grep -q 'Lista de versoes do EmbeddingGemma ausente' "$test_root/expected-failure.log"
+[[ ! -e "$embedding_home/pip.args" ]] || fail_test 'pip ran without the pinned list'
+cp "$project_root/scripts/embeddinggemma-requirements.txt" "$embedding_list"
+touch "$embedding_home/python.old"
+expect_failure 'EmbeddingGemma was installed on a Python older than the pinned list supports' \
+    env HOME="$embedding_home" bash "$setup_script" embeddinggemma-install
+grep -q 'Python 3.10 ou mais novo' "$test_root/expected-failure.log"
+[[ ! -e "$embedding_home/pip.args" ]] || fail_test 'pip ran on a Python the pinned list does not support'
+rm "$embedding_home/python.old"
+HOME="$embedding_home" bash "$setup_script" embeddinggemma-install > "$test_root/embedding-stage.log"
+mapfile -d '' -t pip_args < "$embedding_home/pip.args"
+assert_equal "${pip_args[*]}" "install --require-hashes --only-binary=:all: -r $embedding_list" \
+    'installs only the pinned packages, with hashes, and builds nothing'
+grep -q 'import fastapi, sentence_transformers, uvicorn' "$embedding_home/python.calls" \
+    || fail_test 'the EmbeddingGemma install did not check that the packages import'
+grep -q 'EmbeddingGemma instalado' "$test_root/embedding-stage.log"
+printf '%s\n' 'PASS EmbeddingGemma install uses the pinned list and stops without it or on an old Python'
+
+# A lista fixada: toda entrada tem versao exata e hash, e nada nela aponta para outra origem.
+python3 -I - "$project_root/scripts/embeddinggemma-requirements.txt" "$project_root/scripts/embeddinggemma-requirements.in" <<'PYLOCK'
+import re
+import sys
+
+entry = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]*==[0-9][A-Za-z0-9.!+_-]*"
+    r"( ; [A-Za-z0-9_.'<>=!()* -]+?)?"
+    r"( --hash=sha256:[0-9a-f]{64})+"
+)
+names = set()
+logical = ""
+for raw in open(sys.argv[1], encoding="utf-8"):
+    line = raw.rstrip("\n")
+    if not line.strip() or line.lstrip().startswith("#"):
+        continue
+    if line.endswith("\\"):
+        logical += line[:-1].strip() + " "
+        continue
+    logical = (logical + line.strip()).strip()
+    if not entry.fullmatch(logical):
+        sys.exit(f"FAIL: entrada sem versao exata ou sem hash na lista do EmbeddingGemma: {logical[:120]}")
+    names.add(re.sub(r"[-_.]+", "-", logical.split("==", 1)[0]).lower())
+    logical = ""
+if logical:
+    sys.exit("FAIL: a lista do EmbeddingGemma termina no meio de uma entrada")
+direct = [line.split("#", 1)[0].strip() for line in open(sys.argv[2], encoding="utf-8")]
+direct = [re.sub(r"[-_.]+", "-", name).lower() for name in direct if name]
+if not direct or any(not re.fullmatch(r"[a-z0-9-]+", name) for name in direct):
+    sys.exit("FAIL: a lista de pacotes diretos do EmbeddingGemma so pode ter nomes de pacotes")
+missing = [name for name in direct if name not in names]
+if missing:
+    sys.exit(f"FAIL: pacote direto sem versao fixada: {', '.join(missing)}")
+PYLOCK
+printf '%s\n' 'PASS EmbeddingGemma pinned list has an exact version and a hash on every entry'
 
 # Painel real: Node e curl de verdade (fora do mock do teste) e um ttyd de mentira que so guarda os argumentos.
 real_path="${PATH#"$test_root/bin:"}"
@@ -1527,6 +1592,10 @@ for hub_file in util.mjs agents.mjs jev.mjs models.mjs orchestrator.mjs sessions
     expect_incomplete_download "the installer accepted scripts/hub/$hub_file with CRLF line endings" "scripts/hub/$hub_file precisa de finais de linha LF"
     mv "$held_file" "$download_copy/scripts/hub/$hub_file"
 done
+held_file="$test_root/held-embedding-list"
+mv "$download_copy/scripts/embeddinggemma-requirements.txt" "$held_file"
+expect_incomplete_download 'the installer accepted a download without the EmbeddingGemma pinned list' 'Baixe o repositorio completo'
+mv "$held_file" "$download_copy/scripts/embeddinggemma-requirements.txt"
 bash "$download_copy/install.sh" --check > "$test_root/preflight.log"
 printf '%s\n' 'PASS read-only preflight and unsupported environments'
 

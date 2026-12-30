@@ -647,12 +647,19 @@ case "$stage" in
     embeddinggemma-install)
         [[ $# -eq 1 ]] || fail 'Uso interno: embeddinggemma-install.'
         command -v python3 >/dev/null 2>&1 || fail 'Python 3 nao instalado; execute ia embeddinggemma install novamente.'
+        embedding_requirements="$HOME/.local/share/termux-ai/tools/embeddinggemma-requirements.txt"
+        [[ -f $embedding_requirements ]] \
+            || fail 'Lista de versoes do EmbeddingGemma ausente. Execute novamente bash install.sh pelo Termux.'
         if [[ ! -e "$HOME/.venv-ai" ]]; then
             python3 -m venv "$HOME/.venv-ai"
         fi
         [[ -x "$HOME/.venv-ai/bin/python3" && -x "$HOME/.venv-ai/bin/pip" ]] \
             || fail "$HOME/.venv-ai existe, mas nao e um ambiente Python utilizavel."
-        "$HOME/.venv-ai/bin/pip" install sentence-transformers fastapi uvicorn
+        "$HOME/.venv-ai/bin/python3" -c 'import sys; sys.exit(sys.version_info < (3, 10))' \
+            || fail 'O EmbeddingGemma precisa de Python 3.10 ou mais novo neste Linux.'
+        # So entra o que esta na lista: cada pacote e cada dependencia na versao fixada, com o hash do arquivo
+        # conferido antes de instalar. Nada e compilado no aparelho; sem pacote pronto, a instalacao para.
+        "$HOME/.venv-ai/bin/pip" install --require-hashes --only-binary=:all: -r "$embedding_requirements"
         "$HOME/.venv-ai/bin/python3" -c 'import fastapi, sentence_transformers, uvicorn'
         printf '%s\n' 'EmbeddingGemma instalado. O modelo sera baixado no primeiro uso.'
         ;;
@@ -670,6 +677,7 @@ case "$stage" in
         install -m 644 "$source_dir/scripts/embeddinggemma_web.py" "$HOME/.local/share/termux-ai/tools/embeddinggemma_web.py"
         install -m 644 "$source_dir/scripts/embeddinggemma_cli.py" "$HOME/.local/share/termux-ai/tools/embeddinggemma_cli.py"
         install -m 644 "$source_dir/scripts/embeddinggemma_auth.py" "$HOME/.local/share/termux-ai/tools/embeddinggemma_auth.py"
+        install -m 644 "$source_dir/scripts/embeddinggemma-requirements.txt" "$HOME/.local/share/termux-ai/tools/embeddinggemma-requirements.txt"
         install -m 755 "$source_dir/scripts/handoff.sh" "$HOME/.local/bin/ia-handoff"
         if [[ ! -e "$HOME/.local/bin/embeddinggemma" && ! -L "$HOME/.local/bin/embeddinggemma" ]]; then
             install -m 755 "$source_dir/scripts/embeddinggemma-launcher.sh" "$HOME/.local/bin/embeddinggemma"
