@@ -303,10 +303,16 @@ Esse comando instala Python e as dependencias opcionais (`sentence-transformers`
 `scripts/embeddinggemma-requirements.txt` e com o hash de cada arquivo conferido
 antes de instalar.
 
-E uma instalacao grande: em aparelhos ARM, cerca de 3 GiB de download e 9 GiB em
-disco (6 GiB instalados e 3 GiB de cache do pip). Quase tudo sao bibliotecas de
-GPU que o PyTorch exige no Linux e que o aparelho nao usa. A primeira inferencia
-ainda baixa o modelo (cerca de 1,5 GiB) e pode levar mais tempo.
+Em aparelhos ARM sao cerca de 275 MB de download e 1,6 GiB em disco (1,3 GiB
+instalados e 0,3 GiB de cache do pip). O PyTorch vem do site oficial dele, na
+versao so de CPU: o do PyPI exigiria cerca de 3 GiB de bibliotecas de GPU que o
+aparelho nao usa. O Linux precisa ser de 64 bits (aarch64 ou x86_64) e ter
+Python 3.10 a 3.14. A primeira inferencia ainda baixa o modelo (cerca de
+1,5 GiB) e pode levar mais tempo.
+
+Quem instalou antes desta mudanca pode rodar `ia embeddinggemma install` de
+novo: ele troca o PyTorch pelo de CPU e remove as bibliotecas de GPU que
+sobraram, cerca de 4 GiB.
 
 Busca de arquivos fica restrita a pasta atual de onde `ia web` foi iniciado.
 Programas que usam o endpoint compativel com OpenAI
@@ -1081,7 +1087,8 @@ shellcheck --severity=warning install.sh bin/ia scripts/setup-linux.sh scripts/a
 As versoes do EmbeddingGemma ficam em `scripts/embeddinggemma-requirements.txt`,
 gerado pelo [uv](https://docs.astral.sh/uv/) a partir de
 `scripts/embeddinggemma-requirements.in`. Para atualizar, rode de novo o comando
-do cabecalho do arquivo com uma data mais nova em `--exclude-newer`.
+do cabecalho do arquivo com uma data mais nova em `--exclude-newer`. Os
+enderecos do PyTorch de CPU ficam no proprio `.in` e sao trocados a mao.
 
 A suite verifica argumentos, conflitos, preservacao de configuracoes,
 repeticao da instalacao, validacao de downloads, consulta e atualizacao de

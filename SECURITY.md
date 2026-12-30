@@ -492,6 +492,10 @@ Descritas aqui para que voce possa decidir com informacao completa:
   todas as dependencias deles sao instalados pelo pip a partir de
   `scripts/embeddinggemma-requirements.txt`: cada pacote na versao exata, com o
   hash do arquivo conferido antes de instalar, e nada e compilado no aparelho.
+  O PyTorch e o unico que nao vem do PyPI: vem do site oficial dele
+  (`download.pytorch.org`), na versao so de CPU, pelo endereco direto de cada
+  arquivo e com o hash conferido do mesmo jeito. O do PyPI exige cerca de 3 GiB
+  de bibliotecas de GPU que o aparelho nao usa.
   Isso protege contra uma publicacao trocada ou adulterada depois que a lista
   foi gerada, **nao** contra um pacote que ja estivesse comprometido na versao
   fixada. A lista envelhece: as correcoes de seguranca desses pacotes so chegam

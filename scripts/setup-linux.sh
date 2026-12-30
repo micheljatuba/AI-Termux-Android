@@ -655,11 +655,22 @@ case "$stage" in
         fi
         [[ -x "$HOME/.venv-ai/bin/python3" && -x "$HOME/.venv-ai/bin/pip" ]] \
             || fail "$HOME/.venv-ai existe, mas nao e um ambiente Python utilizavel."
-        "$HOME/.venv-ai/bin/python3" -c 'import sys; sys.exit(sys.version_info < (3, 10))' \
-            || fail 'O EmbeddingGemma precisa de Python 3.10 ou mais novo neste Linux.'
+        # A lista so tem entradas para estes Pythons e processadores. Fora deles o pip nao instalaria nada.
+        "$HOME/.venv-ai/bin/python3" -c 'import platform, sys; sys.exit(not ((3, 10) <= sys.version_info[:2] <= (3, 14) and platform.machine() in ("aarch64", "x86_64")))' \
+            || fail 'O EmbeddingGemma so tem pacotes fixados para Python 3.10 a 3.14 em Linux de 64 bits (aarch64 ou x86_64).'
         # So entra o que esta na lista: cada pacote e cada dependencia na versao fixada, com o hash do arquivo
         # conferido antes de instalar. Nada e compilado no aparelho; sem pacote pronto, a instalacao para.
+        # O PyTorch vem do site oficial dele, na versao so de CPU; todo o resto vem do PyPI.
         "$HOME/.venv-ai/bin/pip" install --require-hashes --only-binary=:all: -r "$embedding_requirements"
+        # Quem instalou antes ficou com as bibliotecas de GPU que o PyTorch do PyPI exigia, cerca de 4 GiB. O pip nao
+        # remove sozinho o que deixou de ser necessario. Saem so os pacotes com esses nomes, depois da instalacao nova.
+        gpu_leftovers="$("$HOME/.venv-ai/bin/python3" -c 'import importlib.metadata, re; print("\n".join(sorted({d.metadata["Name"] for d in importlib.metadata.distributions() if re.match(r"(nvidia-|cuda-|triton$)", str(d.metadata["Name"]).lower().replace("_", "-"))})))')"
+        if [[ -n $gpu_leftovers ]]; then
+            mapfile -t gpu_leftovers <<< "$gpu_leftovers"
+            printf 'Removendo %s pacote(s) de bibliotecas de GPU que sobraram de uma instalacao anterior; este aparelho nao as usa.\n' \
+                "${#gpu_leftovers[@]}"
+            "$HOME/.venv-ai/bin/pip" uninstall -y "${gpu_leftovers[@]}"
+        fi
         "$HOME/.venv-ai/bin/python3" -c 'import fastapi, sentence_transformers, uvicorn'
         printf '%s\n' 'EmbeddingGemma instalado. O modelo sera baixado no primeiro uso.'
         ;;

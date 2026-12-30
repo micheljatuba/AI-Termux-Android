@@ -514,41 +514,113 @@ printf '%s\n' 'PASS Linux guest assets and optional command installation'
 embedding_home="$test_root/embedding-home"
 embedding_list="$embedding_home/.local/share/termux-ai/tools/embeddinggemma-requirements.txt"
 mkdir -p "$embedding_home/.venv-ai/bin" "$embedding_home/.local/share/termux-ai/tools"
-printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\0" "$@" > "$HOME/pip.args"' > "$embedding_home/.venv-ai/bin/pip"
-# O Python de mentira so recusa a conferencia de versao, e so quando o teste pede um Python antigo.
+# O pip de mentira anota cada chamada e os argumentos de cada comando; a instalacao so falha quando o teste pede.
+printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$1" >> "$HOME/pip.calls"' 'printf "%s\0" "$@" > "$HOME/pip.$1.args"' \
+    '[[ $1 != install || ! -e "$HOME/pip.fail" ]]' > "$embedding_home/.venv-ai/bin/pip"
+# O Python de mentira so recusa a conferencia de versao e processador, e so quando o teste pede um Linux sem suporte.
+# Quando a etapa pergunta o que esta instalado, ele responde com as sobras que o teste deixou em python.leftovers.
 printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$2" >> "$HOME/python.calls"' \
-    '[[ $2 != *version_info* || ! -e "$HOME/python.old" ]]' > "$embedding_home/.venv-ai/bin/python3"
+    'if [[ $2 == *importlib.metadata* && -e "$HOME/python.leftovers" ]]; then cat "$HOME/python.leftovers"; fi' \
+    '[[ $2 != *version_info* || ! -e "$HOME/python.unsupported" ]]' > "$embedding_home/.venv-ai/bin/python3"
 chmod +x "$embedding_home/.venv-ai/bin/pip" "$embedding_home/.venv-ai/bin/python3"
 expect_failure 'EmbeddingGemma was installed without the pinned list' env HOME="$embedding_home" bash "$setup_script" embeddinggemma-install
 grep -q 'Lista de versoes do EmbeddingGemma ausente' "$test_root/expected-failure.log"
-[[ ! -e "$embedding_home/pip.args" ]] || fail_test 'pip ran without the pinned list'
+[[ ! -e "$embedding_home/pip.calls" ]] || fail_test 'pip ran without the pinned list'
 cp "$project_root/scripts/embeddinggemma-requirements.txt" "$embedding_list"
-touch "$embedding_home/python.old"
-expect_failure 'EmbeddingGemma was installed on a Python older than the pinned list supports' \
+touch "$embedding_home/python.unsupported"
+expect_failure 'EmbeddingGemma was installed on a Python or processor the pinned list does not cover' \
     env HOME="$embedding_home" bash "$setup_script" embeddinggemma-install
-grep -q 'Python 3.10 ou mais novo' "$test_root/expected-failure.log"
-[[ ! -e "$embedding_home/pip.args" ]] || fail_test 'pip ran on a Python the pinned list does not support'
-rm "$embedding_home/python.old"
+grep -q 'Python 3.10 a 3.14 em Linux de 64 bits' "$test_root/expected-failure.log"
+[[ ! -e "$embedding_home/pip.calls" ]] || fail_test 'pip ran on a Python or processor the pinned list does not cover'
+rm "$embedding_home/python.unsupported"
 HOME="$embedding_home" bash "$setup_script" embeddinggemma-install > "$test_root/embedding-stage.log"
-mapfile -d '' -t pip_args < "$embedding_home/pip.args"
+mapfile -d '' -t pip_args < "$embedding_home/pip.install.args"
 assert_equal "${pip_args[*]}" "install --require-hashes --only-binary=:all: -r $embedding_list" \
     'installs only the pinned packages, with hashes, and builds nothing'
+assert_equal "$(< "$embedding_home/pip.calls")" 'install' 'removes nothing when no GPU library was left behind'
 grep -q 'import fastapi, sentence_transformers, uvicorn' "$embedding_home/python.calls" \
     || fail_test 'the EmbeddingGemma install did not check that the packages import'
 grep -q 'EmbeddingGemma instalado' "$test_root/embedding-stage.log"
-printf '%s\n' 'PASS EmbeddingGemma install uses the pinned list and stops without it or on an old Python'
+printf '%s\n' 'PASS EmbeddingGemma install uses the pinned list and stops without it or where the list has no packages'
 
-# A lista fixada: toda entrada tem versao exata e hash, e nada nela aponta para outra origem.
-python3 -I - "$project_root/scripts/embeddinggemma-requirements.txt" "$project_root/scripts/embeddinggemma-requirements.in" <<'PYLOCK'
+# Quem instalou antes ficou com as bibliotecas de GPU do PyTorch do PyPI. A etapa as remove, e so depois de instalar.
+printf '%s\n' nvidia-cublas cuda-toolkit triton > "$embedding_home/python.leftovers"
+rm "$embedding_home/pip.calls"
+touch "$embedding_home/pip.fail"
+expect_failure 'the EmbeddingGemma stage went on after pip failed to install' \
+    env HOME="$embedding_home" bash "$setup_script" embeddinggemma-install
+assert_equal "$(< "$embedding_home/pip.calls")" 'install' 'removes nothing when the new install failed'
+rm "$embedding_home/pip.fail" "$embedding_home/pip.calls"
+HOME="$embedding_home" bash "$setup_script" embeddinggemma-install > "$test_root/embedding-cleanup.log"
+assert_equal "$(tr '\n' ' ' < "$embedding_home/pip.calls")" 'install uninstall ' 'removes leftover GPU libraries after the new install'
+mapfile -d '' -t pip_args < "$embedding_home/pip.uninstall.args"
+assert_equal "${pip_args[*]}" 'uninstall -y nvidia-cublas cuda-toolkit triton' 'removes the leftover GPU libraries without asking'
+grep -Fq 'Removendo 3 pacote(s) de bibliotecas de GPU' "$test_root/embedding-cleanup.log"
+grep -q 'EmbeddingGemma instalado' "$test_root/embedding-cleanup.log"
+# O filtro de verdade, tirado da etapa, diante de nomes instalados de mentira: so sai o que e biblioteca de GPU.
+python3 -I - "$setup_script" <<'PYLEFT'
+import contextlib
+import importlib.metadata
+import io
 import re
 import sys
 
-entry = re.compile(
-    r"[A-Za-z0-9][A-Za-z0-9._-]*==[0-9][A-Za-z0-9.!+_-]*"
-    r"( ; [A-Za-z0-9_.'<>=!()* -]+?)?"
+found = re.search(r"""gpu_leftovers="\$\("\$HOME/\.venv-ai/bin/python3" -c '([^']+)'\)\"""", open(sys.argv[1], encoding="utf-8").read())
+if not found:
+    sys.exit("FAIL: a etapa de instalacao do EmbeddingGemma nao procura mais sobras de GPU")
+
+
+class Installed:
+    def __init__(self, name):
+        self.metadata = {"Name": name}
+
+
+names = [
+    "torch", "numpy", "sentence-transformers", "nvidia-cublas", "nvidia_cudnn_cu13", "NVIDIA-NCCL-cu13", "cuda-bindings",
+    "cuda_toolkit", "triton", "tritonclient", "pytriton", "nvidia", "cudatoolkit", "barracuda-nvidia-x", None,
+]
+real = importlib.metadata.distributions
+importlib.metadata.distributions = lambda: [Installed(name) for name in names]
+output = io.StringIO()
+try:
+    with contextlib.redirect_stdout(output):
+        exec(found.group(1), {})
+finally:
+    importlib.metadata.distributions = real
+picked = output.getvalue().split()
+wanted = ["NVIDIA-NCCL-cu13", "cuda-bindings", "cuda_toolkit", "nvidia-cublas", "nvidia_cudnn_cu13", "triton"]
+if picked != wanted:
+    sys.exit(f"FAIL: a limpeza de sobras de GPU escolheu {picked}, e nao {wanted}")
+PYLEFT
+printf '%s\n' 'PASS EmbeddingGemma install removes GPU libraries left by an earlier install, and only those'
+
+# A lista fixada: toda entrada tem versao exata e hash. So o PyTorch vem de fora do PyPI, pelo endereco direto do
+# arquivo so de CPU no site oficial dele, e a instalacao so segue onde a lista tem um PyTorch para instalar.
+python3 -I - "$project_root/scripts/embeddinggemma-requirements.txt" "$project_root/scripts/embeddinggemma-requirements.in" \
+    "$setup_script" <<'PYLOCK'
+import platform
+import re
+import sys
+
+marker = r"[A-Za-z0-9_.'<>=!()* -]+?"
+pinned = re.compile(
+    r"([A-Za-z0-9][A-Za-z0-9._-]*)==[0-9][A-Za-z0-9.!+_-]*"
+    rf"( ; {marker})?"
     r"( --hash=sha256:[0-9a-f]{64})+"
 )
+torch_file = (
+    r"torch @ https://download\.pytorch\.org/whl/cpu/"
+    r"torch-[0-9]+\.[0-9]+\.[0-9]+%2Bcpu-cp3([0-9]+)-cp3\1-manylinux_2_28_(aarch64|x86_64)\.whl"
+)
+torch_pinned = re.compile(rf"{torch_file} ; ({marker}) --hash=sha256:[0-9a-f]{{64}}")
+
+
+def normal(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
 names = set()
+covered = set()
 logical = ""
 for raw in open(sys.argv[1], encoding="utf-8"):
     line = raw.rstrip("\n")
@@ -558,21 +630,65 @@ for raw in open(sys.argv[1], encoding="utf-8"):
         logical += line[:-1].strip() + " "
         continue
     logical = (logical + line.strip()).strip()
-    if not entry.fullmatch(logical):
-        sys.exit(f"FAIL: entrada sem versao exata ou sem hash na lista do EmbeddingGemma: {logical[:120]}")
-    names.add(re.sub(r"[-_.]+", "-", logical.split("==", 1)[0]).lower())
+    from_site = torch_pinned.fullmatch(logical)
+    from_pypi = pinned.fullmatch(logical)
+    if from_site:
+        minor, machine, where = int(from_site.group(1)), from_site.group(2), from_site.group(3)
+        same_python = f"python_full_version == '3.{minor}.*'" in where or f"python_full_version < '3.{minor + 1}'" in where
+        if not same_python or f"platform_machine == '{machine}'" not in where or "sys_platform == 'linux'" not in where:
+            sys.exit(f"FAIL: o PyTorch desta entrada nao e o do ambiente em que ela vale: {logical[:160]}")
+        if (minor, machine) in covered:
+            sys.exit(f"FAIL: dois arquivos do PyTorch para Python 3.{minor} em {machine}")
+        covered.add((minor, machine))
+        names.add("torch")
+    elif from_pypi:
+        name = normal(from_pypi.group(1))
+        if name == "torch" or name.startswith(("nvidia", "cuda", "triton")):
+            sys.exit(f"FAIL: a lista do EmbeddingGemma voltou a trazer o PyTorch do PyPI ou bibliotecas de GPU: {name}")
+        names.add(name)
+    else:
+        sys.exit(f"FAIL: entrada sem versao exata, sem hash ou de outra origem na lista do EmbeddingGemma: {logical[:120]}")
     logical = ""
 if logical:
     sys.exit("FAIL: a lista do EmbeddingGemma termina no meio de uma entrada")
+
 direct = [line.split("#", 1)[0].strip() for line in open(sys.argv[2], encoding="utf-8")]
-direct = [re.sub(r"[-_.]+", "-", name).lower() for name in direct if name]
-if not direct or any(not re.fullmatch(r"[a-z0-9-]+", name) for name in direct):
-    sys.exit("FAIL: a lista de pacotes diretos do EmbeddingGemma so pode ter nomes de pacotes")
-missing = [name for name in direct if name not in names]
+direct = [line for line in direct if line]
+if not direct:
+    sys.exit("FAIL: a lista de pacotes diretos do EmbeddingGemma esta vazia")
+for line in direct:
+    if not re.fullmatch(rf"[A-Za-z0-9][A-Za-z0-9._-]*( ; {marker})?", line) and not re.fullmatch(rf"{torch_file} ; {marker}", line):
+        sys.exit(f"FAIL: a lista de pacotes diretos do EmbeddingGemma so aceita nomes de pacotes e o PyTorch de CPU: {line[:120]}")
+missing = sorted({normal(re.split(r"[ ;@]", line, maxsplit=1)[0]) for line in direct} - names)
 if missing:
     sys.exit(f"FAIL: pacote direto sem versao fixada: {', '.join(missing)}")
+
+# A conferencia de Python e processador da etapa de instalacao tem de aceitar exatamente os ambientes que tem PyTorch.
+guard = re.search(r"""python3" -c '(import platform, sys; sys\.exit\([^']+\))'""", open(sys.argv[3], encoding="utf-8").read())
+if not guard:
+    sys.exit("FAIL: a etapa de instalacao do EmbeddingGemma nao confere mais Python e processador")
+real_version, real_machine = sys.version_info, platform.machine
+try:
+    for minor in range(7, 20):
+        for machine in ("aarch64", "x86_64", "armv7l", "armv8l", "i686", "riscv64"):
+            sys.version_info = (3, minor, 0, "final", 0)
+            platform.machine = lambda machine=machine: machine
+            try:
+                exec(guard.group(1), {})
+                sys.exit("FAIL: a conferencia de Python e processador nao encerra o Python")
+            except SystemExit as stop:
+                if not isinstance(stop.code, bool):
+                    raise
+                accepted = not stop.code
+            if accepted != ((minor, machine) in covered):
+                sys.exit(
+                    f"FAIL: Python 3.{minor} em {machine}: a etapa de instalacao "
+                    f"{'aceita' if accepted else 'recusa'}, mas a lista {'tem' if (minor, machine) in covered else 'nao tem'} PyTorch"
+                )
+finally:
+    sys.version_info, platform.machine = real_version, real_machine
 PYLOCK
-printf '%s\n' 'PASS EmbeddingGemma pinned list has an exact version and a hash on every entry'
+printf '%s\n' 'PASS EmbeddingGemma pinned list has a version and hash on every entry and only the CPU build of PyTorch'
 
 # Painel real: Node e curl de verdade (fora do mock do teste) e um ttyd de mentira que so guarda os argumentos.
 real_path="${PATH#"$test_root/bin:"}"
