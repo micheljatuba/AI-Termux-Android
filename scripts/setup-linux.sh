@@ -674,12 +674,20 @@ case "$stage" in
         # O ambiente fica so com o que esta na lista. Um pacote de fora dela, deixado por uma instalacao anterior, nunca
         # teve o hash conferido e pode nao funcionar com as versoes novas: um torchvision antigo derruba a carga das
         # bibliotecas. O pip nao remove sozinho o que deixou de ser necessario. Ficam o pip e o que veio com o ambiente;
-        # nada que esteja fora da pasta do ambiente e tocado.
+        # nada que esteja fora da pasta do ambiente e tocado. Da lista vale so a entrada que serve para este Python e
+        # este processador: o pip nao instala as outras, e um pacote antigo com o nome delas ficaria sem conferencia.
+        # Quem le essa condicao e o packaging, que a propria lista acabou de instalar com o hash conferido.
         embedding_strays="$("$HOME/.venv-ai/bin/python3" -c '
 import importlib.metadata, os, re, sys
+from packaging.markers import Marker
 norm = lambda name: re.sub(r"[-_.]+", "-", name).lower()
-entries = (re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*) ?(==|@)", line) for line in open(sys.argv[1], encoding="utf-8"))
-listed = {norm(entry.group(1)) for entry in entries if entry}
+listed = set()
+for line in open(sys.argv[1], encoding="utf-8"):
+    entry = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*) ?(==|@)", line)
+    if entry:
+        condition = line.rstrip().rstrip("\\").partition(" ; ")[2].strip()
+        if not condition or Marker(condition).evaluate():
+            listed.add(norm(entry.group(1)))
 if not {"torch", "sentence-transformers", "fastapi", "uvicorn"} <= listed:
     sys.exit("lista de versoes ilegivel")
 keep = listed | {"pip", "setuptools", "wheel", "pkg-resources", "distribute"}

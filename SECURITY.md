@@ -499,9 +499,10 @@ Descritas aqui para que voce possa decidir com informacao completa:
   Cada execucao reinstala todos os pacotes da lista, inclusive sobre um ambiente
   criado antes de a lista existir: o pip, sozinho, aceitaria sem conferir o que
   ja estivesse instalado na versao fixada. Pacotes de fora da lista que ja
-  estivessem em `~/.venv-ai` sao removidos, e a lista e instalada de novo em
-  seguida: o ambiente fica so com pacotes de hash conferido, mais o pip e o que
-  veio com o proprio ambiente.
+  estivessem em `~/.venv-ai` sao removidos, inclusive os que a lista so preve
+  para outra versao do Python, e a lista e instalada de novo em seguida: o
+  ambiente fica so com pacotes de hash conferido, mais o pip e o que veio com
+  o proprio ambiente.
   Isso protege contra uma publicacao trocada ou adulterada depois que a lista
   foi gerada, **nao** contra um pacote que ja estivesse comprometido na versao
   fixada. A lista envelhece: as correcoes de seguranca desses pacotes so chegam

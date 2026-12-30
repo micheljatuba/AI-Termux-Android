@@ -612,13 +612,23 @@ if grep -q 'EmbeddingGemma instalado' "$test_root/expected-failure.log"; then
 fi
 rm "$embedding_home/pip.fail-after-removal" "$embedding_home/python.leftovers"
 # A escolha de verdade, tirada da etapa, diante de pacotes instalados de mentira e da lista do projeto: sai tudo o que
-# esta dentro do ambiente e fora da lista, menos o pip e o que vem com o ambiente.
+# esta dentro do ambiente e fora da lista, menos o pip e o que vem com o ambiente. Da lista vale so a entrada que
+# serve para o Python e o processador do ambiente.
 python3 -I - "$setup_script" "$project_root/scripts/embeddinggemma-requirements.txt" "$test_root" <<'PYLEFT'
 import contextlib
 import importlib.metadata
 import io
 import re
 import sys
+
+# A etapa le as condicoes da lista com o packaging do ambiente. Aqui serve o do sistema ou, sem ele, a copia do pip.
+try:
+    import packaging.markers as markers
+except ImportError:
+    import pip._vendor.packaging as vendored
+    import pip._vendor.packaging.markers as markers
+
+    sys.modules["packaging"], sys.modules["packaging.markers"] = vendored, markers
 
 found = re.search(
     r"""embedding_strays="\$\("\$HOME/\.venv-ai/bin/python3" -c '([^']+)' "\$embedding_requirements"\)\"""",
@@ -650,6 +660,8 @@ installed = [
     for name in (
         "torch", "numpy", "sentence-transformers", "Typing_Extensions", "PyYAML", "pip", "setuptools", "wheel",
         "pkg_resources", "torchvision", "pillow", "nvidia-cublas", "NVIDIA-NCCL-cu13", "triton", "urllib3", None,
+        # Na lista, os dois primeiros so valem ate o Python 3.10, e o terceiro so do 3.11 em diante.
+        "exceptiongroup", "tomli", "tomlkit", "packaging",
     )
 ]
 installed.append(Installed("quebrado", broken=True))
@@ -660,9 +672,17 @@ installed.append(Installed("requests", where="/usr/lib/python3/dist-packages"))
 installed.append(Installed("vizinho", where=f"{venv}-outro/lib/python3.14/site-packages"))
 
 
-def run(list_path):
+real_environment = markers.default_environment
+
+
+def run(list_path, python="3.14.2", machine="aarch64"):
+    simulated = dict(real_environment())
+    simulated.update(
+        python_full_version=python, python_version=python.rsplit(".", 1)[0], platform_machine=machine, sys_platform="linux"
+    )
     real = importlib.metadata.distributions, sys.argv, sys.prefix
     importlib.metadata.distributions = lambda: installed
+    markers.default_environment = lambda: dict(simulated)
     sys.argv, sys.prefix = ["-c", list_path], venv
     output = io.StringIO()
     try:
@@ -670,13 +690,36 @@ def run(list_path):
             exec(code, {})
     finally:
         importlib.metadata.distributions, sys.argv, sys.prefix = real
+        markers.default_environment = real_environment
     return output.getvalue().split()
 
 
-picked = run(pinned)
-wanted = ["NVIDIA-NCCL-cu13", "nvidia-cublas", "pillow", "torchvision", "triton", "urllib3"]
+always = ["NVIDIA-NCCL-cu13", "nvidia-cublas", "pillow", "torchvision", "triton", "urllib3"]
+for python, only_elsewhere in (
+    ("3.10.12", ["tomlkit"]),
+    ("3.11.9", ["exceptiongroup", "tomli"]),
+    ("3.14.2", ["exceptiongroup", "tomli"]),
+):
+    for machine in ("aarch64", "x86_64"):
+        picked = run(pinned, python, machine)
+        wanted = sorted(always + only_elsewhere)
+        if picked != wanted:
+            sys.exit(f"FAIL: no Python {python} em {machine} a limpeza do ambiente escolheu {picked}, e nao {wanted}")
+# Uma lista pequena, para a condicao de cada entrada: sem condicao vale, com condicao falsa nao vale, e com duas
+# entradas basta uma servir.
+small = f"{scratch}/strays-small.txt"
+with open(small, "w", encoding="utf-8") as handle:
+    handle.write(
+        "torch @ https://exemplo.invalid/torch.whl ; python_full_version < '3' \\\n    --hash=sha256:00\n"
+        "torch @ https://exemplo.invalid/torch2.whl ; python_full_version >= '3' and sys_platform == 'linux' \\\n"
+        "sentence-transformers==1 \\\n    --hash=sha256:00\n"
+        "fastapi==1\nuvicorn==1 ; python_full_version == '3.14.*'\npackaging==1\n"
+        "pillow==1 ; platform_machine == 'outra'\nurllib3==1 ; sys_platform == 'linux'\n"
+    )
+picked = run(small)
+wanted = sorted(set(always) - {"urllib3"} | {"exceptiongroup", "tomli", "tomlkit", "numpy", "PyYAML", "Typing_Extensions"})
 if picked != wanted:
-    sys.exit(f"FAIL: a limpeza do ambiente escolheu {picked}, e nao {wanted}")
+    sys.exit(f"FAIL: com a lista pequena a limpeza do ambiente escolheu {picked}, e nao {wanted}")
 # Com uma lista que nao da para ler, a escolha para: sem isso tudo pareceria estar fora da lista e seria removido.
 empty = f"{scratch}/strays-empty.txt"
 open(empty, "w", encoding="utf-8").write("# sem entradas\n")
@@ -687,6 +730,23 @@ except SystemExit as stop:
         sys.exit("FAIL: a limpeza do ambiente seguiu com uma lista sem entradas")
 else:
     sys.exit("FAIL: a limpeza do ambiente seguiu com uma lista sem entradas")
+# O mesmo quando os pacotes principais so aparecem com uma condicao que nao serve para este ambiente, ou quando uma
+# condicao nao da para ler.
+for name, text in (
+    ("elsewhere", open(small, encoding="utf-8").read().replace("'3.14.*'", "'3.9.*'")),
+    ("unreadable", open(small, encoding="utf-8").read().replace("sys_platform == 'linux'\n", "isto nao e uma condicao\n")),
+):
+    path = f"{scratch}/strays-{name}.txt"
+    open(path, "w", encoding="utf-8").write(text)
+    try:
+        run(path)
+    except SystemExit as stop:
+        if not stop.code:
+            sys.exit(f"FAIL: a limpeza do ambiente seguiu com uma lista que nao serve ({name})")
+    except Exception:
+        pass
+    else:
+        sys.exit(f"FAIL: a limpeza do ambiente seguiu com uma lista que nao serve ({name})")
 PYLEFT
 printf '%s\n' 'PASS EmbeddingGemma install leaves only the pinned packages in its environment, and installs them again after removing the rest'
 
