@@ -535,6 +535,9 @@ while [[ $panel_ttyd_port == "$panel_port" ]]; do
 done
 # Socket proprio: "stop" encerra o tmux do painel por PID e nao pode alcancar o tmux de verdade de quem roda o teste.
 panel_socket="termux-ai-test-$$"
+# O do "outro painel" tambem e so desta execucao: "stop" varre o /proc inteiro pelo nome do socket, e com um nome fixo
+# o "stop" de uma suite encerraria o processo de mentira das outras suites que rodam ao mesmo tempo na mesma maquina.
+other_socket="outro-painel-$$"
 export TERMUX_AI_HUB_SOCKET="$panel_socket"
 run_panel_webui() {
     (cd "$panel_work" && env HOME="$panel_home" PATH="$real_path" TERMUX_AI_PANEL_PORT="$panel_port" \
@@ -926,7 +929,7 @@ fake_process "tmux -L $panel_socket -u attach-session -t =ia-shell-1" reaped
 tmux_client="$fake_pid"
 fake_process "tmux -L $panel_socket -u -f /x/tmux.conf new-session -d -s ia-shell-1" stubborn
 tmux_server="$fake_pid"
-fake_process 'tmux -L outro-painel -u new-session -d'
+fake_process "tmux -L $other_socket -u new-session -d"
 tmux_other="$fake_pid"
 fake_process "bash -c tmux -L $panel_socket kill-server"
 tmux_wrapper="$fake_pid"
@@ -939,7 +942,7 @@ for tmux_pid in "$tmux_other" "$tmux_wrapper"; do
     process_alive "$tmux_pid" || fail_test "stop ended a process that is not the panel tmux (PID $tmux_pid)"
 done
 assert_equal "$(run_panel_webui stop painel | tail -n 1)" 'painel-ttyd nao esta ativo.' 'stays quiet when the panel has no tmux'
-TERMUX_AI_HUB_SOCKET=outro-painel run_panel_webui stop painel > /dev/null
+TERMUX_AI_HUB_SOCKET="$other_socket" run_panel_webui stop painel > /dev/null
 ! process_alive "$tmux_other" || fail_test 'stop ignored TERMUX_AI_HUB_SOCKET'
 process_alive "$tmux_wrapper" || fail_test 'stop ended a command that only mentions the tmux socket'
 kill "$tmux_wrapper"
