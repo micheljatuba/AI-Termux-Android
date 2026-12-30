@@ -4,6 +4,8 @@ set -euo pipefail
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 setup_script="$project_root/scripts/setup-linux.sh"
 test_root="$(mktemp -d)"
+# As pastas de bytecode do Python que o projeto ja tinha antes dos testes: os testes nao podem criar outras.
+bytecode_before="$(find "$project_root/scripts" "$project_root/tests" -name __pycache__ -prune -print | sort)"
 # Processos de mentira que o teste criou, como "PID:instante de inicio". O numero sozinho nao basta: depois que o
 # processo termina, o sistema pode dar o mesmo PID a outro, e a limpeza no fim mandaria SIGKILL a quem nao e do teste.
 fake_pids=()
@@ -931,8 +933,9 @@ grep -Fq 'uvicorn.run(embeddinggemma_web.protected_app(token)' "$project_root/sc
 if grep -En 'uvicorn\.run\((embeddinggemma_web\.)?app[,)]' "$project_root"/scripts/*.py; then
     fail_test 'an EmbeddingGemma server is started without the token gate'
 fi
-PYTHONPYCACHEPREFIX="$test_root/pycache" python3 -I "$project_root/tests/embedding_auth_test.py"
-PYTHONPYCACHEPREFIX="$test_root/pycache" python3 -I -W ignore "$project_root/tests/embedding_web_test.py"
+# Com -I o Python ignora PYTHONPYCACHEPREFIX; a opcao -X vale mesmo assim.
+python3 -I -X pycache_prefix="$test_root/pycache" "$project_root/tests/embedding_auth_test.py"
+python3 -I -X pycache_prefix="$test_root/pycache" -W ignore "$project_root/tests/embedding_web_test.py"
 printf '%s\n' 'PASS menu terminal and EmbeddingGemma require the token, and old instances without it are replaced'
 
 # O tmux do painel vive no PRoot que iniciou o painel e nenhuma outra instancia o alcanca ("access not allowed", com
@@ -2735,7 +2738,7 @@ grep -Fq '9. Diagnostico do ambiente' "$project_root/scripts/web-menu.sh"
 grep -Fq '10. Hermes Agent (opcional)' "$project_root/scripts/web-menu.sh"
 grep -Fq 'web_hermes' "$project_root/scripts/web-menu.sh"
 
-TERMUX_AI_CACHE_DIR="$test_root/emb-cache" python3 - "$project_root/scripts" "$test_root" <<'PYTEST'
+TERMUX_AI_CACHE_DIR="$test_root/emb-cache" python3 -X pycache_prefix="$test_root/pycache" - "$project_root/scripts" "$test_root" <<'PYTEST'
 import pathlib
 import sys
 
@@ -2791,3 +2794,7 @@ for guest_script in "$project_root"/scripts/*.sh "$project_root"/scripts/hub/*.s
     fi
 done
 printf '%s\n' 'PASS shell syntax and Linux line endings'
+
+bytecode_after="$(find "$project_root/scripts" "$project_root/tests" -name __pycache__ -prune -print | sort)"
+assert_equal "$bytecode_after" "$bytecode_before" 'the tests left Python bytecode in the project folder'
+printf '%s\n' 'PASS the tests leave no Python bytecode in the project folder'
