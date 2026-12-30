@@ -1084,7 +1084,9 @@ os dados do ambiente.
 
 Os testes exigem Bash, Python 3.10+, Node.js 22+ e utilitarios GNU, incluindo
 `tar` e `sha512sum`. Com `tmux` e `ttyd` instalados, os testes do painel tambem
-exercitam sessoes reais; sem eles, esses casos sao ignorados.
+exercitam sessoes reais; sem eles, esses casos sao ignorados. O teste da limpeza
+do ambiente do EmbeddingGemma usa a biblioteca `packaging` do Python, ou a copia
+que vem com o `pip`; sem nenhuma das duas, ele tambem e ignorado.
 
 ```sh
 python3 -m py_compile scripts/embeddinggemma_cli.py scripts/embeddinggemma_web.py

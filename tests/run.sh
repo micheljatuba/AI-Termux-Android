@@ -611,6 +611,7 @@ if grep -q 'EmbeddingGemma instalado' "$test_root/expected-failure.log"; then
     fail_test 'the stage reported EmbeddingGemma as installed after the second install failed'
 fi
 rm "$embedding_home/pip.fail-after-removal" "$embedding_home/python.leftovers"
+printf '%s\n' 'PASS EmbeddingGemma install leaves only the pinned packages in its environment, and installs them again after removing the rest'
 # A escolha de verdade, tirada da etapa, diante de pacotes instalados de mentira e da lista do projeto: sai tudo o que
 # esta dentro do ambiente e fora da lista, menos o pip e o que vem com o ambiente. Da lista vale so a entrada que
 # serve para o Python e o processador do ambiente.
@@ -618,16 +619,23 @@ python3 -I - "$setup_script" "$project_root/scripts/embeddinggemma-requirements.
 import contextlib
 import importlib.metadata
 import io
+import os
 import re
 import sys
 
 # A etapa le as condicoes da lista com o packaging do ambiente. Aqui serve o do sistema ou, sem ele, a copia do pip.
+# Sem nenhum dos dois este teste avisa e sai, a nao ser onde ele e exigido (o CI exige).
 try:
     import packaging.markers as markers
 except ImportError:
-    import pip._vendor.packaging as vendored
-    import pip._vendor.packaging.markers as markers
-
+    try:
+        import pip._vendor.packaging as vendored
+        import pip._vendor.packaging.markers as markers
+    except ImportError:
+        if os.environ.get("TERMUX_AI_REQUIRE_CLEANUP_TEST") == "1":
+            sys.exit("FAIL: packaging or pip is required for the EmbeddingGemma cleanup test")
+        print("SKIP EmbeddingGemma cleanup choice: python3 has neither packaging nor pip")
+        sys.exit(0)
     sys.modules["packaging"], sys.modules["packaging.markers"] = vendored, markers
 
 found = re.search(
@@ -747,8 +755,8 @@ for name, text in (
         pass
     else:
         sys.exit(f"FAIL: a limpeza do ambiente seguiu com uma lista que nao serve ({name})")
+print("PASS EmbeddingGemma cleanup removes what the pinned list does not name for the Python of the environment")
 PYLEFT
-printf '%s\n' 'PASS EmbeddingGemma install leaves only the pinned packages in its environment, and installs them again after removing the rest'
 
 # A lista fixada: toda entrada tem versao exata e hash. So o PyTorch vem de fora do PyPI, pelo endereco direto do
 # arquivo so de CPU no site oficial dele, e a instalacao so segue onde a lista tem um PyTorch para instalar.

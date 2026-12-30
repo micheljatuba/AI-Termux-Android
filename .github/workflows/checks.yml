@@ -33,4 +33,5 @@ jobs:
       - name: Run offline tests
         env:
           TERMUX_AI_REQUIRE_WEB_TEST: '1'
+          TERMUX_AI_REQUIRE_CLEANUP_TEST: '1'
         run: bash tests/run.sh
