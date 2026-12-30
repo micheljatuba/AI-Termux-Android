@@ -5,9 +5,10 @@
 # A lista so vale onde o instalador roda: Linux em aarch64 ou x86_64, com Python 3.10 a 3.14. Fora disso a
 # instalacao para antes de chamar o pip.
 #
-# Para atualizar as versoes, rode de novo o comando do cabecalho daquele arquivo com uma data mais nova em
-# --exclude-newer. A data fica pelo menos duas semanas atras: uma publicacao adulterada costuma ser retirada
-# do PyPI antes disso.
+# Para atualizar as versoes, rode de novo o comando do cabecalho daquele arquivo, acrescentando --upgrade e com uma
+# data mais nova em --exclude-newer. Sem --upgrade o uv mantem as versoes que ja estao no arquivo e nada muda; o
+# cabecalho que ele grava nao mostra essa opcao. A data fica pelo menos duas semanas atras: uma publicacao
+# adulterada costuma ser retirada do PyPI antes disso.
 sentence-transformers ; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64') and python_version < '3.15'
 fastapi ; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64') and python_version < '3.15'
 uvicorn ; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64') and python_version < '3.15'

@@ -2945,6 +2945,23 @@ for guest_script in "$project_root"/scripts/*.sh "$project_root"/scripts/hub/*.s
 done
 printf '%s\n' 'PASS shell syntax and Linux line endings'
 
+# Sem --upgrade o uv mantem as versoes que ja estao na lista: quem seguisse a instrucao sem essa opcao acharia que
+# atualizou a lista sem ter mudado nada, e as correcoes de seguranca nao chegariam. As duas instrucoes citam a opcao.
+python3 -I - "$project_root/scripts/embeddinggemma-requirements.in" "$project_root/README.md" <<'PYDOC'
+import re
+import sys
+
+for path in sys.argv[1:]:
+    text = open(path, encoding="utf-8").read()
+    # Um paragrafo termina numa linha vazia ou, no arquivo de entrada, numa linha so com "#".
+    steps = [block for block in re.split(r"\n(?:#?[ \t]*\n)+", text) if "--exclude-newer" in block and "atualizar" in block.lower()]
+    if not steps:
+        sys.exit(f"FAIL: {path}: nao achei a instrucao de como atualizar a lista do EmbeddingGemma")
+    if any("--upgrade" not in block for block in steps):
+        sys.exit(f"FAIL: {path}: a instrucao de como atualizar a lista do EmbeddingGemma nao cita --upgrade")
+PYDOC
+printf '%s\n' 'PASS the instructions to update the EmbeddingGemma pinned list name the option that makes uv pick newer versions'
+
 # O instalador recusa arquivo com fim de linha do Windows. Cada arquivo que ele exige precisa de uma regra em
 # .gitattributes que o mantenha com LF, ou um clone feito com core.autocrlf=true nao instala.
 python3 -I - "$project_root/install.sh" "$project_root/.gitattributes" <<'PYEOL'

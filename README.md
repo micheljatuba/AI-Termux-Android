@@ -1091,8 +1091,10 @@ shellcheck --severity=warning install.sh bin/ia scripts/setup-linux.sh scripts/a
 As versoes do EmbeddingGemma ficam em `scripts/embeddinggemma-requirements.txt`,
 gerado pelo [uv](https://docs.astral.sh/uv/) a partir de
 `scripts/embeddinggemma-requirements.in`. Para atualizar, rode de novo o comando
-do cabecalho do arquivo com uma data mais nova em `--exclude-newer`. Os
-enderecos do PyTorch de CPU ficam no proprio `.in` e sao trocados a mao.
+do cabecalho do arquivo, acrescentando `--upgrade` e com uma data mais nova em
+`--exclude-newer`. Sem `--upgrade` o uv mantem as versoes que ja estao no
+arquivo, e a lista nao muda. Os enderecos do PyTorch de CPU ficam no proprio
+`.in` e sao trocados a mao.
 
 A suite verifica argumentos, conflitos, preservacao de configuracoes,
 repeticao da instalacao, validacao de downloads, consulta e atualizacao de
