@@ -318,6 +318,12 @@ Cada execucao do comando reinstala todos os pacotes da lista, com o hash
 conferido de novo. Por isso rodar outra vez demora, mesmo sem nada novo para
 baixar.
 
+O ambiente `~/.venv-ai` e do instalador. Depois de instalar, o comando remove
+dali qualquer pacote que nao esteja na lista, avisando quais, e instala a lista
+de novo: um pacote antigo de fora dela, como um `torchvision` de outra versao
+do PyTorch, impede as bibliotecas de carregar. Para usar outros pacotes Python,
+crie outro ambiente.
+
 Busca de arquivos fica restrita a pasta atual de onde `ia web` foi iniciado.
 Programas que usam o endpoint compativel com OpenAI
 (`http://127.0.0.1:8085/v1/embeddings`) devem enviar

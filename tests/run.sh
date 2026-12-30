@@ -514,11 +514,14 @@ printf '%s\n' 'PASS Linux guest assets and optional command installation'
 embedding_home="$test_root/embedding-home"
 embedding_list="$embedding_home/.local/share/termux-ai/tools/embeddinggemma-requirements.txt"
 mkdir -p "$embedding_home/.venv-ai/bin" "$embedding_home/.local/share/termux-ai/tools"
-# O pip de mentira anota cada chamada e os argumentos de cada comando; a instalacao so falha quando o teste pede.
+# O pip de mentira anota cada chamada e os argumentos de cada comando; a instalacao so falha quando o teste pede:
+# sempre, ou so a que vem depois de uma remocao.
 printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$1" >> "$HOME/pip.calls"' 'printf "%s\0" "$@" > "$HOME/pip.$1.args"' \
-    '[[ $1 != install || ! -e "$HOME/pip.fail" ]]' > "$embedding_home/.venv-ai/bin/pip"
+    '[[ $1 != install || ! -e "$HOME/pip.fail" ]] || exit 1' \
+    '[[ $1 != install || ! -e "$HOME/pip.fail-after-removal" || ! -e "$HOME/pip.uninstall.args" ]]' > "$embedding_home/.venv-ai/bin/pip"
 # O Python de mentira so recusa a conferencia de versao e processador, e so quando o teste pede um Linux sem suporte.
-# Quando a etapa pergunta o que esta instalado, ele responde com as sobras que o teste deixou em python.leftovers.
+# Quando a etapa pergunta o que esta instalado, ele responde com os pacotes de fora da lista que o teste deixou em
+# python.leftovers.
 printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$2" >> "$HOME/python.calls"' \
     'if [[ $2 == *importlib.metadata* && -e "$HOME/python.leftovers" ]]; then cat "$HOME/python.leftovers"; fi' \
     '[[ $2 != *version_info* || ! -e "$HOME/python.unsupported" ]]' > "$embedding_home/.venv-ai/bin/python3"
@@ -577,56 +580,115 @@ assert_equal "$(< "$fresh_home/pip.calls")" 'install' 'installs into the environ
 grep -q 'EmbeddingGemma instalado' "$test_root/embedding-fresh.log"
 printf '%s\n' 'PASS EmbeddingGemma install checks the system Python before creating its environment'
 
-# Quem instalou antes ficou com as bibliotecas de GPU do PyTorch do PyPI. A etapa as remove, e so depois de instalar.
-printf '%s\n' nvidia-cublas cuda-toolkit triton > "$embedding_home/python.leftovers"
+# Um ambiente de antes da lista traz pacotes de fora dela: bibliotecas de GPU do PyTorch do PyPI, ou um torchvision
+# antigo que nao funciona com o PyTorch novo e derruba a carga das bibliotecas. A etapa os remove, so depois de
+# instalar, e instala a lista de novo.
+printf '%s\n' torchvision nvidia-cublas pillow > "$embedding_home/python.leftovers"
 rm "$embedding_home/pip.calls"
 touch "$embedding_home/pip.fail"
 expect_failure 'the EmbeddingGemma stage went on after pip failed to install' \
     env HOME="$embedding_home" bash "$setup_script" embeddinggemma-install
 assert_equal "$(< "$embedding_home/pip.calls")" 'install' 'removes nothing when the new install failed'
-rm "$embedding_home/pip.fail" "$embedding_home/pip.calls"
+rm "$embedding_home/pip.fail" "$embedding_home/pip.calls" "$embedding_home/pip.install.args"
 HOME="$embedding_home" bash "$setup_script" embeddinggemma-install > "$test_root/embedding-cleanup.log"
-assert_equal "$(tr '\n' ' ' < "$embedding_home/pip.calls")" 'install uninstall ' 'removes leftover GPU libraries after the new install'
+assert_equal "$(tr '\n' ' ' < "$embedding_home/pip.calls")" 'install uninstall install ' \
+    'removes what is outside the list after installing, then installs the list again'
 mapfile -d '' -t pip_args < "$embedding_home/pip.uninstall.args"
-assert_equal "${pip_args[*]}" 'uninstall -y nvidia-cublas cuda-toolkit triton' 'removes the leftover GPU libraries without asking'
-grep -Fq 'Removendo 3 pacote(s) de bibliotecas de GPU' "$test_root/embedding-cleanup.log"
+assert_equal "${pip_args[*]}" 'uninstall -y torchvision nvidia-cublas pillow' 'removes the packages outside the list without asking'
+mapfile -d '' -t pip_args < "$embedding_home/pip.install.args"
+assert_equal "${pip_args[*]}" "install --require-hashes --only-binary=:all: --force-reinstall -r $embedding_list" \
+    'the install after the removal checks every hash again'
+grep -Fxq 'Este ambiente tinha 3 pacote(s) de fora da lista fixada, de uma instalacao anterior: torchvision nvidia-cublas pillow' \
+    "$test_root/embedding-cleanup.log"
 grep -q 'EmbeddingGemma instalado' "$test_root/embedding-cleanup.log"
-# O filtro de verdade, tirado da etapa, diante de nomes instalados de mentira: so sai o que e biblioteca de GPU.
-python3 -I - "$setup_script" <<'PYLEFT'
+# Se a instalacao depois da remocao falha, a etapa nao da o EmbeddingGemma por instalado.
+rm "$embedding_home/pip.calls" "$embedding_home/pip.uninstall.args"
+touch "$embedding_home/pip.fail-after-removal"
+expect_failure 'the EmbeddingGemma stage reported success after the second install failed' \
+    env HOME="$embedding_home" bash "$setup_script" embeddinggemma-install
+assert_equal "$(tr '\n' ' ' < "$embedding_home/pip.calls")" 'install uninstall install ' 'stops at the install that failed'
+if grep -q 'EmbeddingGemma instalado' "$test_root/expected-failure.log"; then
+    fail_test 'the stage reported EmbeddingGemma as installed after the second install failed'
+fi
+rm "$embedding_home/pip.fail-after-removal" "$embedding_home/python.leftovers"
+# A escolha de verdade, tirada da etapa, diante de pacotes instalados de mentira e da lista do projeto: sai tudo o que
+# esta dentro do ambiente e fora da lista, menos o pip e o que vem com o ambiente.
+python3 -I - "$setup_script" "$project_root/scripts/embeddinggemma-requirements.txt" "$test_root" <<'PYLEFT'
 import contextlib
 import importlib.metadata
 import io
 import re
 import sys
 
-found = re.search(r"""gpu_leftovers="\$\("\$HOME/\.venv-ai/bin/python3" -c '([^']+)'\)\"""", open(sys.argv[1], encoding="utf-8").read())
+found = re.search(
+    r"""embedding_strays="\$\("\$HOME/\.venv-ai/bin/python3" -c '([^']+)' "\$embedding_requirements"\)\"""",
+    open(sys.argv[1], encoding="utf-8").read(),
+)
 if not found:
-    sys.exit("FAIL: a etapa de instalacao do EmbeddingGemma nao procura mais sobras de GPU")
+    sys.exit("FAIL: a etapa de instalacao do EmbeddingGemma nao procura mais pacotes de fora da lista")
+code, pinned, scratch = found.group(1), sys.argv[2], sys.argv[3]
+venv = f"{scratch}/strays/venv"
+site = f"{venv}/lib/python3.14/site-packages"
 
 
 class Installed:
-    def __init__(self, name):
-        self.metadata = {"Name": name}
+    def __init__(self, name, where=site, broken=False):
+        self.name, self.where, self.broken = name, where, broken
+
+    @property
+    def metadata(self):
+        if self.broken:
+            raise OSError("METADATA ausente")
+        return {"Name": self.name}
+
+    def locate_file(self, path):
+        return self.where
 
 
-names = [
-    "torch", "numpy", "sentence-transformers", "nvidia-cublas", "nvidia_cudnn_cu13", "NVIDIA-NCCL-cu13", "cuda-bindings",
-    "cuda_toolkit", "triton", "tritonclient", "pytriton", "nvidia", "cudatoolkit", "barracuda-nvidia-x", None,
+installed = [
+    Installed(name)
+    for name in (
+        "torch", "numpy", "sentence-transformers", "Typing_Extensions", "PyYAML", "pip", "setuptools", "wheel",
+        "pkg_resources", "torchvision", "pillow", "nvidia-cublas", "NVIDIA-NCCL-cu13", "triton", "urllib3", None,
+    )
 ]
-real = importlib.metadata.distributions
-importlib.metadata.distributions = lambda: [Installed(name) for name in names]
-output = io.StringIO()
-try:
-    with contextlib.redirect_stdout(output):
-        exec(found.group(1), {})
-finally:
-    importlib.metadata.distributions = real
-picked = output.getvalue().split()
-wanted = ["NVIDIA-NCCL-cu13", "cuda-bindings", "cuda_toolkit", "nvidia-cublas", "nvidia_cudnn_cu13", "triton"]
+installed.append(Installed("quebrado", broken=True))
+# O que nao tem forma de nome de pacote nao vira argumento do pip.
+installed.extend(Installed(name) for name in ("-r", "--target=/tmp/x", "com espaco", "duas\nlinhas"))
+# Fora da pasta do ambiente nada e escolhido, nem numa pasta vizinha de nome parecido.
+installed.append(Installed("requests", where="/usr/lib/python3/dist-packages"))
+installed.append(Installed("vizinho", where=f"{venv}-outro/lib/python3.14/site-packages"))
+
+
+def run(list_path):
+    real = importlib.metadata.distributions, sys.argv, sys.prefix
+    importlib.metadata.distributions = lambda: installed
+    sys.argv, sys.prefix = ["-c", list_path], venv
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            exec(code, {})
+    finally:
+        importlib.metadata.distributions, sys.argv, sys.prefix = real
+    return output.getvalue().split()
+
+
+picked = run(pinned)
+wanted = ["NVIDIA-NCCL-cu13", "nvidia-cublas", "pillow", "torchvision", "triton", "urllib3"]
 if picked != wanted:
-    sys.exit(f"FAIL: a limpeza de sobras de GPU escolheu {picked}, e nao {wanted}")
+    sys.exit(f"FAIL: a limpeza do ambiente escolheu {picked}, e nao {wanted}")
+# Com uma lista que nao da para ler, a escolha para: sem isso tudo pareceria estar fora da lista e seria removido.
+empty = f"{scratch}/strays-empty.txt"
+open(empty, "w", encoding="utf-8").write("# sem entradas\n")
+try:
+    run(empty)
+except SystemExit as stop:
+    if not stop.code:
+        sys.exit("FAIL: a limpeza do ambiente seguiu com uma lista sem entradas")
+else:
+    sys.exit("FAIL: a limpeza do ambiente seguiu com uma lista sem entradas")
 PYLEFT
-printf '%s\n' 'PASS EmbeddingGemma install removes GPU libraries left by an earlier install, and only those'
+printf '%s\n' 'PASS EmbeddingGemma install leaves only the pinned packages in its environment, and installs them again after removing the rest'
 
 # A lista fixada: toda entrada tem versao exata e hash. So o PyTorch vem de fora do PyPI, pelo endereco direto do
 # arquivo so de CPU no site oficial dele, e a instalacao so segue onde a lista tem um PyTorch para instalar.

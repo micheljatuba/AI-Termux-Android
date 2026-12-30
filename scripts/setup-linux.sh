@@ -671,14 +671,39 @@ case "$stage" in
         # --force-reinstall: sem ele o pip aceita o que ja esta no ambiente na versao fixada sem conferir hash nenhum,
         # e o que uma instalacao antiga deixou ficaria la sem verificacao.
         "$HOME/.venv-ai/bin/pip" install --require-hashes --only-binary=:all: --force-reinstall -r "$embedding_requirements"
-        # Quem instalou antes ficou com as bibliotecas de GPU que o PyTorch do PyPI exigia, cerca de 4 GiB. O pip nao
-        # remove sozinho o que deixou de ser necessario. Saem so os pacotes com esses nomes, depois da instalacao nova.
-        gpu_leftovers="$("$HOME/.venv-ai/bin/python3" -c 'import importlib.metadata, re; print("\n".join(sorted({d.metadata["Name"] for d in importlib.metadata.distributions() if re.match(r"(nvidia-|cuda-|triton$)", str(d.metadata["Name"]).lower().replace("_", "-"))})))')"
-        if [[ -n $gpu_leftovers ]]; then
-            mapfile -t gpu_leftovers <<< "$gpu_leftovers"
-            printf 'Removendo %s pacote(s) de bibliotecas de GPU que sobraram de uma instalacao anterior; este aparelho nao as usa.\n' \
-                "${#gpu_leftovers[@]}"
-            "$HOME/.venv-ai/bin/pip" uninstall -y "${gpu_leftovers[@]}"
+        # O ambiente fica so com o que esta na lista. Um pacote de fora dela, deixado por uma instalacao anterior, nunca
+        # teve o hash conferido e pode nao funcionar com as versoes novas: um torchvision antigo derruba a carga das
+        # bibliotecas. O pip nao remove sozinho o que deixou de ser necessario. Ficam o pip e o que veio com o ambiente;
+        # nada que esteja fora da pasta do ambiente e tocado.
+        embedding_strays="$("$HOME/.venv-ai/bin/python3" -c '
+import importlib.metadata, os, re, sys
+norm = lambda name: re.sub(r"[-_.]+", "-", name).lower()
+entries = (re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*) ?(==|@)", line) for line in open(sys.argv[1], encoding="utf-8"))
+listed = {norm(entry.group(1)) for entry in entries if entry}
+if not {"torch", "sentence-transformers", "fastapi", "uvicorn"} <= listed:
+    sys.exit("lista de versoes ilegivel")
+keep = listed | {"pip", "setuptools", "wheel", "pkg-resources", "distribute"}
+inside = os.path.realpath(sys.prefix) + os.sep
+strays = set()
+for dist in importlib.metadata.distributions():
+    try:
+        name = dist.metadata.get("Name")
+        home = os.path.realpath(str(dist.locate_file(""))) + os.sep
+    except Exception:
+        continue
+    # O nome vira argumento do pip: um que nao tenha forma de nome de pacote poderia passar por opcao dele.
+    if name and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) and norm(name) not in keep and home.startswith(inside):
+        strays.add(name)
+print("\n".join(sorted(strays)))
+' "$embedding_requirements")" || fail 'Nao foi possivel conferir os pacotes do ambiente do EmbeddingGemma.'
+        if [[ -n $embedding_strays ]]; then
+            mapfile -t embedding_strays <<< "$embedding_strays"
+            printf 'Este ambiente tinha %s pacote(s) de fora da lista fixada, de uma instalacao anterior: %s\n' \
+                "${#embedding_strays[@]}" "${embedding_strays[*]}"
+            printf '%s\n' 'Removendo esses pacotes e instalando a lista de novo, para o ambiente ficar so com pacotes conferidos.'
+            "$HOME/.venv-ai/bin/pip" uninstall -y "${embedding_strays[@]}"
+            # De novo: um pacote removido pode ter levado junto um arquivo que tambem era de um pacote da lista.
+            "$HOME/.venv-ai/bin/pip" install --require-hashes --only-binary=:all: --force-reinstall -r "$embedding_requirements"
         fi
         "$HOME/.venv-ai/bin/python3" -c 'import fastapi, sentence_transformers, uvicorn'
         printf '%s\n' 'EmbeddingGemma instalado. O modelo sera baixado no primeiro uso.'
