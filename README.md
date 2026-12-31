@@ -299,11 +299,35 @@ ia embeddinggemma install
 ```
 
 Esse comando instala Python e as dependencias opcionais (`sentence-transformers`,
-`fastapi` e `uvicorn`) no Linux. Reserve alguns GiB; a primeira inferencia baixa
-o modelo (cerca de 1,5 GiB) e pode levar mais tempo. Busca de arquivos fica
-restrita a pasta atual de onde `ia web` foi iniciado. Programas que usam o
-endpoint compativel com OpenAI (`http://127.0.0.1:8085/v1/embeddings`) devem
-enviar `Authorization: Bearer <token>`; o token fica em
+`fastapi` e `uvicorn`) no Linux, nas versoes fixadas em
+`scripts/embeddinggemma-requirements.txt` e com o hash de cada arquivo conferido
+antes de instalar.
+
+Em aparelhos ARM sao cerca de 275 MB de download e 1,6 GiB em disco (1,3 GiB
+instalados e 0,3 GiB de cache do pip). O PyTorch vem do site oficial dele, na
+versao so de CPU: o do PyPI exigiria cerca de 3 GiB de bibliotecas de GPU que o
+aparelho nao usa. O Linux precisa ser de 64 bits (aarch64 ou x86_64) e ter
+Python 3.10 a 3.14. A primeira inferencia ainda baixa o modelo (cerca de
+1,5 GiB) e pode levar mais tempo.
+
+Quem instalou antes desta mudanca pode rodar `ia embeddinggemma install` de
+novo: ele troca o PyTorch pelo de CPU e remove as bibliotecas de GPU que
+sobraram, cerca de 4 GiB.
+
+Cada execucao do comando reinstala todos os pacotes da lista, com o hash
+conferido de novo. Por isso rodar outra vez demora, mesmo sem nada novo para
+baixar.
+
+O ambiente `~/.venv-ai` e do instalador. Depois de instalar, o comando remove
+dali qualquer pacote que nao esteja na lista, avisando quais, e instala a lista
+de novo: um pacote antigo de fora dela, como um `torchvision` de outra versao
+do PyTorch, impede as bibliotecas de carregar. Para usar outros pacotes Python,
+crie outro ambiente.
+
+Busca de arquivos fica restrita a pasta atual de onde `ia web` foi iniciado.
+Programas que usam o endpoint compativel com OpenAI
+(`http://127.0.0.1:8085/v1/embeddings`) devem enviar
+`Authorization: Bearer <token>`; o token fica em
 `~/.local/share/termux-ai/web/token`, dentro do Linux.
 
 ## Primeiro uso
@@ -1060,7 +1084,9 @@ os dados do ambiente.
 
 Os testes exigem Bash, Python 3.10+, Node.js 22+ e utilitarios GNU, incluindo
 `tar` e `sha512sum`. Com `tmux` e `ttyd` instalados, os testes do painel tambem
-exercitam sessoes reais; sem eles, esses casos sao ignorados.
+exercitam sessoes reais; sem eles, esses casos sao ignorados. O teste da limpeza
+do ambiente do EmbeddingGemma usa a biblioteca `packaging` do Python, ou a copia
+que vem com o `pip`; sem nenhuma das duas, ele tambem e ignorado.
 
 ```sh
 python3 -m py_compile scripts/embeddinggemma_cli.py scripts/embeddinggemma_web.py
@@ -1069,6 +1095,14 @@ node --test tests/hub/*.test.mjs
 bash tests/run.sh
 shellcheck --severity=warning install.sh bin/ia scripts/setup-linux.sh scripts/add-opencode-ubuntu.sh scripts/menu.bash scripts/webui.sh scripts/web-menu.sh scripts/embeddinggemma-launcher.sh scripts/hub/attach.sh tests/run.sh
 ```
+
+As versoes do EmbeddingGemma ficam em `scripts/embeddinggemma-requirements.txt`,
+gerado pelo [uv](https://docs.astral.sh/uv/) a partir de
+`scripts/embeddinggemma-requirements.in`. Para atualizar, rode de novo o comando
+do cabecalho do arquivo, acrescentando `--upgrade` e com uma data mais nova em
+`--exclude-newer`. Sem `--upgrade` o uv mantem as versoes que ja estao no
+arquivo, e a lista nao muda. Os enderecos do PyTorch de CPU ficam no proprio
+`.in` e sao trocados a mao.
 
 A suite verifica argumentos, conflitos, preservacao de configuracoes,
 repeticao da instalacao, validacao de downloads, consulta e atualizacao de

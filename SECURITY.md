@@ -488,8 +488,25 @@ Descritas aqui para que voce possa decidir com informacao completa:
 - **Hermes Agent (opcional):** instalado pelo script oficial
   `https://hermes-agent.nousresearch.com/install.sh`, por HTTPS e sem verificacao
   de hash, como o do Claude Code.
-- **EmbeddingGemma (opcional):** `sentence-transformers`, `fastapi` e `uvicorn`
-  sao instalados pelo pip sem versao fixa nem hash.
+- **EmbeddingGemma (opcional):** `sentence-transformers`, `fastapi`, `uvicorn` e
+  todas as dependencias deles sao instalados pelo pip a partir de
+  `scripts/embeddinggemma-requirements.txt`: cada pacote na versao exata, com o
+  hash do arquivo conferido antes de instalar, e nada e compilado no aparelho.
+  O PyTorch e o unico que nao vem do PyPI: vem do site oficial dele
+  (`download.pytorch.org`), na versao so de CPU, pelo endereco direto de cada
+  arquivo e com o hash conferido do mesmo jeito. O do PyPI exige cerca de 3 GiB
+  de bibliotecas de GPU que o aparelho nao usa.
+  Cada execucao reinstala todos os pacotes da lista, inclusive sobre um ambiente
+  criado antes de a lista existir: o pip, sozinho, aceitaria sem conferir o que
+  ja estivesse instalado na versao fixada. Pacotes de fora da lista que ja
+  estivessem em `~/.venv-ai` sao removidos, inclusive os que a lista so preve
+  para outra versao do Python, e a lista e instalada de novo em seguida: o
+  ambiente fica so com pacotes de hash conferido, mais o pip e o que veio com
+  o proprio ambiente.
+  Isso protege contra uma publicacao trocada ou adulterada depois que a lista
+  foi gerada, **nao** contra um pacote que ja estivesse comprometido na versao
+  fixada. A lista envelhece: as correcoes de seguranca desses pacotes so chegam
+  quando ela e gerada de novo.
 - **Pacotes npm** (Codex, Copilot, OpenCode) usam versao fixa e a verificacao de
   integridade do registro npm, sem lockfile proprio.
 - **Imagem base:** `node:24-bookworm-slim` e referenciada por tag, nao por

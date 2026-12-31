@@ -4,6 +4,8 @@ set -euo pipefail
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 setup_script="$project_root/scripts/setup-linux.sh"
 test_root="$(mktemp -d)"
+# As pastas de bytecode do Python que o projeto ja tinha antes dos testes: os testes nao podem criar outras.
+bytecode_before="$(find "$project_root/scripts" "$project_root/tests" -name __pycache__ -prune -print | sort)"
 # Processos de mentira que o teste criou, como "PID:instante de inicio". O numero sozinho nao basta: depois que o
 # processo termina, o sistema pode dar o mesmo PID a outro, e a limpeza no fim mandaria SIGKILL a quem nao e do teste.
 fake_pids=()
@@ -505,7 +507,352 @@ assert_equal "$(readlink "$assets_home/.local/bin/embedding")" embeddinggemma 'i
 for hub_file in util.mjs agents.mjs jev.mjs models.mjs orchestrator.mjs sessions.mjs server.mjs cli.mjs index.html attach.sh tmux.conf; do
     cmp "$assets_home/.local/share/termux-ai/hub/$hub_file" "$project_root/scripts/hub/$hub_file"
 done
+cmp "$assets_home/.local/share/termux-ai/tools/embeddinggemma-requirements.txt" "$project_root/scripts/embeddinggemma-requirements.txt"
 printf '%s\n' 'PASS Linux guest assets and optional command installation'
+
+# Instalacao do EmbeddingGemma dentro do Linux, com um ambiente Python de mentira que guarda o que o pip recebeu.
+embedding_home="$test_root/embedding-home"
+embedding_list="$embedding_home/.local/share/termux-ai/tools/embeddinggemma-requirements.txt"
+mkdir -p "$embedding_home/.venv-ai/bin" "$embedding_home/.local/share/termux-ai/tools"
+# O pip de mentira anota cada chamada e os argumentos de cada comando; a instalacao so falha quando o teste pede:
+# sempre, ou so a que vem depois de uma remocao.
+printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$1" >> "$HOME/pip.calls"' 'printf "%s\0" "$@" > "$HOME/pip.$1.args"' \
+    '[[ $1 != install || ! -e "$HOME/pip.fail" ]] || exit 1' \
+    '[[ $1 != install || ! -e "$HOME/pip.fail-after-removal" || ! -e "$HOME/pip.uninstall.args" ]]' > "$embedding_home/.venv-ai/bin/pip"
+# O Python de mentira so recusa a conferencia de versao e processador, e so quando o teste pede um Linux sem suporte.
+# Quando a etapa pergunta o que esta instalado, ele responde com os pacotes de fora da lista que o teste deixou em
+# python.leftovers.
+printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$2" >> "$HOME/python.calls"' \
+    'if [[ $2 == *importlib.metadata* && -e "$HOME/python.leftovers" ]]; then cat "$HOME/python.leftovers"; fi' \
+    '[[ $2 != *version_info* || ! -e "$HOME/python.unsupported" ]]' > "$embedding_home/.venv-ai/bin/python3"
+chmod +x "$embedding_home/.venv-ai/bin/pip" "$embedding_home/.venv-ai/bin/python3"
+expect_failure 'EmbeddingGemma was installed without the pinned list' env HOME="$embedding_home" bash "$setup_script" embeddinggemma-install
+grep -q 'Lista de versoes do EmbeddingGemma ausente' "$test_root/expected-failure.log"
+[[ ! -e "$embedding_home/pip.calls" ]] || fail_test 'pip ran without the pinned list'
+cp "$project_root/scripts/embeddinggemma-requirements.txt" "$embedding_list"
+touch "$embedding_home/python.unsupported"
+expect_failure 'EmbeddingGemma was installed on a Python or processor the pinned list does not cover' \
+    env HOME="$embedding_home" bash "$setup_script" embeddinggemma-install
+grep -q 'Python 3.10 a 3.14 em Linux de 64 bits' "$test_root/expected-failure.log"
+[[ ! -e "$embedding_home/pip.calls" ]] || fail_test 'pip ran on a Python or processor the pinned list does not cover'
+rm "$embedding_home/python.unsupported"
+HOME="$embedding_home" bash "$setup_script" embeddinggemma-install > "$test_root/embedding-stage.log"
+mapfile -d '' -t pip_args < "$embedding_home/pip.install.args"
+assert_equal "${pip_args[*]}" "install --require-hashes --only-binary=:all: --force-reinstall -r $embedding_list" \
+    'installs only the pinned packages, checks the hash of every one again, and builds nothing'
+assert_equal "$(< "$embedding_home/pip.calls")" 'install' 'removes nothing when no GPU library was left behind'
+grep -q 'import fastapi, sentence_transformers, uvicorn' "$embedding_home/python.calls" \
+    || fail_test 'the EmbeddingGemma install did not check that the packages import'
+grep -q 'EmbeddingGemma instalado' "$test_root/embedding-stage.log"
+printf '%s\n' 'PASS EmbeddingGemma install uses the pinned list and stops without it or where the list has no packages'
+
+# Sem ambiente previo, o Python do sistema e conferido antes de criar o ambiente. Se ele nao serve, nada fica para tras:
+# o "ia web" tomaria um ambiente vazio por EmbeddingGemma instalado e falharia ao subir.
+fresh_home="$test_root/embedding-fresh"
+mkdir -p "$fresh_home/.local/share/termux-ai/tools" "$test_root/embedding-bin"
+cp "$project_root/scripts/embeddinggemma-requirements.txt" "$fresh_home/.local/share/termux-ai/tools/"
+# Python do sistema de mentira: anota as chamadas, recusa a conferencia quando o teste pede e, em vez de criar um ambiente
+# de verdade, copia o de mentira usado acima.
+cat > "$test_root/embedding-bin/python3" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$1 ${2%%;*}" >> "$HOME/system-python.calls"
+if [[ $1 == -m && $2 == venv ]]; then
+    cp -R "$TERMUX_AI_TEST_FAKE_VENV" "$3"
+    exit 0
+fi
+[[ $2 != *version_info* || ! -e "$HOME/python.unsupported" ]]
+MOCK
+chmod +x "$test_root/embedding-bin/python3"
+run_fresh_embedding() {
+    env HOME="$fresh_home" PATH="$test_root/embedding-bin:$PATH" TERMUX_AI_TEST_FAKE_VENV="$embedding_home/.venv-ai" \
+        bash "$setup_script" embeddinggemma-install
+}
+touch "$fresh_home/python.unsupported"
+expect_failure 'EmbeddingGemma was installed on a system Python the pinned list does not cover' run_fresh_embedding
+grep -q 'Python 3.10 a 3.14 em Linux de 64 bits' "$test_root/expected-failure.log"
+[[ ! -e "$fresh_home/.venv-ai" ]] || fail_test 'an unsupported Python left an empty environment behind'
+assert_equal "$(< "$fresh_home/system-python.calls")" '-c import platform, sys' 'checks the system Python and does nothing else with it'
+rm "$fresh_home/python.unsupported" "$fresh_home/system-python.calls"
+run_fresh_embedding > "$test_root/embedding-fresh.log"
+assert_equal "$(tr '\n' '|' < "$fresh_home/system-python.calls")" '-c import platform, sys|-m venv|' \
+    'checks the system Python before creating the environment'
+assert_equal "$(< "$fresh_home/pip.calls")" 'install' 'installs into the environment it just created'
+grep -q 'EmbeddingGemma instalado' "$test_root/embedding-fresh.log"
+printf '%s\n' 'PASS EmbeddingGemma install checks the system Python before creating its environment'
+
+# Um ambiente de antes da lista traz pacotes de fora dela: bibliotecas de GPU do PyTorch do PyPI, ou um torchvision
+# antigo que nao funciona com o PyTorch novo e derruba a carga das bibliotecas. A etapa os remove, so depois de
+# instalar, e instala a lista de novo.
+printf '%s\n' torchvision nvidia-cublas pillow > "$embedding_home/python.leftovers"
+rm "$embedding_home/pip.calls"
+touch "$embedding_home/pip.fail"
+expect_failure 'the EmbeddingGemma stage went on after pip failed to install' \
+    env HOME="$embedding_home" bash "$setup_script" embeddinggemma-install
+assert_equal "$(< "$embedding_home/pip.calls")" 'install' 'removes nothing when the new install failed'
+rm "$embedding_home/pip.fail" "$embedding_home/pip.calls" "$embedding_home/pip.install.args"
+HOME="$embedding_home" bash "$setup_script" embeddinggemma-install > "$test_root/embedding-cleanup.log"
+assert_equal "$(tr '\n' ' ' < "$embedding_home/pip.calls")" 'install uninstall install ' \
+    'removes what is outside the list after installing, then installs the list again'
+mapfile -d '' -t pip_args < "$embedding_home/pip.uninstall.args"
+assert_equal "${pip_args[*]}" 'uninstall -y torchvision nvidia-cublas pillow' 'removes the packages outside the list without asking'
+mapfile -d '' -t pip_args < "$embedding_home/pip.install.args"
+assert_equal "${pip_args[*]}" "install --require-hashes --only-binary=:all: --force-reinstall -r $embedding_list" \
+    'the install after the removal checks every hash again'
+grep -Fxq 'Este ambiente tinha 3 pacote(s) de fora da lista fixada, de uma instalacao anterior: torchvision nvidia-cublas pillow' \
+    "$test_root/embedding-cleanup.log"
+grep -q 'EmbeddingGemma instalado' "$test_root/embedding-cleanup.log"
+# Se a instalacao depois da remocao falha, a etapa nao da o EmbeddingGemma por instalado.
+rm "$embedding_home/pip.calls" "$embedding_home/pip.uninstall.args"
+touch "$embedding_home/pip.fail-after-removal"
+expect_failure 'the EmbeddingGemma stage reported success after the second install failed' \
+    env HOME="$embedding_home" bash "$setup_script" embeddinggemma-install
+assert_equal "$(tr '\n' ' ' < "$embedding_home/pip.calls")" 'install uninstall install ' 'stops at the install that failed'
+if grep -q 'EmbeddingGemma instalado' "$test_root/expected-failure.log"; then
+    fail_test 'the stage reported EmbeddingGemma as installed after the second install failed'
+fi
+rm "$embedding_home/pip.fail-after-removal" "$embedding_home/python.leftovers"
+printf '%s\n' 'PASS EmbeddingGemma install leaves only the pinned packages in its environment, and installs them again after removing the rest'
+# A escolha de verdade, tirada da etapa, diante de pacotes instalados de mentira e da lista do projeto: sai tudo o que
+# esta dentro do ambiente e fora da lista, menos o pip e o que vem com o ambiente. Da lista vale so a entrada que
+# serve para o Python e o processador do ambiente.
+python3 -I - "$setup_script" "$project_root/scripts/embeddinggemma-requirements.txt" "$test_root" <<'PYLEFT'
+import contextlib
+import importlib.metadata
+import io
+import os
+import re
+import sys
+
+# A etapa le as condicoes da lista com o packaging do ambiente. Aqui serve o do sistema ou, sem ele, a copia do pip.
+# Sem nenhum dos dois este teste avisa e sai, a nao ser onde ele e exigido (o CI exige).
+try:
+    import packaging.markers as markers
+except ImportError:
+    try:
+        import pip._vendor.packaging as vendored
+        import pip._vendor.packaging.markers as markers
+    except ImportError:
+        if os.environ.get("TERMUX_AI_REQUIRE_CLEANUP_TEST") == "1":
+            sys.exit("FAIL: packaging or pip is required for the EmbeddingGemma cleanup test")
+        print("SKIP EmbeddingGemma cleanup choice: python3 has neither packaging nor pip")
+        sys.exit(0)
+    sys.modules["packaging"], sys.modules["packaging.markers"] = vendored, markers
+
+found = re.search(
+    r"""embedding_strays="\$\("\$HOME/\.venv-ai/bin/python3" -c '([^']+)' "\$embedding_requirements"\)\"""",
+    open(sys.argv[1], encoding="utf-8").read(),
+)
+if not found:
+    sys.exit("FAIL: a etapa de instalacao do EmbeddingGemma nao procura mais pacotes de fora da lista")
+code, pinned, scratch = found.group(1), sys.argv[2], sys.argv[3]
+venv = f"{scratch}/strays/venv"
+site = f"{venv}/lib/python3.14/site-packages"
+
+
+class Installed:
+    def __init__(self, name, where=site, broken=False):
+        self.name, self.where, self.broken = name, where, broken
+
+    @property
+    def metadata(self):
+        if self.broken:
+            raise OSError("METADATA ausente")
+        return {"Name": self.name}
+
+    def locate_file(self, path):
+        return self.where
+
+
+installed = [
+    Installed(name)
+    for name in (
+        "torch", "numpy", "sentence-transformers", "Typing_Extensions", "PyYAML", "pip", "setuptools", "wheel",
+        "pkg_resources", "torchvision", "pillow", "nvidia-cublas", "NVIDIA-NCCL-cu13", "triton", "urllib3", None,
+        # Na lista, os dois primeiros so valem ate o Python 3.10, e o terceiro so do 3.11 em diante.
+        "exceptiongroup", "tomli", "tomlkit", "packaging",
+    )
+]
+installed.append(Installed("quebrado", broken=True))
+# O que nao tem forma de nome de pacote nao vira argumento do pip.
+installed.extend(Installed(name) for name in ("-r", "--target=/tmp/x", "com espaco", "duas\nlinhas"))
+# Fora da pasta do ambiente nada e escolhido, nem numa pasta vizinha de nome parecido.
+installed.append(Installed("requests", where="/usr/lib/python3/dist-packages"))
+installed.append(Installed("vizinho", where=f"{venv}-outro/lib/python3.14/site-packages"))
+
+
+real_environment = markers.default_environment
+
+
+def run(list_path, python="3.14.2", machine="aarch64"):
+    simulated = dict(real_environment())
+    simulated.update(
+        python_full_version=python, python_version=python.rsplit(".", 1)[0], platform_machine=machine, sys_platform="linux"
+    )
+    real = importlib.metadata.distributions, sys.argv, sys.prefix
+    importlib.metadata.distributions = lambda: installed
+    markers.default_environment = lambda: dict(simulated)
+    sys.argv, sys.prefix = ["-c", list_path], venv
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            exec(code, {})
+    finally:
+        importlib.metadata.distributions, sys.argv, sys.prefix = real
+        markers.default_environment = real_environment
+    return output.getvalue().split()
+
+
+always = ["NVIDIA-NCCL-cu13", "nvidia-cublas", "pillow", "torchvision", "triton", "urllib3"]
+for python, only_elsewhere in (
+    ("3.10.12", ["tomlkit"]),
+    ("3.11.9", ["exceptiongroup", "tomli"]),
+    ("3.14.2", ["exceptiongroup", "tomli"]),
+):
+    for machine in ("aarch64", "x86_64"):
+        picked = run(pinned, python, machine)
+        wanted = sorted(always + only_elsewhere)
+        if picked != wanted:
+            sys.exit(f"FAIL: no Python {python} em {machine} a limpeza do ambiente escolheu {picked}, e nao {wanted}")
+# Uma lista pequena, para a condicao de cada entrada: sem condicao vale, com condicao falsa nao vale, e com duas
+# entradas basta uma servir.
+small = f"{scratch}/strays-small.txt"
+with open(small, "w", encoding="utf-8") as handle:
+    handle.write(
+        "torch @ https://exemplo.invalid/torch.whl ; python_full_version < '3' \\\n    --hash=sha256:00\n"
+        "torch @ https://exemplo.invalid/torch2.whl ; python_full_version >= '3' and sys_platform == 'linux' \\\n"
+        "sentence-transformers==1 \\\n    --hash=sha256:00\n"
+        "fastapi==1\nuvicorn==1 ; python_full_version == '3.14.*'\npackaging==1\n"
+        "pillow==1 ; platform_machine == 'outra'\nurllib3==1 ; sys_platform == 'linux'\n"
+    )
+picked = run(small)
+wanted = sorted(set(always) - {"urllib3"} | {"exceptiongroup", "tomli", "tomlkit", "numpy", "PyYAML", "Typing_Extensions"})
+if picked != wanted:
+    sys.exit(f"FAIL: com a lista pequena a limpeza do ambiente escolheu {picked}, e nao {wanted}")
+# Com uma lista que nao da para ler, a escolha para: sem isso tudo pareceria estar fora da lista e seria removido.
+empty = f"{scratch}/strays-empty.txt"
+open(empty, "w", encoding="utf-8").write("# sem entradas\n")
+try:
+    run(empty)
+except SystemExit as stop:
+    if not stop.code:
+        sys.exit("FAIL: a limpeza do ambiente seguiu com uma lista sem entradas")
+else:
+    sys.exit("FAIL: a limpeza do ambiente seguiu com uma lista sem entradas")
+# O mesmo quando os pacotes principais so aparecem com uma condicao que nao serve para este ambiente, ou quando uma
+# condicao nao da para ler.
+for name, text in (
+    ("elsewhere", open(small, encoding="utf-8").read().replace("'3.14.*'", "'3.9.*'")),
+    ("unreadable", open(small, encoding="utf-8").read().replace("sys_platform == 'linux'\n", "isto nao e uma condicao\n")),
+):
+    path = f"{scratch}/strays-{name}.txt"
+    open(path, "w", encoding="utf-8").write(text)
+    try:
+        run(path)
+    except SystemExit as stop:
+        if not stop.code:
+            sys.exit(f"FAIL: a limpeza do ambiente seguiu com uma lista que nao serve ({name})")
+    except Exception:
+        pass
+    else:
+        sys.exit(f"FAIL: a limpeza do ambiente seguiu com uma lista que nao serve ({name})")
+print("PASS EmbeddingGemma cleanup removes what the pinned list does not name for the Python of the environment")
+PYLEFT
+
+# A lista fixada: toda entrada tem versao exata e hash. So o PyTorch vem de fora do PyPI, pelo endereco direto do
+# arquivo so de CPU no site oficial dele, e a instalacao so segue onde a lista tem um PyTorch para instalar.
+python3 -I - "$project_root/scripts/embeddinggemma-requirements.txt" "$project_root/scripts/embeddinggemma-requirements.in" \
+    "$setup_script" <<'PYLOCK'
+import platform
+import re
+import sys
+
+marker = r"[A-Za-z0-9_.'<>=!()* -]+?"
+pinned = re.compile(
+    r"([A-Za-z0-9][A-Za-z0-9._-]*)==[0-9][A-Za-z0-9.!+_-]*"
+    rf"( ; {marker})?"
+    r"( --hash=sha256:[0-9a-f]{64})+"
+)
+torch_file = (
+    r"torch @ https://download\.pytorch\.org/whl/cpu/"
+    r"torch-[0-9]+\.[0-9]+\.[0-9]+%2Bcpu-cp3([0-9]+)-cp3\1-manylinux_2_28_(aarch64|x86_64)\.whl"
+)
+torch_pinned = re.compile(rf"{torch_file} ; ({marker}) --hash=sha256:[0-9a-f]{{64}}")
+
+
+def normal(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+names = set()
+covered = set()
+logical = ""
+for raw in open(sys.argv[1], encoding="utf-8"):
+    line = raw.rstrip("\n")
+    if not line.strip() or line.lstrip().startswith("#"):
+        continue
+    if line.endswith("\\"):
+        logical += line[:-1].strip() + " "
+        continue
+    logical = (logical + line.strip()).strip()
+    from_site = torch_pinned.fullmatch(logical)
+    from_pypi = pinned.fullmatch(logical)
+    if from_site:
+        minor, machine, where = int(from_site.group(1)), from_site.group(2), from_site.group(3)
+        same_python = f"python_full_version == '3.{minor}.*'" in where or f"python_full_version < '3.{minor + 1}'" in where
+        if not same_python or f"platform_machine == '{machine}'" not in where or "sys_platform == 'linux'" not in where:
+            sys.exit(f"FAIL: o PyTorch desta entrada nao e o do ambiente em que ela vale: {logical[:160]}")
+        if (minor, machine) in covered:
+            sys.exit(f"FAIL: dois arquivos do PyTorch para Python 3.{minor} em {machine}")
+        covered.add((minor, machine))
+        names.add("torch")
+    elif from_pypi:
+        name = normal(from_pypi.group(1))
+        if name == "torch" or name.startswith(("nvidia", "cuda", "triton")):
+            sys.exit(f"FAIL: a lista do EmbeddingGemma voltou a trazer o PyTorch do PyPI ou bibliotecas de GPU: {name}")
+        names.add(name)
+    else:
+        sys.exit(f"FAIL: entrada sem versao exata, sem hash ou de outra origem na lista do EmbeddingGemma: {logical[:120]}")
+    logical = ""
+if logical:
+    sys.exit("FAIL: a lista do EmbeddingGemma termina no meio de uma entrada")
+
+direct = [line.split("#", 1)[0].strip() for line in open(sys.argv[2], encoding="utf-8")]
+direct = [line for line in direct if line]
+if not direct:
+    sys.exit("FAIL: a lista de pacotes diretos do EmbeddingGemma esta vazia")
+for line in direct:
+    if not re.fullmatch(rf"[A-Za-z0-9][A-Za-z0-9._-]*( ; {marker})?", line) and not re.fullmatch(rf"{torch_file} ; {marker}", line):
+        sys.exit(f"FAIL: a lista de pacotes diretos do EmbeddingGemma so aceita nomes de pacotes e o PyTorch de CPU: {line[:120]}")
+missing = sorted({normal(re.split(r"[ ;@]", line, maxsplit=1)[0]) for line in direct} - names)
+if missing:
+    sys.exit(f"FAIL: pacote direto sem versao fixada: {', '.join(missing)}")
+
+# A conferencia de Python e processador da etapa de instalacao tem de aceitar exatamente os ambientes que tem PyTorch.
+guard = re.search(r""" -c '(import platform, sys; sys\.exit\([^']+\))'""", open(sys.argv[3], encoding="utf-8").read())
+if not guard:
+    sys.exit("FAIL: a etapa de instalacao do EmbeddingGemma nao confere mais Python e processador")
+real_version, real_machine = sys.version_info, platform.machine
+try:
+    for minor in range(7, 20):
+        for machine in ("aarch64", "x86_64", "armv7l", "armv8l", "i686", "riscv64"):
+            sys.version_info = (3, minor, 0, "final", 0)
+            platform.machine = lambda machine=machine: machine
+            try:
+                exec(guard.group(1), {})
+                sys.exit("FAIL: a conferencia de Python e processador nao encerra o Python")
+            except SystemExit as stop:
+                if not isinstance(stop.code, bool):
+                    raise
+                accepted = not stop.code
+            if accepted != ((minor, machine) in covered):
+                sys.exit(
+                    f"FAIL: Python 3.{minor} em {machine}: a etapa de instalacao "
+                    f"{'aceita' if accepted else 'recusa'}, mas a lista {'tem' if (minor, machine) in covered else 'nao tem'} PyTorch"
+                )
+finally:
+    sys.version_info, platform.machine = real_version, real_machine
+PYLOCK
+printf '%s\n' 'PASS EmbeddingGemma pinned list has a version and hash on every entry and only the CPU build of PyTorch'
 
 # Painel real: Node e curl de verdade (fora do mock do teste) e um ttyd de mentira que so guarda os argumentos.
 real_path="${PATH#"$test_root/bin:"}"
@@ -866,8 +1213,9 @@ grep -Fq 'uvicorn.run(embeddinggemma_web.protected_app(token)' "$project_root/sc
 if grep -En 'uvicorn\.run\((embeddinggemma_web\.)?app[,)]' "$project_root"/scripts/*.py; then
     fail_test 'an EmbeddingGemma server is started without the token gate'
 fi
-PYTHONPYCACHEPREFIX="$test_root/pycache" python3 -I "$project_root/tests/embedding_auth_test.py"
-PYTHONPYCACHEPREFIX="$test_root/pycache" python3 -I -W ignore "$project_root/tests/embedding_web_test.py"
+# Com -I o Python ignora PYTHONPYCACHEPREFIX; a opcao -X vale mesmo assim.
+python3 -I -X pycache_prefix="$test_root/pycache" "$project_root/tests/embedding_auth_test.py"
+python3 -I -X pycache_prefix="$test_root/pycache" -W ignore "$project_root/tests/embedding_web_test.py"
 printf '%s\n' 'PASS menu terminal and EmbeddingGemma require the token, and old instances without it are replaced'
 
 # O tmux do painel vive no PRoot que iniciou o painel e nenhuma outra instancia o alcanca ("access not allowed", com
@@ -1527,6 +1875,10 @@ for hub_file in util.mjs agents.mjs jev.mjs models.mjs orchestrator.mjs sessions
     expect_incomplete_download "the installer accepted scripts/hub/$hub_file with CRLF line endings" "scripts/hub/$hub_file precisa de finais de linha LF"
     mv "$held_file" "$download_copy/scripts/hub/$hub_file"
 done
+held_file="$test_root/held-embedding-list"
+mv "$download_copy/scripts/embeddinggemma-requirements.txt" "$held_file"
+expect_incomplete_download 'the installer accepted a download without the EmbeddingGemma pinned list' 'Baixe o repositorio completo'
+mv "$held_file" "$download_copy/scripts/embeddinggemma-requirements.txt"
 bash "$download_copy/install.sh" --check > "$test_root/preflight.log"
 printf '%s\n' 'PASS read-only preflight and unsupported environments'
 
@@ -2666,7 +3018,7 @@ grep -Fq '9. Diagnostico do ambiente' "$project_root/scripts/web-menu.sh"
 grep -Fq '10. Hermes Agent (opcional)' "$project_root/scripts/web-menu.sh"
 grep -Fq 'web_hermes' "$project_root/scripts/web-menu.sh"
 
-TERMUX_AI_CACHE_DIR="$test_root/emb-cache" python3 - "$project_root/scripts" "$test_root" <<'PYTEST'
+TERMUX_AI_CACHE_DIR="$test_root/emb-cache" python3 -X pycache_prefix="$test_root/pycache" - "$project_root/scripts" "$test_root" <<'PYTEST'
 import pathlib
 import sys
 
@@ -2722,3 +3074,57 @@ for guest_script in "$project_root"/scripts/*.sh "$project_root"/scripts/hub/*.s
     fi
 done
 printf '%s\n' 'PASS shell syntax and Linux line endings'
+
+# Sem --upgrade o uv mantem as versoes que ja estao na lista: quem seguisse a instrucao sem essa opcao acharia que
+# atualizou a lista sem ter mudado nada, e as correcoes de seguranca nao chegariam. As duas instrucoes citam a opcao.
+python3 -I - "$project_root/scripts/embeddinggemma-requirements.in" "$project_root/README.md" <<'PYDOC'
+import re
+import sys
+
+for path in sys.argv[1:]:
+    text = open(path, encoding="utf-8").read()
+    # Um paragrafo termina numa linha vazia ou, no arquivo de entrada, numa linha so com "#".
+    steps = [block for block in re.split(r"\n(?:#?[ \t]*\n)+", text) if "--exclude-newer" in block and "atualizar" in block.lower()]
+    if not steps:
+        sys.exit(f"FAIL: {path}: nao achei a instrucao de como atualizar a lista do EmbeddingGemma")
+    if any("--upgrade" not in block for block in steps):
+        sys.exit(f"FAIL: {path}: a instrucao de como atualizar a lista do EmbeddingGemma nao cita --upgrade")
+PYDOC
+printf '%s\n' 'PASS the instructions to update the EmbeddingGemma pinned list name the option that makes uv pick newer versions'
+
+# O instalador recusa arquivo com fim de linha do Windows. Cada arquivo que ele exige precisa de uma regra em
+# .gitattributes que o mantenha com LF, ou um clone feito com core.autocrlf=true nao instala.
+python3 -I - "$project_root/install.sh" "$project_root/.gitattributes" <<'PYEOL'
+import fnmatch
+import re
+import sys
+
+installer = open(sys.argv[1], encoding="utf-8").read()
+required = re.search(r"^required_files=\(([^)]*)\)", installer, re.M).group(1).split()
+required += [f"scripts/hub/{name}" for name in re.search(r"^hub_files=\(([^)]*)\)", installer, re.M).group(1).split()]
+if "bin/ia" not in required or "scripts/hub/server.mjs" not in required:
+    sys.exit("FAIL: nao deu para ler de install.sh a lista de arquivos exigidos")
+rules = []
+for line in open(sys.argv[2], encoding="utf-8"):
+    parts = line.split()
+    if len(parts) > 1 and not parts[0].startswith("#") and "eol=lf" in parts[1:]:
+        rules.append(parts[0])
+
+
+def kept_with_lf(path):
+    for pattern in rules:
+        target = path if "/" in pattern else path.rsplit("/", 1)[-1]
+        if fnmatch.fnmatchcase(target, pattern.lstrip("/")):
+            return True
+    return False
+
+
+loose = [path for path in required if not kept_with_lf(path)]
+if loose:
+    sys.exit(f"FAIL: arquivo exigido pelo instalador sem regra de LF em .gitattributes: {', '.join(loose)}")
+PYEOL
+printf '%s\n' 'PASS every file the installer requires is kept with LF line endings by .gitattributes'
+
+bytecode_after="$(find "$project_root/scripts" "$project_root/tests" -name __pycache__ -prune -print | sort)"
+assert_equal "$bytecode_after" "$bytecode_before" 'the tests left Python bytecode in the project folder'
+printf '%s\n' 'PASS the tests leave no Python bytecode in the project folder'

@@ -173,7 +173,7 @@ if (( enable_menu )) && [[ -e "$HOME/.bashrc" || -L "$HOME/.bashrc" ]]; then
         fail 'A configuracao Bash ja abre o menu ia; remova essa chamada ou use --no-menu.'
     fi
 fi
-required_files=(bin/ia scripts/setup-linux.sh scripts/menu.bash scripts/webui.sh scripts/web-menu.sh scripts/embeddinggemma_web.py scripts/embeddinggemma_cli.py scripts/embeddinggemma_auth.py scripts/embeddinggemma-launcher.sh scripts/handoff.sh)
+required_files=(bin/ia scripts/setup-linux.sh scripts/menu.bash scripts/webui.sh scripts/web-menu.sh scripts/embeddinggemma_web.py scripts/embeddinggemma_cli.py scripts/embeddinggemma_auth.py scripts/embeddinggemma-requirements.txt scripts/embeddinggemma-launcher.sh scripts/handoff.sh)
 for hub_file in "${hub_files[@]}"; do
     required_files+=("scripts/hub/$hub_file")
 done

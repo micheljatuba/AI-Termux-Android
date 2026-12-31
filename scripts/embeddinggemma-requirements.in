@@ -1,0 +1,32 @@
+# Pacotes que o EmbeddingGemma usa diretamente. A instalacao nao le este arquivo: ela usa
+# embeddinggemma-requirements.txt, gerado a partir daqui, com a versao exata de cada pacote e de cada
+# dependencia e o hash de cada arquivo publicado.
+#
+# A lista so vale onde o instalador roda: Linux em aarch64 ou x86_64, com Python 3.10 a 3.14. Fora disso a
+# instalacao para antes de chamar o pip.
+#
+# Para atualizar as versoes, rode de novo o comando do cabecalho daquele arquivo, acrescentando --upgrade e com uma
+# data mais nova em --exclude-newer. Sem --upgrade o uv mantem as versoes que ja estao no arquivo e nada muda; o
+# cabecalho que ele grava nao mostra essa opcao. A data fica pelo menos duas semanas atras: uma publicacao
+# adulterada costuma ser retirada do PyPI antes disso.
+sentence-transformers ; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64') and python_version < '3.15'
+fastapi ; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64') and python_version < '3.15'
+uvicorn ; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64') and python_version < '3.15'
+
+# PyTorch so de CPU, pelo endereco direto de cada arquivo no site oficial. O PyTorch do PyPI para Linux exige
+# cerca de 3 GiB de bibliotecas de GPU que o aparelho nao usa. E um arquivo por Python e por processador; a
+# versao 2.15 nao tem arquivo para Python 3.10, que fica na 2.14.
+#
+# A data de --exclude-newer nao vale para enderecos diretos: ao trocar de versao, escolha uma publicada ha pelo
+# menos duas semanas. O hash que o comando grava para cada arquivo tem de ser o que a pagina
+# https://download.pytorch.org/whl/cpu/torch/ mostra no link dele.
+torch @ https://download.pytorch.org/whl/cpu/torch-2.14.1%2Bcpu-cp310-cp310-manylinux_2_28_aarch64.whl ; python_version == '3.10' and platform_machine == 'aarch64' and sys_platform == 'linux'
+torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp311-cp311-manylinux_2_28_aarch64.whl ; python_version == '3.11' and platform_machine == 'aarch64' and sys_platform == 'linux'
+torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_aarch64.whl ; python_version == '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux'
+torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp313-cp313-manylinux_2_28_aarch64.whl ; python_version == '3.13' and platform_machine == 'aarch64' and sys_platform == 'linux'
+torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp314-cp314-manylinux_2_28_aarch64.whl ; python_version == '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux'
+torch @ https://download.pytorch.org/whl/cpu/torch-2.14.1%2Bcpu-cp310-cp310-manylinux_2_28_x86_64.whl ; python_version == '3.10' and platform_machine == 'x86_64' and sys_platform == 'linux'
+torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp311-cp311-manylinux_2_28_x86_64.whl ; python_version == '3.11' and platform_machine == 'x86_64' and sys_platform == 'linux'
+torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl ; python_version == '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux'
+torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp313-cp313-manylinux_2_28_x86_64.whl ; python_version == '3.13' and platform_machine == 'x86_64' and sys_platform == 'linux'
+torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp314-cp314-manylinux_2_28_x86_64.whl ; python_version == '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux'

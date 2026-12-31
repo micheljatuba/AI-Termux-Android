@@ -647,12 +647,72 @@ case "$stage" in
     embeddinggemma-install)
         [[ $# -eq 1 ]] || fail 'Uso interno: embeddinggemma-install.'
         command -v python3 >/dev/null 2>&1 || fail 'Python 3 nao instalado; execute ia embeddinggemma install novamente.'
+        embedding_requirements="$HOME/.local/share/termux-ai/tools/embeddinggemma-requirements.txt"
+        [[ -f $embedding_requirements ]] \
+            || fail 'Lista de versoes do EmbeddingGemma ausente. Execute novamente bash install.sh pelo Termux.'
+        # Com ambiente ja criado, vale o Python dele. Sem ambiente, vale o Python do sistema, conferido antes de criar
+        # qualquer coisa: um ambiente vazio deixado para tras faria o "ia web" tentar subir o EmbeddingGemma e falhar.
+        embedding_python=python3
+        if [[ -e "$HOME/.venv-ai" ]]; then
+            embedding_python="$HOME/.venv-ai/bin/python3"
+            [[ -x $embedding_python ]] || fail "$HOME/.venv-ai existe, mas nao e um ambiente Python utilizavel."
+        fi
+        # A lista so tem entradas para estes Pythons e processadores. Fora deles o pip nao instalaria nada.
+        "$embedding_python" -c 'import platform, sys; sys.exit(not ((3, 10) <= sys.version_info[:2] <= (3, 14) and platform.machine() in ("aarch64", "x86_64")))' \
+            || fail 'O EmbeddingGemma so tem pacotes fixados para Python 3.10 a 3.14 em Linux de 64 bits (aarch64 ou x86_64).'
         if [[ ! -e "$HOME/.venv-ai" ]]; then
             python3 -m venv "$HOME/.venv-ai"
         fi
         [[ -x "$HOME/.venv-ai/bin/python3" && -x "$HOME/.venv-ai/bin/pip" ]] \
             || fail "$HOME/.venv-ai existe, mas nao e um ambiente Python utilizavel."
-        "$HOME/.venv-ai/bin/pip" install sentence-transformers fastapi uvicorn
+        # So entra o que esta na lista: cada pacote e cada dependencia na versao fixada, com o hash do arquivo
+        # conferido antes de instalar. Nada e compilado no aparelho; sem pacote pronto, a instalacao para.
+        # O PyTorch vem do site oficial dele, na versao so de CPU; todo o resto vem do PyPI.
+        # --force-reinstall: sem ele o pip aceita o que ja esta no ambiente na versao fixada sem conferir hash nenhum,
+        # e o que uma instalacao antiga deixou ficaria la sem verificacao.
+        "$HOME/.venv-ai/bin/pip" install --require-hashes --only-binary=:all: --force-reinstall -r "$embedding_requirements"
+        # O ambiente fica so com o que esta na lista. Um pacote de fora dela, deixado por uma instalacao anterior, nunca
+        # teve o hash conferido e pode nao funcionar com as versoes novas: um torchvision antigo derruba a carga das
+        # bibliotecas. O pip nao remove sozinho o que deixou de ser necessario. Ficam o pip e o que veio com o ambiente;
+        # nada que esteja fora da pasta do ambiente e tocado. Da lista vale so a entrada que serve para este Python e
+        # este processador: o pip nao instala as outras, e um pacote antigo com o nome delas ficaria sem conferencia.
+        # Quem le essa condicao e o packaging, que a propria lista acabou de instalar com o hash conferido.
+        embedding_strays="$("$HOME/.venv-ai/bin/python3" -c '
+import importlib.metadata, os, re, sys
+from packaging.markers import Marker
+norm = lambda name: re.sub(r"[-_.]+", "-", name).lower()
+listed = set()
+for line in open(sys.argv[1], encoding="utf-8"):
+    entry = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*) ?(==|@)", line)
+    if entry:
+        condition = line.rstrip().rstrip("\\").partition(" ; ")[2].strip()
+        if not condition or Marker(condition).evaluate():
+            listed.add(norm(entry.group(1)))
+if not {"torch", "sentence-transformers", "fastapi", "uvicorn"} <= listed:
+    sys.exit("lista de versoes ilegivel")
+keep = listed | {"pip", "setuptools", "wheel", "pkg-resources", "distribute"}
+inside = os.path.realpath(sys.prefix) + os.sep
+strays = set()
+for dist in importlib.metadata.distributions():
+    try:
+        name = dist.metadata.get("Name")
+        home = os.path.realpath(str(dist.locate_file(""))) + os.sep
+    except Exception:
+        continue
+    # O nome vira argumento do pip: um que nao tenha forma de nome de pacote poderia passar por opcao dele.
+    if name and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) and norm(name) not in keep and home.startswith(inside):
+        strays.add(name)
+print("\n".join(sorted(strays)))
+' "$embedding_requirements")" || fail 'Nao foi possivel conferir os pacotes do ambiente do EmbeddingGemma.'
+        if [[ -n $embedding_strays ]]; then
+            mapfile -t embedding_strays <<< "$embedding_strays"
+            printf 'Este ambiente tinha %s pacote(s) de fora da lista fixada, de uma instalacao anterior: %s\n' \
+                "${#embedding_strays[@]}" "${embedding_strays[*]}"
+            printf '%s\n' 'Removendo esses pacotes e instalando a lista de novo, para o ambiente ficar so com pacotes conferidos.'
+            "$HOME/.venv-ai/bin/pip" uninstall -y "${embedding_strays[@]}"
+            # De novo: um pacote removido pode ter levado junto um arquivo que tambem era de um pacote da lista.
+            "$HOME/.venv-ai/bin/pip" install --require-hashes --only-binary=:all: --force-reinstall -r "$embedding_requirements"
+        fi
         "$HOME/.venv-ai/bin/python3" -c 'import fastapi, sentence_transformers, uvicorn'
         printf '%s\n' 'EmbeddingGemma instalado. O modelo sera baixado no primeiro uso.'
         ;;
@@ -670,6 +730,7 @@ case "$stage" in
         install -m 644 "$source_dir/scripts/embeddinggemma_web.py" "$HOME/.local/share/termux-ai/tools/embeddinggemma_web.py"
         install -m 644 "$source_dir/scripts/embeddinggemma_cli.py" "$HOME/.local/share/termux-ai/tools/embeddinggemma_cli.py"
         install -m 644 "$source_dir/scripts/embeddinggemma_auth.py" "$HOME/.local/share/termux-ai/tools/embeddinggemma_auth.py"
+        install -m 644 "$source_dir/scripts/embeddinggemma-requirements.txt" "$HOME/.local/share/termux-ai/tools/embeddinggemma-requirements.txt"
         install -m 755 "$source_dir/scripts/handoff.sh" "$HOME/.local/bin/ia-handoff"
         if [[ ! -e "$HOME/.local/bin/embeddinggemma" && ! -L "$HOME/.local/bin/embeddinggemma" ]]; then
             install -m 755 "$source_dir/scripts/embeddinggemma-launcher.sh" "$HOME/.local/bin/embeddinggemma"
